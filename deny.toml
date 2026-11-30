@@ -46,6 +46,9 @@ allow-git = []
 [advisories]
 yanked = "warn"
 ignore = [
+    # curve25519-dalek 4.1.3 (via rustls-rustcrypto do craft-update): o bug é só do backend AVX-512,
+    # que na 4.x exige nightly + cfg unstable_avx512. Compilamos no stable, sem cfg nem target-cpu.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512; backend fora do nosso build (stable, sem cfg)" },
     # chrono unmaintained (sem vulnerabilidade): chega pelo código do app, não pelo craft-update (que usa jiff).
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; sem vulnerabilidade, vem do código do app, não do craft-update (jiff)" },
     # paste e proc-macro-error são unmaintained (sem vulnerabilidade). Chegam como
