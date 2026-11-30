@@ -352,8 +352,10 @@ pub fn remove(app: &App, record: &Record) -> Result<(), String> {
 
 /// Unpacks the launcher's own portable zip into `staging`, with the same checks as an app's, and
 /// copies it over `folder` for a self-update. `check` must accept every unpacked file before
-/// any is copied, and again before the backup is removed. The archive must include `executable`.
-/// When every file sits in one top-level folder, that folder's contents are the program. A copy
+/// any is copied, and again before the backup is removed. The archive must include one of
+/// `executables` (the first it has wins, and is returned): the running program's name, then the
+/// app's current and former ones, so a copy from before a rename takes the renamed program. When
+/// every file sits in one top-level folder, that folder's contents are the program. A copy
 /// that fails puts the previous files back. When one of them can't be put back,
 /// the previous files move to a `<staging>-recovery-<time>` folder beside `staging`, which no
 /// later update removes, and the error names it. `staging` is removed afterwards.
@@ -361,9 +363,9 @@ pub fn unpack_over(
     zip: &Path,
     staging: &Path,
     folder: &Path,
-    executable: &std::ffi::OsStr,
+    executables: &[std::ffi::OsString],
     check: &dyn Fn(&Path) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<std::ffi::OsString, String> {
     let backup = staging.join("backup");
     // A failed update whose files couldn't be moved to a recovery folder: never clear them.
     if backup.exists() {
@@ -371,7 +373,7 @@ pub fn unpack_over(
     }
     let _ = std::fs::remove_dir_all(staging);
     let mut keep = false;
-    let result = replace_with(zip, staging, folder, executable, check, &mut keep);
+    let result = replace_with(zip, staging, folder, executables, check, &mut keep);
     if !keep {
         let _ = std::fs::remove_dir_all(staging);
     }
@@ -382,10 +384,10 @@ fn replace_with(
     zip: &Path,
     staging: &Path,
     folder: &Path,
-    executable: &std::ffi::OsStr,
+    executables: &[std::ffi::OsString],
     check: &dyn Fn(&Path) -> Result<(), String>,
     keep: &mut bool,
-) -> Result<(), String> {
+) -> Result<std::ffi::OsString, String> {
     let unpacked = staging.join("unpacked");
     let backup = staging.join("backup");
     std::fs::create_dir_all(&unpacked).map_err(|e| e.to_string())?;
@@ -401,9 +403,10 @@ fn replace_with(
             Ok((relative, inside))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    if !files.iter().any(|(_, inside)| inside == Path::new(executable)) {
-        return Err(format!("the update doesn't contain {}", executable.to_string_lossy()));
-    }
+    let Some(executable) = executables.iter().find(|name| files.iter().any(|(_, inside)| inside == Path::new(name))) else {
+        let wanted = executables.first().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        return Err(format!("the update doesn't contain {wanted}"));
+    };
     for (relative, _) in &files {
         check(&unpacked.join(relative))?;
     }
@@ -456,7 +459,7 @@ fn replace_with(
         }
         return Err(error);
     }
-    Ok(())
+    Ok(executable.clone())
 }
 
 /// The one folder that holds every file, when there is one.
@@ -496,10 +499,30 @@ mod tests {
         let zip = archive(dir.path(), "update.zip", &[("artcraft-launcher.exe", b"0.2.0")]);
         let folder = dir.path().join("ArtCraft Launcher");
         std::fs::create_dir_all(&folder).unwrap();
-        let error = unpack_over(&zip, &staging, &folder, std::ffi::OsStr::new("artcraft-launcher.exe"), &|_| Ok(())).unwrap_err();
+        let error = unpack_over(&zip, &staging, &folder, &["artcraft-launcher.exe".into()], &|_| Ok(())).unwrap_err();
         assert!(error.contains("previous files"), "{error}");
         assert_eq!(std::fs::read_to_string(staging.join("backup").join("artcraft-launcher.exe")).unwrap(), "0.1.0");
         assert!(!folder.join("artcraft-launcher.exe").exists());
+    }
+
+    /// A copy from before a rename runs under the old name; the update brings the renamed program.
+    #[test]
+    fn a_self_update_takes_the_renamed_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("update");
+        let folder = dir.path().join("Local Writer");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("localoffice.exe"), "0.1.0").unwrap();
+        let zip = archive(dir.path(), "update.zip", &[("localwriter/localwriter.exe", b"0.2.0")]);
+        let names: Vec<std::ffi::OsString> = ["localoffice.exe", "localwriter.exe"].map(Into::into).into();
+        assert_eq!(unpack_over(&zip, &staging, &folder, &names, &|_| Ok(())).unwrap(), "localwriter.exe");
+        assert_eq!(std::fs::read(folder.join("localwriter.exe")).unwrap(), b"0.2.0");
+        // The running name wins when the update still has it (Local Player keeps `local-player-rs`).
+        let zip = archive(dir.path(), "same.zip", &[("localoffice.exe", b"0.3.0"), ("localwriter.exe", b"0.3.0")]);
+        assert_eq!(unpack_over(&zip, &staging, &folder, &names, &|_| Ok(())).unwrap(), "localoffice.exe");
+        let zip = archive(dir.path(), "other.zip", &[("photocraft.exe", b"x")]);
+        let error = unpack_over(&zip, &staging, &folder, &names, &|_| Ok(())).unwrap_err();
+        assert_eq!(error, "the update doesn't contain localoffice.exe");
     }
 
     /// Validation of the installed copy is part of the transaction, while a backup still exists.
@@ -513,7 +536,7 @@ mod tests {
         std::fs::write(&exe, "old launcher").unwrap();
         let zip = archive(dir.path(), "update.zip", &[("launcher/artcraft-launcher.exe", b"new launcher"), ("launcher/README.md", b"new readme")]);
         let checked = std::cell::Cell::new(false);
-        let error = unpack_over(&zip, &staging, &folder, std::ffi::OsStr::new("artcraft-launcher.exe"), &|file| {
+        let error = unpack_over(&zip, &staging, &folder, &["artcraft-launcher.exe".into()], &|file| {
             if file == exe {
                 assert_eq!(std::fs::read(file).unwrap(), b"new launcher");
                 assert!(folder.join("README.md").is_file());

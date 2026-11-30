@@ -164,7 +164,8 @@ fn discover_desktop(share: &Path, app: &App) -> Option<(String, String)> {
         let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
         let program = crate::desktop_entry::exec_program(&text);
         if let Some(p) = program.as_deref()
-            && Path::new(p).file_name().is_some_and(|f| f == app.id)
+            // A copy installed before a rename runs (and was registered) under a former name.
+            && Path::new(p).file_name().and_then(|f| f.to_str()).is_some_and(|f| app.stems().any(|stem| stem == f))
         {
             let icon = icon_of(&text).unwrap_or_else(|| app.id.to_string());
             return Some((name, icon));
@@ -356,6 +357,16 @@ mod tests {
         let (name, icon) = discover_desktop(&share, app()).unwrap();
         assert_eq!(name, "com.local.localimage.desktop");
         assert_eq!(icon, "local-image");
+    }
+
+    #[test]
+    fn adopts_the_entry_of_a_copy_installed_under_a_former_name() {
+        let d = tempfile::tempdir().unwrap();
+        let share = d.path().join("share");
+        layout(&share, "com.localoffice.app.desktop", "localoffice", "localoffice", false);
+        let writer = App::by_id("localwriter").unwrap();
+        assert_eq!(discover_desktop(&share, writer), Some(("com.localoffice.app.desktop".into(), "localoffice".into())));
+        assert_eq!(discover_desktop(&share, app()), None);
     }
 
     #[test]

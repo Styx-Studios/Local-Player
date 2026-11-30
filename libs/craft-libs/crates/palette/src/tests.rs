@@ -136,6 +136,39 @@ fn the_box_has_focus_and_a_long_list_scrolls_to_the_selection() {
     assert_eq!(harness.state().ran, vec!["c40".to_string()]);
 }
 
+/// Reopened after scrolling far down, the palette starts at the top of its list again.
+#[test]
+fn the_palette_reopens_at_the_top_of_its_list() {
+    let mut palette = Palette::default();
+    palette.open();
+    let commands: Vec<Command> = (0..60).map(|i| Command::new(format!("c{i}"), format!("Command {i:02}"), "Group")).collect();
+    let state = State { palette, commands, ran: Vec::new() };
+    let mut harness = Harness::builder().with_size(egui::vec2(800.0, 600.0)).build_ui_state(
+        |ui, state: &mut State| {
+            let labels = Labels { placeholder: "Buscar comandos", empty: "Nada encontrado" };
+            let ctx = ui.ctx().clone();
+            if let Some(id) = state.palette.show(&ctx, &labels, &state.commands) {
+                state.ran.push(id);
+            }
+        },
+        state,
+    );
+    harness.run_steps(3);
+    let top = harness.get_by_label("Command 00").rect().top();
+    for _ in 0..40 {
+        harness.key_press(egui::Key::ArrowDown);
+        harness.run_steps(1);
+    }
+    harness.run_steps(10);
+    assert!(harness.get_by_label("Command 00").rect().top() < top - 100.0, "the list scrolled down first");
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(2);
+    harness.state_mut().palette.open();
+    harness.run_steps(3);
+    let first = harness.get_by_label("Command 00").rect().top();
+    assert!((first - top).abs() < 1.0, "row 0 back at the top: {first} vs {top}");
+}
+
 /// In a window narrower than the palette's measure, the box fits inside it (with the gutter) instead of being cut.
 #[test]
 fn the_palette_fits_a_narrow_window() {

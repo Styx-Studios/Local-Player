@@ -125,7 +125,7 @@ pub fn safe_release_html_url(repo: &str, url: &str) -> Option<String> {
 /// A repository no suite app owns stands alone. This is the one place that decides it.
 pub fn repo_aliases(repo: &str) -> Vec<&str> {
     let mut all = vec![repo];
-    if let Some(app) = crate::suite::SUITE.iter().find(|a| a.repo == repo || a.former_repos.contains(&repo)) {
+    if let Some(app) = known_apps().find(|a| a.repo == repo || a.former_repos.contains(&repo)) {
         for r in std::iter::once(app.repo).chain(app.former_repos.iter().copied()) {
             if !all.contains(&r) {
                 all.push(r);
@@ -134,6 +134,22 @@ pub fn repo_aliases(repo: &str) -> Vec<&str> {
     }
     all
 }
+
+/// The apps whose repositories [`repo_aliases`] knows.
+#[cfg(not(test))]
+fn known_apps() -> impl Iterator<Item = &'static crate::app::App> {
+    crate::suite::SUITE.iter()
+}
+
+/// No suite app has a former repository today, so the tests add a renamed one ahead of the suite.
+#[cfg(test)]
+fn known_apps() -> impl Iterator<Item = &'static crate::app::App> {
+    std::iter::once(&RENAMED_FOR_TESTS).chain(crate::suite::SUITE.iter())
+}
+
+/// Local Writer as if its repository had just moved from `Anon5T4R/local-office`.
+#[cfg(test)]
+pub(crate) const RENAMED_FOR_TESTS: crate::app::App = crate::app::App { former_repos: &["Anon5T4R/local-office"], ..crate::suite::LOCALWRITER };
 
 /// The prefix a download of exactly `repo` must start with.
 pub fn download_prefix(repo: &str) -> String {
@@ -282,15 +298,29 @@ pub fn tag_from_redirect(location: &str, repo: &str) -> Option<String> {
     (!rest.is_empty() && rest.len() <= 64 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))).then(|| rest.to_string())
 }
 
-/// Reads `sha256sum` output: `<hex>  <name>` (or `<hex> *<name>`) per line.
+/// Reads `sha256sum` output: `<hex>  <name>` (or `<hex> *<name>`) per line. A name may carry the
+/// folder the release job hashed it in (`./windows/app.msi`, from `sha256sum` run over a tree):
+/// release downloads are flat, so only the last part names the asset, and a path that climbs
+/// (`..`) or starts at the root is skipped.
 pub fn parse_sha256sums(text: &str) -> Vec<(String, String)> {
     text.lines()
         .filter_map(|line| {
             let (hash, rest) = line.trim().split_once(char::is_whitespace)?;
-            let name = rest.trim_start().trim_start_matches('*');
+            let name = sums_asset_name(rest.trim_start().trim_start_matches('*'))?;
             (is_hex64(hash) && valid_file_name(name)).then(|| (hash.to_ascii_lowercase(), name.to_string()))
         })
         .collect()
+}
+
+/// The asset a `SHA256SUMS.txt` name points at: the name itself, or the last part of a relative
+/// path whose folders are plain names.
+fn sums_asset_name(path: &str) -> Option<&str> {
+    let mut parts: Vec<&str> = path.split('/').collect();
+    let name = parts.pop()?;
+    if parts.first() == Some(&".") {
+        parts.remove(0);
+    }
+    parts.iter().all(|dir| valid_file_name(dir)).then_some(name)
 }
 
 /// A bare file name we'd be willing to save: no paths, no control characters.
@@ -455,6 +485,17 @@ mod tests {
     fn reads_checksums_and_redirects() {
         let sums = parse_sha256sums(&format!("{HASH}  photocraft-0.5.0-macos-universal.dmg\n{HASH} *b.zip\nnot a line\n{HASH}  ../escape\n"));
         assert_eq!(sums, [(HASH.to_string(), "photocraft-0.5.0-macos-universal.dmg".to_string()), (HASH.to_string(), "b.zip".to_string())]);
+        // `sha256sum` run over the release tree (the suite's release jobs): folders drop, climbing is refused.
+        let tree = parse_sha256sums(&format!(
+            "{HASH}  ./windows/app-1.0.0-windows-x64.msi
+{HASH}  linux/app.deb
+{HASH}  ./a/../b.zip
+{HASH}  /etc/x
+{HASH}  ./.git/x
+{HASH}  ./
+"
+        ));
+        assert_eq!(tree, [(HASH.to_string(), "app-1.0.0-windows-x64.msi".to_string()), (HASH.to_string(), "app.deb".to_string())]);
         assert_eq!(tag_from_redirect("https://github.com/storytold/photocraft/releases/tag/v0.5.0", REPO).as_deref(), Some("v0.5.0"));
         assert_eq!(tag_from_redirect("https://github.com/storytold/photocraft/releases", REPO), None);
         assert_eq!(tag_from_redirect("https://evil/storytold/photocraft/releases/tag/v1", REPO), None);

@@ -7,7 +7,6 @@ use crate::app::App;
 
 pub const PHOTOCRAFT: App = App::new("photocraft", "PhotoCraft", "Image editing", "storytold/photocraft");
 pub const LOCALIMAGE: App = App {
-    former_repos: &["Anon5T4R/Local-Image"],
     publisher: "LocalImage contributors",
     icon_png: Some(include_bytes!("../assets/icons/local-image.png")),
     ..App::new("local-image", "Local Image", "Image viewer", "Styx-Studios/Local-Image")
@@ -15,7 +14,6 @@ pub const LOCALIMAGE: App = App {
 pub const LOCALRASTER: App = App {
     former_ids: &["localpaint"],
     former_names: &["LocalPaint", "Local Paint"],
-    former_repos: &["Anon5T4R/Local-Paint"],
     publisher: "Local Raster contributors",
     icon_png: Some(include_bytes!("../assets/icons/localraster.png")),
     ..App::new("localraster", "Local Raster", "Image editing", "Styx-Studios/Local-Raster")
@@ -24,13 +22,11 @@ pub const LOCALRASTER: App = App {
 #[deprecated(note = "renamed: use LOCALRASTER")]
 pub const LOCALPAINT: App = LOCALRASTER;
 pub const LOCALPHOTO: App = App {
-    former_repos: &["Anon5T4R/Local-Photo"],
     publisher: "Local Photo contributors",
     icon_png: Some(include_bytes!("../assets/icons/localphoto.png")),
     ..App::new("localphoto", "Local Photo", "Photo library and raw development", "Styx-Studios/Local-Photo")
 };
 pub const LOCALVECTOR: App = App {
-    former_repos: &["Anon5T4R/Local-Vector"],
     former_names: &["LocalVector"],
     publisher: "Local Vector contributors",
     icon_png: Some(include_bytes!("../assets/icons/localvector.png")),
@@ -45,7 +41,6 @@ pub const PDFCRAFT: App = App {
     ..App::new("pdfcraft", "PdfCraft", "Reading, organizing and protecting PDFs", "storytold/pdfcraft")
 };
 pub const LOCALPDF: App = App {
-    former_repos: &["Anon5T4R/local-pdf"],
     former_ids: &["printcraft"],
     former_names: &["PrintCraft", "LocalPDF"],
     publisher: "Local PDF contributors",
@@ -59,7 +54,6 @@ pub const WORDCRAFT: App = App::new("wordcraft", "WordCraft", "Writing and docum
 pub const LOCALWRITER: App = App {
     former_ids: &["localoffice", "wordcraft"],
     former_names: &["Local Word", "WordCraft", "LocalOffice"],
-    former_repos: &["Anon5T4R/local-office"],
     publisher: "Local Writer contributors",
     icon_png: Some(include_bytes!("../assets/icons/localwriter.png")),
     ..App::new("localwriter", "Local Writer", "Writing and document design", "Styx-Studios/Local-Writer")
@@ -70,34 +64,29 @@ pub const LOCALOFFICE: App = LOCALWRITER;
 pub const SOUNDCRAFT: App = App::new("soundcraft", "SoundCraft", "Recording, editing and mixing audio", "storytold/soundcraft");
 pub const DECKCRAFT: App = App::new("deckcraft", "DeckCraft", "Presentations and slide shows", "storytold/deckcraft");
 pub const LOCALSLIDES: App = App {
-    former_repos: &["Anon5T4R/local-slides"],
     developer: "Local Slides contributors",
     publisher: "Local Slides contributors",
     icon_png: Some(include_bytes!("../assets/icons/localslides.png")),
     ..App::new("localslides", "Local Slides", "Slide decks and presentations", "Styx-Studios/Local-Slides")
 };
 pub const LOCALSHEETS: App = App {
-    former_repos: &["Anon5T4R/local-sheets"],
     developer: "Styx Studios",
     publisher: "Anon5T4R",
     icon_png: Some(include_bytes!("../assets/icons/localsheets.png")),
     ..App::new("localsheets", "Local Sheets", "Spreadsheets and data", "Styx-Studios/Local-Sheets")
 };
 pub const LOCALKEYS: App = App {
-    former_repos: &["Anon5T4R/Local-Keys"],
     publisher: "LocalKeys contributors",
     icon_png: Some(include_bytes!("../assets/icons/local-keys.png")),
     ..App::new("local-keys", "Local Keys", "Password manager", "Styx-Studios/Local-Keys")
 };
 pub const LOCALUTILS: App = App {
-    former_repos: &["Anon5T4R/Local-Utils"],
     publisher: "Local Utils contributors",
     icon_png: Some(include_bytes!("../assets/icons/local-utils.png")),
     ..App::new("local-utils", "Local Utils", "Everyday utilities", "Styx-Studios/Local-Utils")
 };
 /// Local Player (the player app; "RS" is the fork's old name, the binary keeps `local-player-rs`).
 pub const LOCALPLAYER: App = App {
-    former_repos: &["Anon5T4R/Local-Player"],
     former_ids: &["local-player-rs"],
     former_names: &["Local Player RS"],
     publisher: "Local Player RS contributors",
@@ -107,7 +96,6 @@ pub const LOCALPLAYER: App = App {
 pub const LOCALNOTEBOOK: App = App {
     former_ids: &["localobsidian"],
     former_names: &["Local Obsidian"],
-    former_repos: &["Anon5T4R/Local-Obsidian"],
     publisher: "Local Notebook contributors",
     icon_png: Some(include_bytes!("../assets/icons/localnotebook.png")),
     ..App::new("localnotebook", "Local Notebook", "Notes, wikilinks and attachments", "Styx-Studios/Local-Notebook")
@@ -118,7 +106,6 @@ pub const LOCALOBSIDIAN: App = LOCALNOTEBOOK;
 pub const LOCALMINDMAP: App = App {
     former_ids: &["localmind"],
     former_names: &["Local Mind"],
-    former_repos: &["Anon5T4R/Local-Mind"],
     publisher: "Local Mindmap contributors",
     icon_png: Some(include_bytes!("../assets/icons/localmindmap.png")),
     ..App::new("localmindmap", "Local Mindmap", "Mind maps with a balanced layout", "Styx-Studios/Local-Mindmap")
@@ -231,11 +218,8 @@ mod tests {
     }
 
     #[test]
-    fn every_org_app_still_finds_its_releases_under_the_personal_account() {
-        // The repos move to Styx-Studios one by one; until each moves, its releases live under Anon5T4R.
-        for app in SUITE.iter().filter(|a| a.repo.starts_with("Styx-Studios/")) {
-            assert!(app.former_repos.iter().any(|r| r.starts_with("Anon5T4R/")), "{}", app.id);
-        }
-        assert!(SUITE.iter().all(|a| !a.repo.starts_with("Anon5T4R/")));
+    fn nothing_is_fetched_from_the_personal_account_any_more() {
+        // Every repo moved to Styx-Studios and the bridge releases went out; GitHub redirects the old addresses.
+        assert!(SUITE.iter().all(|a| !a.repo.starts_with("Anon5T4R/") && !a.former_repos.iter().any(|r| r.starts_with("Anon5T4R/"))));
     }
 }

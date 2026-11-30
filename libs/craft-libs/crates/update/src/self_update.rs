@@ -217,6 +217,20 @@ fn msi_step(app: &App, exe: &Path) -> Result<crate::msi_migrate::Step, String> {
     crate::msi_migrate::windows::step(app, exe)
 }
 
+/// The program names a portable update may bring, the running one first: a copy started under a
+/// former name (before a rename) takes the program under the app's current name.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn portable_program_names(app: &App, running: &std::ffi::OsStr) -> Vec<OsString> {
+    let mut names = vec![running.to_os_string()];
+    for stem in app.stems() {
+        let name = OsString::from(format!("{stem}.exe"));
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 /// Whether the helper starts the app after the update step: always after a successful one, and
 /// after a failed one only while its exe is still there.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -701,8 +715,11 @@ pub fn finish(app: &App, args: &[OsString]) -> Option<Result<(), String>> {
     if let Err(e) = &done {
         record_failure(&paths, e);
     }
-    // The new app, or the old one when the step failed.
-    let exe = if done.is_ok() { exe_after_msi(app, registered, &exe) } else { exe };
+    // The new app (a portable copy may now run under the app's new name), or the old one when the step failed.
+    let (exe, done) = match done {
+        Ok(started) => (exe_after_msi(app, registered, &started), Ok(())),
+        Err(e) => (exe, Err(e)),
+    };
     // A failed move can leave no program to start; its recorded error already says how to get
     // the app back, and a restart error must not replace it.
     if !restarts(done.is_ok(), exe.is_file()) {
@@ -904,7 +921,8 @@ mod wait_watch {
 /// Waits up to `wait` for `pid` to exit, does `step` once it has, and removes the download either
 /// way. The MSI, and every program in the portable zip, must be signed like `reference`.
 #[cfg(windows)]
-fn run_step(app: &App, reference: &Path, pid: u32, exe: &Path, step: &Finish, wait: std::time::Duration) -> Result<(), String> {
+/// Returns the program to start afterwards: `exe`, or the renamed program a portable update put beside it.
+fn run_step(app: &App, reference: &Path, pid: u32, exe: &Path, step: &Finish, wait: std::time::Duration) -> Result<PathBuf, String> {
     #[cfg(test)]
     wait_watch::entered(pid);
     // The test hook needs the result, so it is stored rather than consumed by the branch.
@@ -914,13 +932,31 @@ fn run_step(app: &App, reference: &Path, pid: u32, exe: &Path, step: &Finish, wa
     let result = if waited {
         match step {
             Finish::Msi(msi) => {
-                signed_like(app, reference, msi).and_then(|()| msi_step(app, exe)).and_then(|step| crate::msi_migrate::windows::run(msi, &step))
+                signed_like(app, reference, msi)
+                    .and_then(|()| msi_step(app, exe))
+                    .and_then(|step| crate::msi_migrate::windows::run(msi, &step))
+                    .map(|()| exe.to_path_buf())
             }
             Finish::Portable { zip, tmp } => match (exe.parent(), exe.file_name()) {
-                (Some(dir), Some(executable)) => crate::portable::unpack_over(zip, tmp, dir, executable, &|file| {
-                    // The expected executable must be signed even when its contents aren't a PE file.
-                    if file.file_name() == Some(executable) || is_program(file) { signed_like(app, reference, file) } else { Ok(()) }
-                }),
+                (Some(dir), Some(running)) => {
+                    let names = portable_program_names(app, running);
+                    crate::portable::unpack_over(zip, tmp, dir, &names, &|file| {
+                        // The expected executable must be signed even when its contents aren't a PE file.
+                        if file.file_name().is_some_and(|n| names.iter().any(|name| name == n)) || is_program(file) {
+                            signed_like(app, reference, file)
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .map(|installed| {
+                        let new = dir.join(&installed);
+                        if !installed.eq_ignore_ascii_case(running) {
+                            // The program under the old name would stay behind at the old version.
+                            let _ = std::fs::remove_file(exe);
+                        }
+                        new
+                    })
+                }
                 _ => Err(format!("{} isn't in a folder", app.name)),
             },
         }
@@ -1537,6 +1573,15 @@ mod tests {
     fn the_restarted_launcher_does_not_inherit_a_pretend_version() {
         let cmd = helper_command(&crate::suite::LAUNCHER, 1, &[std::ffi::OsStr::new("/usr/bin/true")]);
         assert!(cmd.get_envs().any(|(k, v)| k == PRETEND_VAR && v.is_none()), "the helper must remove {PRETEND_VAR}");
+    }
+
+    #[test]
+    fn a_portable_copy_under_a_former_name_takes_the_renamed_program() {
+        let names = |app: &App, running: &str| portable_program_names(app, running.as_ref()).into_iter().map(|n| n.into_string().unwrap()).collect::<Vec<_>>();
+        assert_eq!(names(&crate::suite::LOCALWRITER, "localoffice.exe"), ["localoffice.exe", "localwriter.exe", "wordcraft.exe"]);
+        assert_eq!(names(&crate::suite::LOCALWRITER, "LocalWriter.exe"), ["LocalWriter.exe", "localoffice.exe", "wordcraft.exe"]);
+        // Local Player's program keeps its old name, which stays first.
+        assert_eq!(names(&crate::suite::LOCALPLAYER, "local-player-rs.exe"), ["local-player-rs.exe", "local-player.exe"]);
     }
 
     #[test]

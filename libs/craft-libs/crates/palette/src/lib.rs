@@ -57,6 +57,8 @@ pub struct Palette {
     selected: usize,
     /// Focus the box on the first frame after opening.
     focus: bool,
+    /// Put the list back at its top on the next frame (after opening, and when the query changes).
+    to_top: bool,
 }
 
 impl Palette {
@@ -73,6 +75,7 @@ impl Palette {
         self.query.clear();
         self.selected = 0;
         self.focus = true;
+        self.to_top = true;
     }
 
     pub fn close(&mut self) {
@@ -137,13 +140,19 @@ impl Palette {
                     }
                     if edit.changed() {
                         self.selected = 0;
+                        self.to_top = true;
                     }
                     ui.add_space(4.0);
                     if found.is_empty() {
                         ui.label(egui::RichText::new(labels.empty).weak());
                         return;
                     }
-                    egui::ScrollArea::vertical().max_height(320.0).id_salt("craft-palette-list").show(ui, |ui| {
+                    // The list keeps its scroll between frames (fixed id), so a reopened palette would start where the last one stopped.
+                    let mut list = egui::ScrollArea::vertical().max_height(320.0).id_salt("craft-palette-list");
+                    if std::mem::take(&mut self.to_top) {
+                        list = list.vertical_scroll_offset(0.0);
+                    }
+                    list.show(ui, |ui| {
                         for (row, &index) in found.iter().enumerate() {
                             let Some(command) = commands.get(index) else { continue };
                             let selected = row == self.selected;
