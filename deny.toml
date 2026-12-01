@@ -35,6 +35,13 @@ ignore = true
 multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
+deny = [
+    # No embedded C (audit A-005): `aws-lc-*` is not in the lock; `ring` only sits there as an
+    # unused option of rustls-webpki.
+    { crate = "aws-lc-sys" },
+    { crate = "aws-lc-rs" },
+    { crate = "ring" },
+]
 
 [sources]
 unknown-registry = "deny"
