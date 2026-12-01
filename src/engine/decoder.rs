@@ -617,12 +617,32 @@ mod tests {
         assert!(to_stereo(&[], 0).is_empty());
     }
 
+    /// Contador dos arquivos temporários de teste: dois pedidos no mesmo instante não podem dar no
+    /// mesmo nome.
+    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     /// Grava `bytes` num arquivo temporário com a extensão dada.
     fn temp_media(ext: &str, bytes: &[u8]) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let path = std::env::temp_dir().join(format!("lp-rs-{}-{nanos}.{ext}", std::process::id()));
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(temp_media_name(std::process::id(), nanos, seq, ext));
         assert!(std::fs::write(&path, bytes).is_ok(), "gravar arquivo de teste");
         path
+    }
+
+    /// O nome do arquivo temporário: pid, instante e o contador. Só o instante não basta: testes
+    /// paralelos no mesmo processo pedem o mesmo instante (o relógio do Windows não avança entre
+    /// duas chamadas) e um sobrescrevia o arquivo do outro.
+    fn temp_media_name(pid: u32, nanos: u128, seq: u64, ext: &str) -> String {
+        format!("lp-rs-{pid}-{nanos}-{seq}.{ext}")
+    }
+
+    #[test]
+    fn arquivos_temporarios_do_mesmo_instante_nao_colidem() {
+        let a = temp_media_name(7, 42, 0, "wav");
+        let b = temp_media_name(7, 42, 1, "wav");
+        assert_ne!(a, b, "dois pedidos no mesmo instante deram no mesmo arquivo");
+        assert!(a.ends_with(".wav") && b.ends_with(".wav"));
     }
 
     /// Frame MPEG-1 Layer III 128 kbps/44,1 kHz estéreo (417 bytes). O payload
