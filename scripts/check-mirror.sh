@@ -8,7 +8,7 @@
 # Crates do craft-libs que não vêm do local-libs (craft-ui, craft-i18n...) não entram.
 # Uso: scripts/check-mirror.sh   (na raiz do app, dentro de um checkout git)
 set -euo pipefail
-src_url=${LOCAL_LIBS_URL:-https://github.com/Anon5T4R/local-libs.git}
+src_url=${LOCAL_LIBS_URL:-https://github.com/Styx-Studios/local-libs.git}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 git clone -q --bare --filter=blob:none "$src_url" "$work/src.git"
