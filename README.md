@@ -6,7 +6,7 @@
 
 <p align="center">
   A video and audio player for Windows and Linux whose file readers and decoders are written in Rust.<br>
-  <a href="https://github.com/Anon5T4R/Local-Player/releases/latest">Download</a> ·
+  <a href="https://github.com/Styx-Studios/Local-Player/releases/latest">Download</a> ·
   <a href="ROADMAP.md">Roadmap and status</a> ·
   <a href="#where-it-comes-from">Where it comes from</a> ·
   <a href="#how-it-is-made">How it is made</a>
@@ -52,7 +52,7 @@ BT.2020 color gamut, advanced ASS effects, older codecs like MPEG-4 Part 2 or VC
 ## Download
 
 Windows 10/11 (x64): `.msi` installer or portable `.zip`. Linux (x86_64): `.AppImage` or `.tar.gz`.
-All in [Releases](https://github.com/Anon5T4R/Local-Player/releases/latest). macOS is not published.
+All in [Releases](https://github.com/Styx-Studios/Local-Player/releases/latest). macOS is not published.
 
 Each file is signed with [minisign](https://jedisct1.github.io/minisign/), the same key as every
 Local app:
@@ -144,7 +144,7 @@ to finish; use `cmd /c "local-player-rs --bench film.mkv"` in scripts.
 ## Build from source
 
 ```sh
-git clone https://github.com/Anon5T4R/Local-Player
+git clone https://github.com/Styx-Studios/Local-Player
 cd Local-Player
 cargo build --release
 ```
