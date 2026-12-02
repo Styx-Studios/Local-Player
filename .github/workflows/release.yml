@@ -129,7 +129,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          find . -type f ! -name 'SHA256SUMS.txt' -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt
+          find . -type f ! -name 'SHA256SUMS.txt' -execdir sha256sum {} + | sort -k 2 > SHA256SUMS.txt
       - name: Assina os assets (minisign)
         run: |
           set -euo pipefail
