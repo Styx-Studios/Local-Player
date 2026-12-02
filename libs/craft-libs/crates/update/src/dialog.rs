@@ -398,7 +398,9 @@ impl CheckResultDialog {
                         if !matches!(status, Status::Checking) {
                             // Where the answer came from, quietly: a renamed or moved app shows which repository it asks.
                             ui.add_space(4.0);
-                            ui.label(RichText::new(format!("Checked {}", self.app.repo_url().trim_start_matches("https://"))).size(10.5).color(text_muted));
+                            ui.label(
+                                RichText::new(format!("Checked {}", self.app.repo_url().trim_start_matches("https://"))).size(10.5).color(text_muted),
+                            );
                         }
 
                         if !matches!(status, Status::Checking) {

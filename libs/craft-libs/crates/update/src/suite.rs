@@ -113,6 +113,15 @@ pub const LOCALMINDMAP: App = App {
 /// Local Mindmap's old name (Local Mind).
 #[deprecated(note = "renamed: use LOCALMINDMAP")]
 pub const LOCALMIND: App = LOCALMINDMAP;
+pub const LOCALAGENDA: App = App {
+    publisher: "Local Agenda contributors",
+    ..App::new(
+        "localagenda",
+        "Local Agenda",
+        "Calendar, tasks and reminders that work offline, with no account; syncs through any folder.",
+        "Styx-Studios/Local-Agenda",
+    )
+};
 pub const CADCRAFT: App = App::new("cadcraft", "CADCraft", "Computer-aided design and drafting", "storytold/cadcraft");
 pub const GRIDCRAFT: App = App::new("gridcraft", "GridCraft", "Spreadsheets and data", "storytold/gridcraft");
 
@@ -122,7 +131,7 @@ pub const GRIDCRAFT: App = App::new("gridcraft", "GridCraft", "Spreadsheets and 
 pub const LAUNCHER: App = App::new("artcraft-launcher", "ArtCraft Launcher", "Installs and updates the Craft App Suite", "storytold/craft-launcher");
 
 /// The Craft App Suite, in getartcraft.com's display order.
-pub const SUITE: [App; 26] = [
+pub const SUITE: [App; 27] = [
     PHOTOCRAFT,
     LOCALIMAGE,
     LOCALRASTER,
@@ -147,6 +156,7 @@ pub const SUITE: [App; 26] = [
     LOCALPLAYER,
     LOCALNOTEBOOK,
     LOCALMINDMAP,
+    LOCALAGENDA,
     CADCRAFT,
     GRIDCRAFT,
 ];
@@ -203,6 +213,10 @@ mod tests {
         assert_eq!(by_id("localvector").map(|a| (a.publisher, a.repo)), Some(("Local Vector contributors", "Styx-Studios/Local-Vector")));
         assert_eq!(by_id("localslides").map(|a| (a.name, a.publisher)), Some(("Local Slides", "Local Slides contributors")));
         assert_eq!(by_id("localsheets").map(|a| (a.name, a.publisher, a.repo)), Some(("Local Sheets", "Anon5T4R", "Styx-Studios/Local-Sheets")));
+        assert_eq!(
+            by_id("localagenda").map(|a| (a.name, a.publisher, a.repo)),
+            Some(("Local Agenda", "Local Agenda contributors", "Styx-Studios/Local-Agenda"))
+        );
         assert_eq!(by_id("local-image").map(|a| a.publisher), Some("LocalImage contributors"));
         assert_eq!(by_id("local-keys").map(|a| a.publisher), Some("LocalKeys contributors"));
         assert_eq!(by_id("local-utils").map(|a| a.publisher), Some("Local Utils contributors"));

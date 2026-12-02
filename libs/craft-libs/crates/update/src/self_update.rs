@@ -931,12 +931,10 @@ fn run_step(app: &App, reference: &Path, pid: u32, exe: &Path, step: &Finish, wa
     wait_watch::returned(pid, waited);
     let result = if waited {
         match step {
-            Finish::Msi(msi) => {
-                signed_like(app, reference, msi)
-                    .and_then(|()| msi_step(app, exe))
-                    .and_then(|step| crate::msi_migrate::windows::run(msi, &step))
-                    .map(|()| exe.to_path_buf())
-            }
+            Finish::Msi(msi) => signed_like(app, reference, msi)
+                .and_then(|()| msi_step(app, exe))
+                .and_then(|step| crate::msi_migrate::windows::run(msi, &step))
+                .map(|()| exe.to_path_buf()),
             Finish::Portable { zip, tmp } => match (exe.parent(), exe.file_name()) {
                 (Some(dir), Some(running)) => {
                     let names = portable_program_names(app, running);
@@ -1577,7 +1575,9 @@ mod tests {
 
     #[test]
     fn a_portable_copy_under_a_former_name_takes_the_renamed_program() {
-        let names = |app: &App, running: &str| portable_program_names(app, running.as_ref()).into_iter().map(|n| n.into_string().unwrap()).collect::<Vec<_>>();
+        let names = |app: &App, running: &str| {
+            portable_program_names(app, running.as_ref()).into_iter().map(|n| n.into_string().unwrap()).collect::<Vec<_>>()
+        };
         assert_eq!(names(&crate::suite::LOCALWRITER, "localoffice.exe"), ["localoffice.exe", "localwriter.exe", "wordcraft.exe"]);
         assert_eq!(names(&crate::suite::LOCALWRITER, "LocalWriter.exe"), ["LocalWriter.exe", "localoffice.exe", "wordcraft.exe"]);
         // Local Player's program keeps its old name, which stays first.
