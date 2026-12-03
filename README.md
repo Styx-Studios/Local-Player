@@ -64,8 +64,8 @@ minisign -Vm <file> -P RWTqN+hTTCFbDCGCA1cEJRLp2FSluxIUiJfqdoAYwkwNNVH5MTYH8qSN
 ## Network and privacy
 
 - The player never sends anything about what you watch.
-- On start it asks GitHub if a newer version exists, and downloads it only if you accept. There is
-  no setting to turn the check off yet.
+- On start it asks GitHub if a newer version exists, and downloads it only if you accept.
+  "Check for updates at startup" in Settings turns that off; the manual check stays.
 - No account, analytics or crash reporting. The diagnostic logs below stay in your user folder.
 
 Security notes, all checkable in this repository:
