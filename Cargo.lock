@@ -3137,7 +3137,7 @@ checksum = "4744e383959f0db86ede514b809b1c53251889093803c05267acc7d4e7030d70"
 
 [[package]]
 name = "local-player-rs"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "cpal",
  "craft-desktop-theme",
