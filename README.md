@@ -54,12 +54,9 @@ BT.2020 color gamut, advanced ASS effects, older codecs like MPEG-4 Part 2 or VC
 Windows 10/11 (x64): `.msi` installer or portable `.zip`. Linux (x86_64): `.AppImage` or `.tar.gz`.
 All in [Releases](https://github.com/Styx-Studios/Local-Player/releases/latest). macOS is not published.
 
-Each file is signed with [minisign](https://jedisct1.github.io/minisign/), the same key as every
-Local app:
-
-```sh
-minisign -Vm <file> -P RWTqN+hTTCFbDCGCA1cEJRLp2FSluxIUiJfqdoAYwkwNNVH5MTYH8qSN
-```
+Each release has a `SHA256SUMS.txt` with the SHA-256 of every file. To check a download, compare
+its hash with the file's line there (`sha256sum <file>` on Linux, `Get-FileHash <file>` in
+PowerShell). The in-app updater makes the same check and refuses a file that doesn't match.
 
 ## Network and privacy
 
@@ -153,7 +150,7 @@ cargo build --release
 
 Local Player follows the same rules as every Local app: local files and no account, Rust only
 (including the UI and the cryptography), one self-contained repository per app, governed
-dependencies, signed releases built from a tag, and MCP so agents can use the app. Most of the code
+dependencies, releases built from a tag, and MCP so agents can use the app. Most of the code
 is written by AI coding agents (Claude Code and OpenCode) from written plans, reviewed by the
 maintainer and held to the same checks and CI. The reasons for each decision:
 [How we make the Local apps](https://github.com/Styx-Studios/.github/blob/main/profile/README.md#how-we-make-the-local-apps).

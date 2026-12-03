@@ -122,6 +122,17 @@ pub const LOCALAGENDA: App = App {
         "Styx-Studios/Local-Agenda",
     )
 };
+/// Local Sound's publisher is the installer's Manufacturer (`packaging/windows/localsound.wxs`).
+pub const LOCALSOUND: App = App {
+    publisher: "Local Sound contributors",
+    icon_png: Some(include_bytes!("../assets/icons/localsound.png")),
+    ..App::new(
+        "localsound",
+        "Local Sound",
+        "Multitrack audio workstation: tracks, mixer, built-in plugins, MIDI and score.",
+        "Styx-Studios/Local-Sound",
+    )
+};
 pub const CADCRAFT: App = App::new("cadcraft", "CADCraft", "Computer-aided design and drafting", "storytold/cadcraft");
 pub const GRIDCRAFT: App = App::new("gridcraft", "GridCraft", "Spreadsheets and data", "storytold/gridcraft");
 
@@ -131,7 +142,7 @@ pub const GRIDCRAFT: App = App::new("gridcraft", "GridCraft", "Spreadsheets and 
 pub const LAUNCHER: App = App::new("artcraft-launcher", "ArtCraft Launcher", "Installs and updates the Craft App Suite", "storytold/craft-launcher");
 
 /// The Craft App Suite, in getartcraft.com's display order.
-pub const SUITE: [App; 27] = [
+pub const SUITE: [App; 28] = [
     PHOTOCRAFT,
     LOCALIMAGE,
     LOCALRASTER,
@@ -157,6 +168,7 @@ pub const SUITE: [App; 27] = [
     LOCALNOTEBOOK,
     LOCALMINDMAP,
     LOCALAGENDA,
+    LOCALSOUND,
     CADCRAFT,
     GRIDCRAFT,
 ];

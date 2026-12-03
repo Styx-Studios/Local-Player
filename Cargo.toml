@@ -15,7 +15,6 @@ publish = false
 [patch.crates-io]
 # craft-libs vendored: o workspace do FilmCraft (libs/filmcraft) aponta pra
 # estes paths também; o patch cobre qualquer resolução vinda da registry.
-craft-docpath = { path = "libs/craft-libs/crates/docpath" }
 craft-media = { path = "libs/craft-libs/crates/media" }
 ecolor = { path = "libs/egui/crates/ecolor/" }
 emath = { path = "libs/egui/crates/emath/" }
@@ -29,8 +28,6 @@ egui_extras = { path = "libs/egui/crates/egui_extras/" }
 egui_kittest = { path = "libs/egui/crates/egui_kittest/" }
 egui_system_font_provider = { path = "libs/egui/crates/egui_system_font_provider/" }
 eframe = { path = "libs/egui/crates/eframe/" }
-egui_demo_lib = { path = "libs/egui/crates/egui_demo_lib/" }
-egui_inspection = { path = "libs/egui/crates/egui_inspection/" }
 winit = { path = "libs/winit/" }
 # // local-player-rs: fork do rustls-rustcrypto (experimento TLS puro do updater).
 # O upstream 0.0.2-alpha puxa rustls-webpki 0.102 só pelas constantes `alg_id`;
