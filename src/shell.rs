@@ -1,5 +1,6 @@
 //! A casca da suíte no Player: os botões da barra de cima (engrenagem, tema, lupa), a janela de Configurações
-//! (idioma, tema e Sobre) e a paleta de comandos. Os comandos rodam o mesmo código dos botões e das teclas.
+//! (idioma, tema, verificação de atualização ao abrir e Sobre) e a paleta de comandos. Os comandos rodam o mesmo
+//! código dos botões e das teclas.
 
 use crate::i18n::{self, tr, tr_fmt};
 use crate::{MEDIA_EXTS, PlayerApp, engine, theme};
@@ -13,7 +14,7 @@ fn shortcut_text(ctx: &egui::Context) -> String {
 }
 
 impl PlayerApp {
-    /// Grava o config.json (idioma e tema).
+    /// Grava o config.json (idioma, tema e a verificação de atualização ao abrir).
     fn save_config(&self) {
         let _ = self.prefs.save_to(&self.config_file);
     }
@@ -53,7 +54,8 @@ impl PlayerApp {
         }
     }
 
-    /// Configurações: idioma, tema e a seção Sobre (versão, repositório, atualizações).
+    /// Configurações: idioma, tema, a verificação de atualização ao abrir e a seção Sobre (versão,
+    /// repositório, atualizações).
     pub(crate) fn settings_modal(&mut self, ctx: &egui::Context) {
         if !self.settings_open {
             return;
@@ -63,6 +65,7 @@ impl PlayerApp {
         let language = self.prefs.language.clone();
         let mut new_language = language.clone();
         let mut mode = self.prefs.mode();
+        let mut check_updates_at_startup = self.prefs.check_updates_at_startup;
         let status = self.updater.status().clone();
         let resp = egui::Modal::new(egui::Id::unique("settings")).show(ctx, |ui| {
             // Cabe na janela estreita: a moldura do diálogo come 40 px e a borda 16.
@@ -99,6 +102,12 @@ impl PlayerApp {
                 });
                 ui.end_row();
             });
+            // Desligada, o check do arranque não roda; o botão "Check for Updates…" continua.
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let label = ui.label(tr("Check for updates at startup"));
+                ui.checkbox(&mut check_updates_at_startup, "").labelled_by(label.id);
+            });
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(4.0);
@@ -131,6 +140,10 @@ impl PlayerApp {
         }
         if self.prefs.mode() != mode {
             self.set_mode(ctx, mode);
+        }
+        if self.prefs.check_updates_at_startup != check_updates_at_startup {
+            self.prefs.check_updates_at_startup = check_updates_at_startup;
+            self.save_config();
         }
         if check {
             self.check_updates(ctx);

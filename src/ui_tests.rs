@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use craft_icons::ThemeMode;
-use egui::accesskit::Role;
+use egui::accesskit::{Role, Toggled};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 
@@ -198,6 +198,38 @@ fn the_gear_opens_settings_with_language_and_theme() {
     // Esc fecha a janela.
     press(&mut harness, egui::Key::Escape, egui::Modifiers::NONE);
     assert!(!harness.state().settings_open);
+}
+
+/// A engrenagem abre as Configurações; a caixa "Check for updates at startup" vem marcada e, desmarcada,
+/// desliga e grava a verificação do arranque (o check manual continua no mesmo diálogo).
+#[test]
+fn unchecking_the_startup_update_check_turns_it_off() {
+    let _serial = serial();
+    let mut harness = harness(app("startup-check", Prefs::new("en", ThemeMode::Dark)));
+    click_bar(&mut harness, GEAR);
+    {
+        let checkbox = harness.get_by_label("Check for updates at startup");
+        assert_eq!(checkbox.accesskit_node().data().toggled(), Some(Toggled::True), "ligada por padrão");
+        checkbox.click_accesskit();
+    }
+    harness.run_steps(2);
+    assert_eq!(harness.get_by_label("Check for updates at startup").accesskit_node().data().toggled(), Some(Toggled::False));
+    assert!(!harness.state().prefs.check_updates_at_startup);
+    // O caminho de gravação é o mesmo do idioma e do tema: o config.json de teste guarda a escolha.
+    let saved = Prefs::load_from(&harness.state().config_file);
+    assert!(!saved.check_updates_at_startup);
+    // O "Check for Updates…" continua disponível para a verificação manual.
+    harness.get_by_label("Check for Updates…");
+}
+
+/// A verificação do arranque obedece à opção de Configurações: ligada por padrão, não roda quando a
+/// pessoa a desliga. (A decisão é testada isolada: chamá-la de verdade dispara uma consulta de rede.)
+#[test]
+fn the_startup_update_check_follows_the_preference() {
+    let prefs = Prefs::new("en", ThemeMode::Dark);
+    assert!(PlayerApp::wants_the_startup_update_check(&prefs), "ligada por padrão");
+    let prefs = Prefs { check_updates_at_startup: false, ..prefs };
+    assert!(!PlayerApp::wants_the_startup_update_check(&prefs), "rodaria com a opção desligada");
 }
 
 /// A lupa e o Ctrl+K abrem a paleta; Enter roda o comando escolhido.

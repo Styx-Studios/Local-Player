@@ -42,6 +42,7 @@
 	Search commands ({shortcut})	Buscar comandos ({shortcut})
 	No command matches.	Nenhum comando encontrado.
 	Check for Updates…	Verificar atualizações…
+	Check for updates at startup	Verificar atualizações ao abrir
 	Checking for updates…	Verificando atualizações…
 	About Local Player	Sobre o Local Player
 	version {version}	versão {version}

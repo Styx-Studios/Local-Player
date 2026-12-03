@@ -1,5 +1,6 @@
-//! As preferências do app (idioma e tema) num JSON pequeno na pasta de config: `%APPDATA%\local-player-rs` no
-//! Windows, `$XDG_CONFIG_HOME/local-player-rs` ou `~/.config/local-player-rs` fora dele. Só essas duas escolhas moram aqui.
+//! As preferências do app (idioma, tema e a verificação de atualização ao abrir) num JSON pequeno na pasta de
+//! config: `%APPDATA%\local-player-rs` no Windows, `$XDG_CONFIG_HOME/local-player-rs` ou
+//! `~/.config/local-player-rs` fora dele. Só essas escolhas moram aqui.
 //!
 //! Ler é tolerante: arquivo ausente ou ilegível dá o padrão, e os valores gravados pelas versões até a 0.6.x
 //! (`"lang": "Pt"`, ids de tema velhos) caem no equivalente — nunca impedem o app de abrir.
@@ -19,10 +20,19 @@ pub struct Prefs {
     /// `system` (segue o sistema), `light` ou `dark`: os ids de `craft_icons::ThemeMode`.
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// Procurar uma release nova ao abrir o app. Ligada por padrão: a consulta do arranque roda e o prompt do
+    /// updater abre se houver release nova. Desligada, a consulta não roda (o "Check for Updates…" das
+    /// Configurações continua funcionando).
+    #[serde(default = "default_check_updates")]
+    pub check_updates_at_startup: bool,
 }
 
 fn auto_language() -> String {
     i18n::AUTO.to_string()
+}
+
+fn default_check_updates() -> bool {
+    true
 }
 
 fn default_theme() -> String {
@@ -31,7 +41,7 @@ fn default_theme() -> String {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { language: auto_language(), theme: default_theme() }
+        Self { language: auto_language(), theme: default_theme(), check_updates_at_startup: default_check_updates() }
     }
 }
 
@@ -39,7 +49,7 @@ impl Prefs {
     /// Preferências de um idioma e um modo (os testes montam o app com elas).
     #[cfg(test)]
     pub fn new(language: &str, theme: craft_icons::ThemeMode) -> Self {
-        Self { language: language.to_string(), theme: theme.id().to_string() }
+        Self { language: language.to_string(), theme: theme.id().to_string(), check_updates_at_startup: true }
     }
 
     /// O modo de tema salvo; id desconhecido cai no Automático.
@@ -117,5 +127,23 @@ mod tests {
         assert_eq!(Prefs::load_from(&path), Prefs::new("pt-br", ThemeMode::Dark));
         std::fs::write(&path, r#"{"theme":"PunkPrincess","lang":"Klingon"}"#).expect("grava");
         assert_eq!(Prefs::load_from(&path), Prefs::default());
+    }
+
+    #[test]
+    fn the_update_check_choice_comes_back() {
+        let path = scratch("update-check");
+        let mut prefs = Prefs::new("en", ThemeMode::Light);
+        prefs.check_updates_at_startup = false;
+        prefs.save_to(&path).expect("grava");
+        assert!(!Prefs::load_from(&path).check_updates_at_startup);
+    }
+
+    /// Um config.json de antes da opção (sem o campo) abre com a verificação ao abrir ligada.
+    #[test]
+    fn an_old_file_without_the_update_check_opens_checking() {
+        let path = scratch("old-update-check");
+        std::fs::create_dir_all(path.parent().expect("pasta")).expect("pasta");
+        std::fs::write(&path, r#"{"language":"es","theme":"dark"}"#).expect("grava");
+        assert!(Prefs::load_from(&path).check_updates_at_startup);
     }
 }
