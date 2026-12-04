@@ -27,7 +27,7 @@ fn main() {
         }
         Some("check") => check(),
         Some("fmt") => fmt().unwrap_or_else(|e| die(&e)),
-        Some("ci") => ci().unwrap_or_else(|e| die(&e)),
+        Some("ci") => wix_check::around(ci).unwrap_or_else(|e| die(&e)),
         Some("wix") => wix_check::run().unwrap_or_else(|e| die(&e)),
         _ => die("uso: cargo xtask <ci|fmt|wix|version set X.Y.Z|check>"),
     }
@@ -157,7 +157,6 @@ fn fmt() -> Result<(), String> {
 /// `cargo xtask ci`: o gate local — o mesmo que `.github/workflows/ci.yml`, na ordem dele, parando na
 /// primeira falha (um build local por vez: `MEMORY.md` §4 do dev-notes).
 fn ci() -> Result<(), String> {
-    wix_check::run()?;
     fmt()?;
     let mut c = cargo();
     c.args(["clippy", "--locked", "--all-targets", "--", "-D", "warnings"]);

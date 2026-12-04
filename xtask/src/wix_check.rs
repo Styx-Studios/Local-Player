@@ -2,7 +2,9 @@
 //! `wix-check.py` (local-libs/scripts) compiles each one with stand-in binaries, in seconds and without a
 //! release build, so an MSI error shows up before the tag. Runs at the start of `cargo xtask ci` on
 //! Windows; skipped with a note when the script, WiX or Python is missing (the release workflow still
-//! builds the real MSI). The same file in every craft app.
+//! builds the real MSI), and the note is repeated when `ci` ends. `WIX_CHECK_REQUIRED=1` turns the skip
+//! into an error. The same file in every craft app (the template's copy is the source; check-workflows.py
+//! compares them).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,23 +13,37 @@ use std::process::Command;
 /// from the repository, so a worktree under `worktree-claude\` finds it too. `WIX_CHECK_PY` overrides.
 const SCRIPT: &str = "Styx-Studios-Crates/local-libs/scripts/wix-check.py";
 
+/// `cargo xtask wix`.
 pub fn run() -> Result<(), String> {
+    check().map(|_| ())
+}
+
+/// `cargo xtask ci`: the installer check first, then the gate, then the skip note again (it has
+/// scrolled away by then).
+pub fn around<F: FnOnce() -> Result<(), String>>(gate: F) -> Result<(), String> {
+    let skipped = check()?;
+    let result = gate();
+    if let Some(note) = skipped {
+        eprintln!("note: {note}");
+    }
+    result
+}
+
+/// `Ok(Some(note))` when the check was skipped; with `WIX_CHECK_REQUIRED=1` a skip is an error.
+fn check() -> Result<Option<String>, String> {
     if !cfg!(windows) {
-        return Ok(());
+        return Ok(None);
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().ok_or("xtask: the crate has no parent folder")?.to_path_buf();
     let Some(script) = find_script(&root) else {
-        eprintln!("note: {SCRIPT} not found above {}: installer check skipped (WIX_CHECK_PY sets it)", root.display());
-        return Ok(());
+        return skip(format!("{SCRIPT} not found above {} (WIX_CHECK_PY sets it)", root.display()));
     };
     if !works("wix", &["--version"]) {
-        eprintln!("note: WiX not installed (dotnet tool install --global wix --version 5.0.2): installer check skipped");
-        return Ok(());
+        return skip("WiX not installed (dotnet tool install --global wix --version 5.0.2)".into());
     }
     // `python` can be the Microsoft Store stub, which exits with an error: then try the launcher.
     let Some(python) = ["python", "py"].into_iter().find(|p| works(p, &["--version"])) else {
-        eprintln!("note: Python not found: installer check skipped");
-        return Ok(());
+        return skip("Python not found".into());
     };
     let dir = root.join("packaging").join("windows");
     let mut sources: Vec<String> = std::fs::read_dir(&dir)
@@ -57,12 +73,21 @@ pub fn run() -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+fn skip(why: String) -> Result<Option<String>, String> {
+    let note = format!("installer check skipped: {why}");
+    if std::env::var_os("WIX_CHECK_REQUIRED").is_some_and(|v| v == "1") {
+        return Err(format!("{note} (WIX_CHECK_REQUIRED=1)"));
+    }
+    eprintln!("note: {note}");
+    Ok(Some(note))
 }
 
 fn find_script(root: &Path) -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("WIX_CHECK_PY") {
-        return Some(PathBuf::from(p));
+        return Some(PathBuf::from(p)).filter(|p| p.is_file());
     }
     root.ancestors().map(|a| a.join(SCRIPT)).find(|p| p.is_file())
 }
