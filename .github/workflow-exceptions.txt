@@ -1,7 +1,8 @@
 # Differences from the local-app-template workflows (ci.yml, release.yml) that this app keeps on purpose.
 # Checked by check-workflows.py (dev-notes, Styx-Studios-Crates/scripts): any other difference is an error.
 # Change a workflow -> run `check-workflows.py --write <app>` and give every new block its reason.
-# "subst" lines rename the template's placeholders; each "@@ file | reason" block is one diff hunk
+# "subst" lines rename the template's placeholders; "extra path | reason" lists the workflows and composite
+# actions the template does not have; each "@@ file | reason" block is one diff hunk
 # ("-" template, "+" this app, " " context).
 
 subst com.localapp.app => ai.storyteller.local-player
@@ -77,29 +78,3 @@ subst Local App => Local Player
 -              libxkbcommon-dev ninja-build && ok=1 && break
 +            sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y pkg-config libasound2-dev libxcb1-dev libxrandr-dev libxi-dev libxcursor-dev libxkbcommon-dev zsync && ok=1 && break
              echo "apt: attempt $try failed - retrying in 20s (runner mirror blip)"
-
-@@ release.yml | fixed release notes text instead of --generate-notes
-           find . -type f ! -name 'SHA256SUMS.txt' -execdir sha256sum {} + | sed 's#^\([0-9a-f]*\) [ *]\./#\1  #' | sort -k 2 > SHA256SUMS.txt
--      - name: Publish the release (idempotent)
-+      - name: Criar release
-+        env:
-+          GH_TOKEN: ${{ github.token }}
-         run: |
-           set -euo pipefail
--          tag="${GITHUB_REF_NAME}"
--          files=(dist/windows/* dist/linux/* dist/arch/* dist/SHA256SUMS.txt)
--          if gh release view "$tag" > /dev/null 2>&1; then
--            gh release upload "$tag" "${files[@]}" --clobber
--          else
--            gh release create "$tag" "${files[@]}" \
--              --title "Local Player ${tag}" --generate-notes
--          fi
--        env:
--          GH_TOKEN: ${{ github.token }}
-+          gh release create "${GITHUB_REF_NAME}" \
-+            --repo "$GITHUB_REPOSITORY" \
-+            --title "Local Player ${GITHUB_REF_NAME}" \
-+            --notes "Player de mídia 100% local e offline em Rust puro." \
-+            dist/windows/* dist/linux/* dist/arch/* dist/SHA256SUMS.txt \
-+          || gh release upload "${GITHUB_REF_NAME}" --repo "$GITHUB_REPOSITORY" --clobber \
-+            dist/windows/* dist/linux/* dist/arch/* dist/SHA256SUMS.txt

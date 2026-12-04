@@ -140,15 +140,16 @@ jobs:
           set -euo pipefail
           cd dist
           find . -type f ! -name 'SHA256SUMS.txt' -execdir sha256sum {} + | sed 's#^\([0-9a-f]*\) [ *]\./#\1  #' | sort -k 2 > SHA256SUMS.txt
-      - name: Criar release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Publish the release (idempotent)
         run: |
           set -euo pipefail
-          gh release create "${GITHUB_REF_NAME}" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Local Player ${GITHUB_REF_NAME}" \
-            --notes "Player de mídia 100% local e offline em Rust puro." \
-            dist/windows/* dist/linux/* dist/arch/* dist/SHA256SUMS.txt \
-          || gh release upload "${GITHUB_REF_NAME}" --repo "$GITHUB_REPOSITORY" --clobber \
-            dist/windows/* dist/linux/* dist/arch/* dist/SHA256SUMS.txt
+          tag="${GITHUB_REF_NAME}"
+          files=(dist/windows/* dist/linux/* dist/arch/* dist/SHA256SUMS.txt)
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber
+          else
+            gh release create "$tag" "${files[@]}" \
+              --title "Local Player ${tag}" --generate-notes
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
