@@ -1,16 +1,16 @@
 name: Release
 
-# Tag vX.Y.Z -> builda Windows (MSI + portable) e Linux (AppImage, deb, rpm, tar.gz),
-# empacota o Arch a partir do tarball e publica tudo na GitHub Release da tag.
+# Tag vX.Y.Z -> builds Windows (MSI + portable) and Linux (AppImage, deb, rpm, tar.gz),
+# packages Arch from the tarball and publishes everything to the tag's GitHub Release.
 #
-# Antes da primeira tag do app: `cargo xtask version set X.Y.Z` (o binário é quem reporta a versão
-# ao updater). O molde em si não tagueia.
+# Before the app's first tag: `cargo xtask version set X.Y.Z` (the binary reports the version
+# to the updater). The template itself is never tagged.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
 
-# Só o job que publica escreve no repo (permissions dele); o build roda com leitura.
+# Only the publishing job writes to the repo (its own permissions); the builds run read-only.
 permissions:
   contents: read
 
@@ -19,7 +19,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
-      - name: Defender sem varredura em tempo real (o build grava milhares de .rlib/.o)
+      - name: Defender without real-time scanning (the build writes thousands of .rlib/.o)
         shell: pwsh
         run: Set-MpPreference -DisableRealtimeMonitoring $true
       - uses: actions/checkout@v7
@@ -31,9 +31,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: WiX Toolset
         run: dotnet tool install --global wix --version 5.0.2
-      - name: Extensões WiX (UI + Util, pinadas - o MSI usa WixUI_Minimal e a Util)
+      - name: WiX extensions (UI + Util, pinned - the MSI uses WixUI_Minimal and Util)
         run: wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
-      - name: Build e pacote
+      - name: Build and package
         run: powershell -ExecutionPolicy Bypass -File packaging/windows/package.ps1
       - uses: actions/upload-artifact@v7
         with:
@@ -52,25 +52,25 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Dependências de empacotamento
+      - name: Packaging dependencies
         run: |
           ok=0
           for try in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && ok=1 && break
-            echo "apt: tentativa $try falhou — repetindo em 20s (blip de mirror do runner)"
+            echo "apt: attempt $try failed - retrying in 20s (runner mirror blip)"
             sleep 20
           done
           [ "$ok" = 1 ]
           ok=0
           for try in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y pkg-config libasound2-dev libxcb1-dev libxrandr-dev libxi-dev libxcursor-dev libxkbcommon-dev zsync && ok=1 && break
-            echo "apt: tentativa $try falhou — repetindo em 20s (blip de mirror do runner)"
+            echo "apt: attempt $try failed - retrying in 20s (runner mirror blip)"
             sleep 20
           done
           [ "$ok" = 1 ]
           curl --retry 3 --retry-all-errors -sSfL https://github.com/goreleaser/nfpm/releases/download/v2.48.0/nfpm_2.48.0_amd64.deb -o /tmp/nfpm.deb
           sudo dpkg -i /tmp/nfpm.deb
-      - name: Build e pacote
+      - name: Build and package
         run: packaging/linux/package.sh --formats "appimage deb rpm tar"
       - uses: actions/upload-artifact@v7
         with:
@@ -91,27 +91,27 @@ jobs:
         with:
           name: linux
           path: dist/release
-      - name: Pacote Arch (makepkg a partir do tarball da release)
+      - name: Arch package (makepkg from the release tarball)
         run: |
           set -euo pipefail
-          # makepkg recusa root: usuário sem privilégio constrói; fakeroot
-          # normaliza a posse dos arquivos do pacote.
+          # makepkg refuses root: an unprivileged user builds; fakeroot
+          # normalizes the ownership of the package files.
           pacman -Sy --noconfirm fakeroot >/dev/null
           useradd -m builder
           version=$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
           work=$(mktemp -d)
           cp packaging/arch/PKGBUILD "$work/"
           cp "dist/release/local-player-rs-$version-linux-x86_64.tar.gz" "$work/local-player-rs-$version-linux-x86_64.tar.gz"
-          # Fonte local (a URL da release ainda não existe neste ponto do pipeline) + checksum REAL
-          # do artefato em vez de SKIP; o pkgver é carimbado do Cargo.toml (PKGBUILD esquecido no
-          # bump já derrubou release duas vezes).
+          # Local source (the release URL does not exist yet at this point) + the REAL checksum
+          # of the artifact instead of SKIP; pkgver is stamped from Cargo.toml (a PKGBUILD left behind
+          # in a bump broke the release twice).
           sha=$(sha256sum "$work/local-player-rs-$version-linux-x86_64.tar.gz" | cut -d' ' -f1)
           sed -i "s|^pkgver=.*|pkgver=$version|; s|^source=.*|source=(\"local-player-rs-\$pkgver-linux-x86_64.tar.gz\")|; s|^sha256sums=.*|sha256sums=('$sha')|" "$work/PKGBUILD"
           chown -R builder "$work"
           cd "$work"
           su builder -c 'makepkg --noconfirm --noprogressbar -d'
-          # Asset no padrao da suite (<id>-<ver>-linux-<arch>): o pacman instala pelo .PKGINFO
-          # interno (pkgname=ai.storyteller.local-player), o nome do arquivo e so o contrato do updater.
+          # Asset named the suite's way (<id>-<ver>-linux-<arch>): pacman installs by the inner .PKGINFO
+          # (pkgname=ai.storyteller.local-player); the file name is only the updater's contract.
           mv ai.storyteller.local-player-$version-*.pkg.tar.zst "local-player-rs-$version-linux-x86_64.pkg.tar.zst"
           mv "local-player-rs-$version-linux-x86_64.pkg.tar.zst" "$GITHUB_WORKSPACE/"
           ls -lh "$GITHUB_WORKSPACE"/*.pkg.tar.zst
