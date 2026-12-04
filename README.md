@@ -151,7 +151,7 @@ cargo build --release
 Local Player follows the same rules as every Local app: local files and no account, Rust only
 (including the UI and the cryptography), one self-contained repository per app, governed
 dependencies, releases built from a tag, and MCP so agents can use the app. Most of the code
-is written by AI coding agents (Claude Code and OpenCode) from written plans, reviewed by the
+is written by AI coding agents from written plans, reviewed by the
 maintainer and held to the same checks and CI. The reasons for each decision:
 [How we make the Local apps](https://github.com/Styx-Studios/.github/blob/main/profile/README.md#how-we-make-the-local-apps).
 

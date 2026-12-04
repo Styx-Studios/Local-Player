@@ -1,83 +1,115 @@
 # AGENTS.md - Local Player
 
-Player de mídia 100% local e offline em Rust puro — daily driver do João (o
-antecessor `local-player` usava mpv + IPC). Rust puro + egui, app single-crate.
-Sem conta, sem telemetria, sem dependência de servidores de terceiros, sem
-processo externo de playback.
+100% local and offline media player in pure Rust — João's daily driver (the
+predecessor `local-player` used mpv + IPC). Pure Rust + egui, single-crate app.
+No account, no telemetry, no dependency on third-party servers, no
+external playback process.
 
-## Regras
-- **Dependências:** toda dep que entra/sai/atualiza exige `Cargo.lock` commitado +
-  linha no inventário do repo `Styx-Studios/local-deps` (regra completa em
-  `local-deps/WORKFLOW.md`).
-- **Sem fontes git:** nenhuma dependência pode apontar para `git+` (o CI valida).
-  Tudo vem do crates.io (pinado pelo lock) ou de `libs/` (vendored).
-- **Commits:** português, sem Co-Authored-By.
-- **Release:** tag `vX.Y.Z` via `release.sh`; fluxo, gate local e checklist no
-  `docs/git-protocol.md` do dev-notes.
-- **Disco:** no workspace do João vale a política de `target/` do dev-notes (`MEMORY.md` §4 — limpa o que
-  está frio ou feito, mantém durante iteração ativa); fora dele, `cargo clean` ao terminar. Builds pesados são do CI.
+## How work reaches `main` (common to every Local app)
 
-## Estrutura
-- `src/` — app single-crate (`i18n.rs`, `prefs.rs`, `theme.rs`: idioma, preferências e tema do app); `src/engine/` é o motor de playback (threads
-  próprias: decode symphonia/filmcraft, ring SPSC e saída cpal); `src/pickers.rs`:
-  seletor nativo async via rfd + pollster (portal XDG no Linux)
-- Casca da suíte = `src/shell.rs` + craft-icons + craft-palette + craft-desktop-theme
-  (espelhos do local-libs)
-- `icons/` — ícones do app (só `icon.png` 128×128; o PNG mestre maior ainda está pendente)
-- `assets/app-icon/hicolor/` — árvore de ícones commitada (gerada por `packaging/icons.sh`)
-- `libs/` — vendored, `exclude` do workspace do app:
-  - `egui/` + `winit/` — forks do padrão craft
-  - `craft-libs/` — desktop-theme, icons, palette (a casca), i18n, update e
+This repository is one of the Local apps. The suite-wide rules live in the maintainer's private
+`dev-notes` repository (`AGENTS.md`, `MEMORY.md`, `docs/git-protocol.md`, `docs/planos/padrao-craft.md`).
+**If you are an agent and that repository is not on this machine, stop and ask the maintainer before
+changing anything:** the rules below are the summary, not the whole.
+
+- **Never in the main checkout.** Work in a worktree `<root>/worktree-claude/<repo>-<topic>` on a
+  branch `claude/<topic>`, created from an up-to-date `origin/main`; push the branch. The main
+  checkout stays clean on `main`. Nothing is committed directly to `main`.
+- **Commits:** in Portuguese, one intent per commit, no `Co-Authored-By`. Everything published in the
+  repository (README, ROADMAP, docs, code comments, this file) is in English.
+- **Local gate before every push:** `cargo xtask ci` (format, clippy with `-D warnings`, build, unit
+  and kittest tests, the app's own checks, `cargo deny`, the `local-libs` mirror check). Never
+  `cargo fmt --all`: it reformats the vendored code in `libs/`. Changed `packaging/`? The gate still
+  runs: tests read the `.wxs`, `.desktop` and metainfo files.
+- **Release only through `release.sh`** (`Styx-Studios-Crates/scripts/release.sh <app> <branch> <X.Y.Z>`
+  in `dev-notes`): it merges the green branch, bumps the version, waits for CI on `main` and pushes
+  the tag; GitHub Actions builds and publishes. Never create a tag or a release by hand. Changes that
+  do not alter the binary (docs, this file, README, workflows, `deny.toml`) need no release: open a
+  pull request from the `claude/<topic>` branch, wait for green CI and merge it; no version bump, no tag.
+- **Delivery standard** for code and UI:
+  - a clean-context review of each unit before the next one;
+  - a test that fails without the change for every bug, and a test for every new function;
+    `cargo test` never reads or writes the user's real settings, files or AI connections;
+  - UI: a visual pass in light and dark, at the window's minimum width and at about 1100 px, using
+    mouse **and** keyboard;
+  - accessibility: every new or touched control has a name, the right role and works from the
+    keyboard (visible focus, Tab order, Enter/Space, Esc), with an automatic kittest check on the
+    AccessKit tree;
+  - docs that the change made false (README, ROADMAP, this file) fixed in the same change.
+- **Dependencies:** every added, removed or updated dependency needs the committed `Cargo.lock` and a
+  line in the `Styx-Studios/local-deps` inventory. No git dependencies.
+- **Shared code** (`craft-update`, `craft-mcp`, `craft-ai-ui`, `craft-icons`, `craft-palette` under
+  `libs/craft-libs/crates/`, the fonts under `assets/craft-fonts/`, and `libs/local-ai/` where the app
+  has it): these are mirrors of `Styx-Studios/local-libs` and `Styx-Studios/local-ai`. Change them at
+  the source and sync; `scripts/check-mirror.sh` fails otherwise.
+- **Secrets:** never read, copy or print keys, keystores, passphrases or `.env` files.
+
+## Rules
+- **No git sources:** no dependency may point to `git+` (CI checks this).
+  Everything comes from crates.io (pinned by the lock) or from `libs/` (vendored).
+- **Disk:** on the maintainer's workstation the `target/` policy of `dev-notes` (`MEMORY.md` §4) applies; elsewhere, `cargo clean` when done.
+
+## Structure
+- `src/` — single-crate app (`i18n.rs`, `prefs.rs`, `theme.rs`: the app's language, preferences and theme); `src/engine/` is the playback engine (its own
+  threads: symphonia/filmcraft decode, SPSC ring and cpal output); `src/pickers.rs`:
+  native async picker via rfd + pollster (XDG portal on Linux)
+- Suite shell = `src/shell.rs` + craft-icons + craft-palette + craft-desktop-theme
+  (mirrors of local-libs)
+- `icons/` — app icons (only `icon.png` 128×128; the larger master PNG is still pending)
+- `assets/app-icon/hicolor/` — committed icon tree (generated by `packaging/icons.sh`)
+- `libs/` — vendored, `exclude`d from the app's workspace:
+  - `egui/` + `winit/` — craft standard forks
+  - `craft-libs/` — desktop-theme, icons, palette (the shell), i18n, update and
     `craft-media`/`craft-docpath`
-  - `filmcraft/` — workspace próprio (`libs/filmcraft/Cargo.toml`) com os crates
-    de container/codec do FilmCraft usados pelo motor; `crates/hwdec`
-    (`filmcraft-hwdec`) é o recorte do `filmcraft-platform` do upstream: decoders de
-    hardware do Windows (Media Foundation/DXVA) e do Linux (VA-API/NVDEC) com
-    fallback SW transparente
-- `packaging/windows/package.ps1` + `local-player-rs.wxs` — MSI per-machine (WiX v5,
-  Program Files\Local Player RS) e portable zip
-- `packaging/linux/` — `package.sh` (AppImage + tar FHS + install.sh + deb/rpm),
+  - `filmcraft/` — its own workspace (`libs/filmcraft/Cargo.toml`) with the FilmCraft
+    container/codec crates used by the engine; `crates/hwdec`
+    (`filmcraft-hwdec`) is the cut-down of the upstream `filmcraft-platform`: hardware
+    decoders for Windows (Media Foundation/DXVA) and Linux (VA-API/NVDEC) with
+    transparent SW fallback
+- `packaging/windows/package.ps1` + `local-player-rs.wxs` — per-machine MSI (WiX v5,
+  Program Files\Local Player RS) and portable zip
+- `packaging/linux/` — `package.sh` (AppImage + FHS tar + install.sh + deb/rpm),
   `local-player-rs.desktop`, `local-player-rs.metainfo.xml.in`, `nfpm.yaml`, `postinst.sh`
-- `packaging/arch/PKGBUILD` — pacote Arch a partir do tarball FHS da release
+- `packaging/arch/PKGBUILD` — Arch package built from the release's FHS tarball
 
 ## Build
 ```
-cargo check                                # motor + shell (sem target/ depois: cargo clean)
+cargo check                                # engine + shell (no target/ afterwards: cargo clean)
 cargo build --locked                       # debug
-cargo test --locked                        # testes
-cargo xtask ci                             # o gate local: o mesmo que o CI (fmt, clippy, build, testes, cargo-deny,
-                                           # espelhos do local-libs)
-cargo xtask version set X.Y.Z              # bump (Cargo.toml + lock)
-cargo xtask check                          # confere as versões sincronizadas
+cargo test --locked                        # tests
+cargo xtask ci                             # the local gate: the same as CI (fmt, clippy, build, tests, cargo-deny,
+                                           # local-libs mirrors)
+cargo xtask version set X.Y.Z              # bump (Cargo.toml + lock); release.sh runs it
+cargo xtask check                          # checks that the versions are in sync
 ```
 
 ## Agent-native (MCP)
-Todo comando do app é alcançável por um agente. O servidor é `local-player-rs mcp` (stdio), sobre o
-`craft-mcp` da suíte (`libs/craft-libs/crates/mcp`, fonte `local-libs` — espelho, não editar), com
-três ferramentas: `command_list` (o catálogo: id, rótulo, menu, `appOnly` e o schema dos parâmetros),
-`command_run` (um id com `params`) e `command_batch` (passos em ordem, com `"$N.path"` puxando o
-resultado de um passo anterior). Sem cliente MCP: `local-player-rs commands [--search TEXT]` imprime
-o catálogo e `local-player-rs run --script job.json` roda os mesmos passos. O catálogo é
-`src/automation/catalogue.rs` — os comandos da paleta mais `media.probe`, que o app já tinha como
-`--probe`. Nada de ação nova.
+Every app command is reachable by an agent. The server is `local-player-rs mcp` (stdio), on top of the
+suite's `craft-mcp` (`libs/craft-libs/crates/mcp`, source `local-libs` — mirror, do not edit), with
+three tools: `command_list` (the catalogue: id, label, menu, `appOnly` and the parameter schema),
+`command_run` (one id with `params`) and `command_batch` (steps in order, with `"$N.path"` pulling the
+result of an earlier step). Without an MCP client: `local-player-rs commands [--search TEXT]` prints
+the catalogue and `local-player-rs run --script job.json` runs the same steps. The catalogue is
+`src/automation/catalogue.rs` — the palette commands plus `media.probe`, which the app already had as
+`--probe`. No new actions.
 
-Tocar precisa da janela (saída de áudio, GPU): o headless faz o que é documento do player — a
-playlist (`playlist.add_file`/`add_folder`/`clear`) — e lê metadados de contêiner (`media.probe`);
-transporte, seek, volume, legendas, viewport, diálogos e sair dizem `appOnly` e o headless os recusa
-apontando o modo live (`src/automation/session.rs`, os mesmos comandos na janela por `src/live.rs`).
+Playing needs the window (audio output, GPU): headless does what is the player's document — the
+playlist (`playlist.add_file`/`add_folder`/`clear`) — and reads container metadata (`media.probe`);
+transport, seek, volume, subtitles, viewport, dialogs and quit say `appOnly` and headless refuses them,
+pointing to live mode (`src/automation/session.rs`, the same commands in the window through `src/live.rs`).
 
-Modo live: `local-player-rs --control PORT` abre o canal JSON em `127.0.0.1` e
-`local-player-rs mcp --connect PORT` liga o MCP nele (porta nua = loopback; host que não é loopback
-é recusado antes de conectar). `--automation-read-root DIR`/`--automation-write-root DIR`
-(repetíveis, `--flag=DIR`) confinam os arquivos que os comandos leem e escrevem; uma espécie sem
-raiz não concede nada daquele acesso e, sem nenhuma flag, não há confinamento. Com um app rodando, as
-flags vão para o app. `--probe`, `--bench`, `--help` e `--version` continuam no CLI de diagnóstico.
-As três vias têm teste em `tests/agent_native.rs`.
+Live mode: `local-player-rs --control PORT` opens the JSON channel on `127.0.0.1` and
+`local-player-rs mcp --connect PORT` attaches MCP to it (bare port = loopback; a host that is not loopback
+is refused before connecting). `--automation-read-root DIR`/`--automation-write-root DIR`
+(repeatable, `--flag=DIR`) confine the files the commands read and write; a kind without a
+root grants none of that access and, with no flag at all, there is no confinement. With an app running, the
+flags go to the app. `--probe`, `--bench`, `--help` and `--version` stay in the diagnostic CLI.
+All three paths have tests in `tests/agent_native.rs`.
 
-## Upstream e a pasta `<root>/storytold`
+## Upstream and the `<root>/storytold` folder
 
-Menções a `storytold/*` em código, docs e atribuições (NOTICE/ATTRIBUTION) são referência histórica e
-obrigação de licença — nada é lido dessa pasta em build, teste ou release.
+Mentions of `storytold/*` in code, docs and attributions (NOTICE/ATTRIBUTION) are historical reference and
+a license obligation — nothing is read from that folder in build, test or release.
 
-Divergências entre o craft-libs vendored e o que o FilmCraft espera se resolvem
-**no fork** (`libs/filmcraft`), nunca em `libs/craft-libs`.
+Mismatches between the vendored craft-libs and what FilmCraft expects are resolved
+**in the fork** (`libs/filmcraft`), never in `libs/craft-libs`.
