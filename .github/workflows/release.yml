@@ -1,17 +1,23 @@
 name: Release
 
+# Tag vX.Y.Z -> builda Windows (MSI + portable) e Linux (AppImage, deb, rpm, tar.gz),
+# empacota o Arch a partir do tarball e publica tudo na GitHub Release da tag.
+#
+# Antes da primeira tag do app: `cargo xtask version set X.Y.Z` (o binário é quem reporta a versão
+# ao updater). O molde em si não tagueia.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
 
+# Só o job que publica escreve no repo (permissions dele); o build roda com leitura.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 90
     steps:
       - name: Defender sem varredura em tempo real (o build grava milhares de .rlib/.o)
         shell: pwsh
@@ -19,14 +25,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: WiX Toolset (v5 + extensões UI/Util, como packaging/windows/package.ps1 espera)
-        run: |
-          dotnet tool install --global wix --version 5.0.2
-          wix extension add -g WixToolset.UI.wixext/5.0.2
-          wix extension add -g WixToolset.Util.wixext/5.0.2
-      - name: Build e pacote (MSI per-machine + portable zip)
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11-15)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: WiX Toolset
+        run: dotnet tool install --global wix --version 5.0.2
+      - name: Extensões WiX (UI + Util, pinadas - o MSI usa WixUI_Minimal e a Util)
+        run: wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
+      - name: Build e pacote
         run: powershell -ExecutionPolicy Bypass -File packaging/windows/package.ps1
       - uses: actions/upload-artifact@v7
         with:
@@ -36,13 +43,15 @@ jobs:
 
   linux:
     runs-on: ubuntu-22.04
-    timeout-minutes: 40
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11-15)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Dependências de empacotamento
         run: |
           ok=0
@@ -93,18 +102,16 @@ jobs:
           work=$(mktemp -d)
           cp packaging/arch/PKGBUILD "$work/"
           cp "dist/release/local-player-rs-$version-linux-x86_64.tar.gz" "$work/local-player-rs-$version-linux-x86_64.tar.gz"
-          # Fonte local (a URL da release ainda não existe neste ponto do
-          # pipeline) + checksum REAL do artefato em vez de SKIP. O pkgver do
-          # PKGBUILD é carimbado da versão do app: a fonte precisa ser o mesmo
-          # tarball que o job linux nomeou, e o commit de bump pode esquecer o
-          # PKGBUILD (aconteceu na v0.6.0).
+          # Fonte local (a URL da release ainda não existe neste ponto do pipeline) + checksum REAL
+          # do artefato em vez de SKIP; o pkgver é carimbado do Cargo.toml (PKGBUILD esquecido no
+          # bump já derrubou release duas vezes).
           sha=$(sha256sum "$work/local-player-rs-$version-linux-x86_64.tar.gz" | cut -d' ' -f1)
           sed -i "s|^pkgver=.*|pkgver=$version|; s|^source=.*|source=(\"local-player-rs-\$pkgver-linux-x86_64.tar.gz\")|; s|^sha256sums=.*|sha256sums=('$sha')|" "$work/PKGBUILD"
           chown -R builder "$work"
           cd "$work"
           su builder -c 'makepkg --noconfirm --noprogressbar -d'
-          # Asset no padrao da suite (<id>-<ver>-linux-<arch>): o pacman instala pelo
-          # .PKGINFO interno (pkgname=ai.storyteller.local-player), o nome do arquivo e so o contrato do updater.
+          # Asset no padrao da suite (<id>-<ver>-linux-<arch>): o pacman instala pelo .PKGINFO
+          # interno (pkgname=ai.storyteller.local-player), o nome do arquivo e so o contrato do updater.
           mv ai.storyteller.local-player-$version-*.pkg.tar.zst "local-player-rs-$version-linux-x86_64.pkg.tar.zst"
           mv "local-player-rs-$version-linux-x86_64.pkg.tar.zst" "$GITHUB_WORKSPACE/"
           ls -lh "$GITHUB_WORKSPACE"/*.pkg.tar.zst
@@ -113,11 +120,14 @@ jobs:
           name: arch
           path: '*.pkg.tar.zst'
           if-no-files-found: error
+
   publish:
     needs: [windows, linux, arch]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
         with:

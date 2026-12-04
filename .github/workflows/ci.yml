@@ -4,7 +4,7 @@ name: CI
 # Autossuficiente: não depende de workflows de outra organização.
 on:
   push:
-    branches: [main, "opencode/**", "claude/**"]
+    branches: [main, master, "claude/**"]
   pull_request:
   workflow_dispatch:
 
@@ -23,6 +23,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       # O antivírus em tempo real escaneia cada .rlib/.o que o rustc grava: no runner efêmero só custa tempo.
       - name: Defender sem varredura em tempo real (Windows)
@@ -51,12 +52,13 @@ jobs:
             sleep 20
           done
           [ "$ok" = 1 ]
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11-15)
         with:
+          toolchain: stable
           components: rustfmt, clippy
       # Só a main grava o cache; branches e PRs leem o da main (não enchem a cota de 10 GB com caches
       # de vida curta, que despejariam o cache bom).
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Formatação
@@ -68,9 +70,33 @@ jobs:
       - name: Testes
         run: cargo test --locked
 
+  arch:
+    name: Arch Linux (makepkg)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container:
+      image: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Dependências
+        run: |
+          pacman -Syu --noconfirm rust clang lld alsa-lib
+      - name: Build --locked
+        run: cargo build --locked
+      - name: PKGBUILD válido (makepkg --printsrcinfo)
+        run: |
+          useradd -m builder
+          chown -R builder:builder packaging/arch
+          cd packaging/arch
+          sudo -u builder makepkg --printsrcinfo > /dev/null
+          echo "PKGBUILD parseia e gera .SRCINFO"
+
   git-sources:
     name: Sem dependências git remotas
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -96,19 +122,21 @@ jobs:
           PY
 
   deny:
-    name: cargo-deny (licenças, bans, advisories)
-    runs-on: ubuntu-latest
+    name: cargo-deny (licenças, bans, fontes, advisories)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
-          command: check
+          command: check bans licenses sources advisories
 
   mirror:
     name: Espelhos do local-libs
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
