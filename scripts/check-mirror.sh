@@ -3,27 +3,46 @@
 # 1. Crates (libs/craft-libs/crates/<crate>) and assets (assets/<asset>) mirrored from the local-libs
 #    (github.com/Styx-Studios/local-libs, public): git tree hash of the directory, byte-exact (the
 #    local-libs never converts EOL).
-# 2. Vendored forks (libs/egui, libs/winit from the local-libs `vendor/`; libs/local-ai from
-#    github.com/Styx-Studios/local-ai): only the code is compared (*.rs, *.wgsl, every Cargo.toml and
-#    the PATCHES.md register), with CRLF read as LF; media, snapshots and the rest of the tree may differ.
+# 2. Vendored forks: the code of libs/egui and libs/winit against the local-libs `vendor/`, and of
+#    libs/local-ai against github.com/Styx-Studios/local-ai. "Code" is everything the build reads:
+#    *.rs, *.wgsl, *.glsl, *.ttf, every Cargo.toml, the PATCHES.md register, eframe's icon.png and
+#    the files under src/ that winit includes (*.js, *.dat). Text is read with CRLF as LF; binaries
+#    byte for byte. Other media, snapshots and the rest of the tree may differ.
 # For both:
-#   - equal to the current source (main)          -> ok
+#   - equal to the current source                 -> ok
 #   - equal to an older version of the source     -> warning (stale mirror: rerun the sync)
 #   - equal to no version of the source           -> error   (someone edited the copy in the app)
+# Which source: on the app's `main`, the sources' `main`. On any other branch, the sources' branch of
+# the same name when it exists (a change of the source and its rollout to a pilot app go together,
+# before either is merged), else their `main`.
 # craft-libs crates that do not come from the local-libs (craft-ui...) are not checked.
 # Usage: scripts/check-mirror.sh   (at the app root, inside a git checkout)
-#   LOCAL_LIBS_URL / LOCAL_AI_URL and LOCAL_LIBS_REF / LOCAL_AI_REF (default main) point at another
-#   source, e.g. a local clone and a branch, to test a change of the source before it is merged.
+#   LOCAL_LIBS_URL / LOCAL_AI_URL and LOCAL_LIBS_REF / LOCAL_AI_REF override the source and its ref,
+#   e.g. a local clone, to test a change of the source before it is pushed.
 set -euo pipefail
 src_url=${LOCAL_LIBS_URL:-https://github.com/Styx-Studios/local-libs.git}
-src_ref=${LOCAL_LIBS_REF:-main}
 ai_url=${LOCAL_AI_URL:-https://github.com/Styx-Studios/local-ai.git}
-ai_ref=${LOCAL_AI_REF:-main}
+branch=${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)}}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-git clone -q --bare --filter=blob:none "$src_url" "$work/src.git"
-git --git-dir="$work/src.git" fetch -q origin "+$src_ref:refs/check/src" 2>/dev/null ||
-  git --git-dir="$work/src.git" update-ref refs/check/src "$src_ref"
+
+# clone_source <url> <dir> <explicit ref or empty>: a bare clone with refs/check/src at the ref to use.
+clone_source() {
+  local url=$1 dir=$2 ref=$3
+  git clone -q --bare --filter=blob:none "$url" "$dir" 2>/dev/null || git clone -q --bare "$url" "$dir"
+  if [ -z "$ref" ]; then
+    ref=main
+    if [ "$branch" != main ] && [ "$branch" != HEAD ] &&
+      git --git-dir="$dir" rev-parse -q --verify "refs/heads/$branch" >/dev/null; then
+      ref=$branch
+    fi
+  fi
+  git --git-dir="$dir" fetch -q origin "+$ref:refs/check/src" 2>/dev/null ||
+    git --git-dir="$dir" update-ref refs/check/src "$ref"
+  echo "source: $url at $ref" >&2
+}
+clone_source "$src_url" "$work/src.git" "${LOCAL_LIBS_REF:-}"
+
 # The tree as it is on disk (in CI = HEAD; in the local gate it includes what is not committed yet),
 # built in a temporary index: the repository's real index is not touched.
 cp "$(git rev-parse --git-path index)" "$work/index" 2>/dev/null || true
@@ -59,8 +78,11 @@ for asset in $(git --git-dir="$work/src.git" ls-tree --name-only refs/check/src 
 done
 
 # --- Vendored forks: code only -------------------------------------------------------------------
-# keep_code: "<path><TAB><blob>" lines, only the code that is compared.
-keep_code() { awk -F'\t' '$1 ~ /(\.rs|\.wgsl|(^|\/)Cargo\.toml|^PATCHES\.md)$/'; }
+# keep_code: "<path><TAB><blob>" lines, only the files that are compared (the same list as the
+# local-libs scripts/vendor.ps1).
+keep_code() {
+  awk -F'\t' '$1 ~ /(\.rs|\.wgsl|\.glsl|\.ttf|(^|\/)Cargo\.toml)$/ || $1 ~ /^(PATCHES\.md|crates\/eframe\/data\/icon\.png)$/ || $1 ~ /^src\/.*\.(js|dat)$/'
+}
 # code_tree <git dir>: builds, from "<path><TAB><blob>" lines on stdin, the tree of those files
 # (all mode 100644) inside <git dir>, without needing the blobs there; prints its hash.
 code_tree() {
@@ -76,25 +98,26 @@ src_code() {
     awk -F'\t' -v n=${3:+$((${#3} + 2))} '{ split($1, m, " "); print substr($2, n ? n : 1) "\t" m[3] }' |
     keep_code
 }
-# app_code <app path>: the app's code files as on disk, hashed as git blobs with CRLF read as LF.
+# app_code <app path>: the app's code files as on disk, hashed as git blobs; text with CRLF read as
+# LF, binaries (.ttf, .png) as they are.
 app_code() {
-  git -c core.quotePath=false ls-tree -r --name-only "$tree" -- "$1/" | sed "s#^$1/##" | awk '{ print $0 "\t-" }' | keep_code |
-    cut -f1 | APP_DIR="$1" perl -MDigest::SHA=sha1_hex -ne '
+  git -c core.quotePath=false ls-tree -r --name-only "$tree" -- "$1/" | sed "s#^$1/##" | awk '{ print $0 "\t-" }' |
+    keep_code | cut -f1 | APP_DIR="$1" perl -MDigest::SHA=sha1_hex -ne '
       chomp; open(my $f, "<:raw", "$ENV{APP_DIR}/$_") or die "$_: $!"; local $/; my $c = <$f>;
-      $c =~ s/\r\n/\n/g; print "$_\t", sha1_hex("blob " . length($c) . "\0" . $c), "\n";'
+      $c =~ s/\r\n/\n/g unless /\.(ttf|png)$/;
+      print "$_\t", sha1_hex("blob " . length($c) . "\0" . $c), "\n";'
 }
-# check_vendor <git dir of the source> <source ref> <source prefix> <app path> <how to sync>
+# check_vendor <git dir of the source> <source prefix> <app path> <how to sync>
 check_vendor() {
-  local gd=$1 ref=$2 prefix=$3 app_path=$4 how=$5 app_tree head_tree found t c
-  git rev-parse -q --verify "$tree:$app_path" >/dev/null 2>&1 || return 0
+  local gd=$1 prefix=$2 app_path=$3 how=$4 app_tree head_tree found t c
   app_tree=$(app_code "$app_path" | code_tree "$gd")
-  head_tree=$(src_code "$gd" "$ref" "$prefix" | code_tree "$gd")
+  head_tree=$(src_code "$gd" refs/check/src "$prefix" | code_tree "$gd")
   if [ "$app_tree" = "$head_tree" ]; then
     echo "ok: $app_path (code)"
     return 0
   fi
   found=""
-  for c in $(git --git-dir="$gd" log --format=%H "$ref" -- ${prefix:+"$prefix/"}); do
+  for c in $(git --git-dir="$gd" log --format=%H refs/check/src -- ${prefix:+"$prefix/"}); do
     t=$(src_code "$gd" "$c" "$prefix" | code_tree "$gd")
     if [ "$t" = "$app_tree" ]; then found=$c; break; fi
   done
@@ -106,13 +129,18 @@ check_vendor() {
     fail=1
   fi
 }
-for lib in $(git --git-dir="$work/src.git" ls-tree --name-only refs/check/src vendor/ 2>/dev/null | sed 's#^vendor/##'); do
-  check_vendor "$work/src.git" refs/check/src "vendor/$lib" "libs/$lib" "run vendor.ps1 -Lib $lib -Mode push"
+has_dir() { git rev-parse -q --verify "$tree:$1" >/dev/null 2>&1; }
+for lib in egui winit; do
+  has_dir "libs/$lib" || continue
+  if ! git --git-dir="$work/src.git" rev-parse -q --verify "refs/check/src:vendor/$lib" >/dev/null; then
+    echo "::error::libs/$lib: the local-libs has no vendor/$lib to check it against"
+    fail=1
+    continue
+  fi
+  check_vendor "$work/src.git" "vendor/$lib" "libs/$lib" "run vendor.ps1 -Lib $lib -Mode push"
 done
-if git rev-parse -q --verify "$tree:libs/local-ai" >/dev/null 2>&1; then
-  git clone -q --bare --filter=blob:none "$ai_url" "$work/ai.git"
-  git --git-dir="$work/ai.git" fetch -q origin "+$ai_ref:refs/check/src" 2>/dev/null ||
-    git --git-dir="$work/ai.git" update-ref refs/check/src "$ai_ref"
-  check_vendor "$work/ai.git" refs/check/src "" libs/local-ai "copy the code of Styx-Studios/local-ai"
+if has_dir libs/local-ai; then
+  clone_source "$ai_url" "$work/ai.git" "${LOCAL_AI_REF:-}"
+  check_vendor "$work/ai.git" "" libs/local-ai "copy the code of Styx-Studios/local-ai"
 fi
 exit $fail
