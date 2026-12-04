@@ -23,7 +23,9 @@ changing anything:** the rules below are the summary, not the whole.
   runs: tests read the `.wxs`, `.desktop` and metainfo files.
 - **Release only through `release.sh`** (`Styx-Studios-Crates/scripts/release.sh <app> <branch> <X.Y.Z>`
   in `dev-notes`): it merges the green branch, bumps the version, waits for CI on `main` and pushes
-  the tag; GitHub Actions builds and publishes. Never create a tag or a release by hand.
+  the tag; GitHub Actions builds and publishes. Never create a tag or a release by hand. Changes that
+  do not alter the binary (docs, this file, README, workflows, `deny.toml`) need no release: open a
+  pull request from the `claude/<topic>` branch, wait for green CI and merge it; no version bump, no tag.
 - **Delivery standard** for code and UI:
   - a clean-context review of each unit before the next one;
   - a test that fails without the change for every bug, and a test for every new function;
