@@ -1,32 +1,39 @@
 name: Release
 
+# Tag vX.Y.Z -> builds Windows (MSI + portable) and Linux (AppImage, deb, rpm, tar.gz),
+# packages Arch from the tarball and publishes everything to the tag's GitHub Release.
+#
+# Before the app's first tag: `cargo xtask version set X.Y.Z` (the binary reports the version
+# to the updater). The template itself is never tagged.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
 
+# Only the publishing job writes to the repo (its own permissions); the builds run read-only.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 90
     steps:
-      - name: Defender sem varredura em tempo real (o build grava milhares de .rlib/.o)
+      - name: Defender without real-time scanning (the build writes thousands of .rlib/.o)
         shell: pwsh
         run: Set-MpPreference -DisableRealtimeMonitoring $true
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: WiX Toolset (v5 + extensões UI/Util, como packaging/windows/package.ps1 espera)
-        run: |
-          dotnet tool install --global wix --version 5.0.2
-          wix extension add -g WixToolset.UI.wixext/5.0.2
-          wix extension add -g WixToolset.Util.wixext/5.0.2
-      - name: Build e pacote (MSI per-machine + portable zip)
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11-15)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: WiX Toolset
+        run: dotnet tool install --global wix --version 5.0.2
+      - name: WiX extensions (UI + Util, pinned - the MSI uses WixUI_Minimal and Util)
+        run: wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
+      - name: Build and package
         run: powershell -ExecutionPolicy Bypass -File packaging/windows/package.ps1
       - uses: actions/upload-artifact@v7
         with:
@@ -36,32 +43,34 @@ jobs:
 
   linux:
     runs-on: ubuntu-22.04
-    timeout-minutes: 40
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Dependências de empacotamento
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11-15)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Packaging dependencies
         run: |
           ok=0
           for try in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && ok=1 && break
-            echo "apt: tentativa $try falhou — repetindo em 20s (blip de mirror do runner)"
+            echo "apt: attempt $try failed - retrying in 20s (runner mirror blip)"
             sleep 20
           done
           [ "$ok" = 1 ]
           ok=0
           for try in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y pkg-config libasound2-dev libxcb1-dev libxrandr-dev libxi-dev libxcursor-dev libxkbcommon-dev zsync && ok=1 && break
-            echo "apt: tentativa $try falhou — repetindo em 20s (blip de mirror do runner)"
+            echo "apt: attempt $try failed - retrying in 20s (runner mirror blip)"
             sleep 20
           done
           [ "$ok" = 1 ]
           curl --retry 3 --retry-all-errors -sSfL https://github.com/goreleaser/nfpm/releases/download/v2.48.0/nfpm_2.48.0_amd64.deb -o /tmp/nfpm.deb
           sudo dpkg -i /tmp/nfpm.deb
-      - name: Build e pacote
+      - name: Build and package
         run: packaging/linux/package.sh --formats "appimage deb rpm tar"
       - uses: actions/upload-artifact@v7
         with:
@@ -82,29 +91,27 @@ jobs:
         with:
           name: linux
           path: dist/release
-      - name: Pacote Arch (makepkg a partir do tarball da release)
+      - name: Arch package (makepkg from the release tarball)
         run: |
           set -euo pipefail
-          # makepkg recusa root: usuário sem privilégio constrói; fakeroot
-          # normaliza a posse dos arquivos do pacote.
+          # makepkg refuses root: an unprivileged user builds; fakeroot
+          # normalizes the ownership of the package files.
           pacman -Sy --noconfirm fakeroot >/dev/null
           useradd -m builder
           version=$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
           work=$(mktemp -d)
           cp packaging/arch/PKGBUILD "$work/"
           cp "dist/release/local-player-rs-$version-linux-x86_64.tar.gz" "$work/local-player-rs-$version-linux-x86_64.tar.gz"
-          # Fonte local (a URL da release ainda não existe neste ponto do
-          # pipeline) + checksum REAL do artefato em vez de SKIP. O pkgver do
-          # PKGBUILD é carimbado da versão do app: a fonte precisa ser o mesmo
-          # tarball que o job linux nomeou, e o commit de bump pode esquecer o
-          # PKGBUILD (aconteceu na v0.6.0).
+          # Local source (the release URL does not exist yet at this point) + the REAL checksum
+          # of the artifact instead of SKIP; pkgver is stamped from Cargo.toml (a PKGBUILD left behind
+          # in a bump broke the release twice).
           sha=$(sha256sum "$work/local-player-rs-$version-linux-x86_64.tar.gz" | cut -d' ' -f1)
           sed -i "s|^pkgver=.*|pkgver=$version|; s|^source=.*|source=(\"local-player-rs-\$pkgver-linux-x86_64.tar.gz\")|; s|^sha256sums=.*|sha256sums=('$sha')|" "$work/PKGBUILD"
           chown -R builder "$work"
           cd "$work"
           su builder -c 'makepkg --noconfirm --noprogressbar -d'
-          # Asset no padrao da suite (<id>-<ver>-linux-<arch>): o pacman instala pelo
-          # .PKGINFO interno (pkgname=ai.storyteller.local-player), o nome do arquivo e so o contrato do updater.
+          # Asset named the suite's way (<id>-<ver>-linux-<arch>): pacman installs by the inner .PKGINFO
+          # (pkgname=ai.storyteller.local-player); the file name is only the updater's contract.
           mv ai.storyteller.local-player-$version-*.pkg.tar.zst "local-player-rs-$version-linux-x86_64.pkg.tar.zst"
           mv "local-player-rs-$version-linux-x86_64.pkg.tar.zst" "$GITHUB_WORKSPACE/"
           ls -lh "$GITHUB_WORKSPACE"/*.pkg.tar.zst
@@ -113,11 +120,14 @@ jobs:
           name: arch
           path: '*.pkg.tar.zst'
           if-no-files-found: error
+
   publish:
     needs: [windows, linux, arch]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -130,15 +140,16 @@ jobs:
           set -euo pipefail
           cd dist
           find . -type f ! -name 'SHA256SUMS.txt' -execdir sha256sum {} + | sed 's#^\([0-9a-f]*\) [ *]\./#\1  #' | sort -k 2 > SHA256SUMS.txt
-      - name: Criar release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Publish the release (idempotent)
         run: |
           set -euo pipefail
-          gh release create "${GITHUB_REF_NAME}" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Local Player ${GITHUB_REF_NAME}" \
-            --notes "Player de mídia 100% local e offline em Rust puro." \
-            dist/windows/* dist/linux/* dist/arch/* dist/SHA256SUMS.txt \
-          || gh release upload "${GITHUB_REF_NAME}" --repo "$GITHUB_REPOSITORY" --clobber \
-            dist/windows/* dist/linux/* dist/arch/* dist/SHA256SUMS.txt
+          tag="${GITHUB_REF_NAME}"
+          files=(dist/windows/* dist/linux/* dist/arch/* dist/SHA256SUMS.txt)
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber
+          else
+            gh release create "$tag" "${files[@]}" \
+              --title "Local Player ${tag}" --generate-notes
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}

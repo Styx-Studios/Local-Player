@@ -1,10 +1,10 @@
 name: CI
 
-# Qualidade em todo push para main e todo PR: fmt, clippy, build --locked e testes.
-# Autossuficiente: não depende de workflows de outra organização.
+# Quality on every push to main and every PR: fmt, clippy, build --locked and tests.
+# Self-contained: does not depend on workflows from another organization.
 on:
   push:
-    branches: [main, "opencode/**", "claude/**"]
+    branches: [main, master, "claude/**"]
   pull_request:
   workflow_dispatch:
 
@@ -23,22 +23,23 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
-      # O antivírus em tempo real escaneia cada .rlib/.o que o rustc grava: no runner efêmero só custa tempo.
-      - name: Defender sem varredura em tempo real (Windows)
+      # Real-time antivirus scans every .rlib/.o rustc writes: on an ephemeral runner it only costs time.
+      - name: Defender without real-time scanning (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: Set-MpPreference -DisableRealtimeMonitoring $true
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Dependências de build (Linux)
+      - name: Build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           ok=0
           for try in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && ok=1 && break
-            echo "apt: tentativa $try falhou — repetindo em 20s (blip de mirror do runner)"
+            echo "apt: attempt $try failed - retrying in 20s (runner mirror blip)"
             sleep 20
           done
           [ "$ok" = 1 ]
@@ -47,16 +48,17 @@ jobs:
             sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev \
               libxcursor-dev libxrandr-dev libxi-dev libgtk-3-dev libfontconfig1-dev \
               mesa-vulkan-drivers libasound2-dev && ok=1 && break
-            echo "apt: tentativa $try falhou — repetindo em 20s (blip de mirror do runner)"
+            echo "apt: attempt $try failed - retrying in 20s (runner mirror blip)"
             sleep 20
           done
           [ "$ok" = 1 ]
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11-15)
         with:
+          toolchain: stable
           components: rustfmt, clippy
-      # Só a main grava o cache; branches e PRs leem o da main (não enchem a cota de 10 GB com caches
-      # de vida curta, que despejariam o cache bom).
-      - uses: Swatinem/rust-cache@v2
+      # Only main saves the cache; branches and PRs read main's (they do not fill the 10 GB quota with
+      # short-lived caches that would evict the good one).
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Formatação
@@ -68,14 +70,38 @@ jobs:
       - name: Testes
         run: cargo test --locked
 
-  git-sources:
-    name: Sem dependências git remotas
-    runs-on: ubuntu-latest
+  arch:
+    name: Arch Linux (makepkg)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container:
+      image: archlinux:base-devel
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Cargo.lock (raiz e craft-libs vendored) não pode ter fontes git+
+      - name: Dependencies
+        run: |
+          pacman -Syu --noconfirm rust clang lld alsa-lib
+      - name: Build --locked
+        run: cargo build --locked
+      - name: PKGBUILD is valid (makepkg --printsrcinfo)
+        run: |
+          useradd -m builder
+          chown -R builder:builder packaging/arch
+          cd packaging/arch
+          sudo -u builder makepkg --printsrcinfo > /dev/null
+          echo "PKGBUILD parses and generates .SRCINFO"
+
+  git-sources:
+    name: No remote git dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Cargo.lock (root and vendored craft-libs) has no git+ sources
         run: |
           set -euo pipefail
           test -f Cargo.lock || { echo "Cargo.lock is missing"; exit 1; }
@@ -91,27 +117,29 @@ jobs:
               bad |= {f"{path}: {p['source']}" for p in lock.get("package", [])
                       if p.get("source", "").startswith("git+")}
           if bad:
-              print("Dependências git encontradas (proibido):", *sorted(bad), sep="\n")
+              print("Git dependencies found (not allowed):", *sorted(bad), sep="\n")
               sys.exit(1)
           PY
 
   deny:
-    name: cargo-deny (licenças, bans, advisories)
-    runs-on: ubuntu-latest
+    name: cargo-deny (licenses, bans, sources, advisories)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
-          command: check
+          command: check bans licenses sources advisories
 
   mirror:
-    name: Espelhos do local-libs
+    name: local-libs mirrors
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Crates espelhadas iguais a uma versão da fonte (erro se editadas, aviso se antigas)
+      - name: Mirrored crates match a source version (error if edited, warning if old)
         run: bash scripts/check-mirror.sh

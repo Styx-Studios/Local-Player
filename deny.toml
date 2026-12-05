@@ -1,9 +1,16 @@
-# cargo-deny policy — mesma política do local-pdf: só licença permissiva é linkada.
-# Copyleft nunca entra no `allow`; o que a árvore traz com copyleft de arquivo é exceção por crate abaixo.
+# The blocks between ">>> common" and "<<< common" are the suite policy: they come from the deny.toml
+# of the template (local-app-template), and check-workflows.py (dev-notes) flags an edit made here. An
+# exception for every app changes there and spreads with `check-workflows.py --write`; this app's own stay outside.
+# >>> common (template)
+# cargo-deny: the suite's dependency policy (CI runs `cargo deny check bans licenses sources
+# advisories`; locally: `cargo xtask ci`). Only permissive licenses in the code: copyleft (GPL, AGPL, LGPL)
+# is never linked - such a tool only runs as an external process.
 
 [graph]
 all-features = true
+# <<< common
 
+# >>> common (template)
 [licenses]
 confidence-threshold = 0.9
 allow = [
@@ -18,6 +25,7 @@ allow = [
     "Unicode-3.0",
     "BSL-1.0",
     "CC0-1.0",
+# <<< common
     # secstr (via keepass): domínio público.
     "Unlicense",
     # libfuzzer-sys (dev-graph de rav1e/image): licença de NCSA, estilo BSD.
@@ -28,78 +36,16 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 
+# >>> common (template)
 [licenses.private]
 ignore = true
 
-[bans]
-multiple-versions = "allow"
-wildcards = "deny"
-allow-wildcard-paths = true
-deny = [
-    # No embedded C (audit A-005): `aws-lc-*` is not in the lock; `ring` only sits there as an
-    # unused option of rustls-webpki.
-    { crate = "aws-lc-sys" },
-    { crate = "aws-lc-rs" },
-    { crate = "ring" },
-]
-
-[sources]
-unknown-registry = "deny"
-unknown-git = "deny"
-# Nenhuma dependência git: tudo vem do crates.io (pinado pelo lock).
-# O CI recusa qualquer fonte git+ no Cargo.lock.
-allow-git = []
-
-[advisories]
-yanked = "warn"
-ignore = [
-    # curve25519-dalek 4.1.3 (via rustls-rustcrypto do craft-update): o bug é só do backend AVX-512,
-    # que na 4.x exige nightly + cfg unstable_avx512. Compilamos no stable, sem cfg nem target-cpu.
-    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512; backend fora do nosso build (stable, sem cfg)" },
-    # chrono unmaintained (sem vulnerabilidade): chega pelo código do app, não pelo craft-update (que usa jiff).
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; sem vulnerabilidade, vem do código do app, não do craft-update (jiff)" },
-    # paste e proc-macro-error são unmaintained (sem vulnerabilidade). Chegam como
-    # proc macros do derive de serde/egui em tempo de COMPILAÇÃO, não no binário.
-    { id = "RUSTSEC-2024-0436", reason = "paste unmaintained; proc macro em tempo de compilação" },
-    # quick-xml (dev/graph do keepass + svg do image): DoS ao parsear XML hostil.
-    # O único XML que deciframos em runtime é o KDBX importado pelo PRÓPRIO usuário.
-    # ttf-parser unmaintained (sem vulnerabilidade): fontes são as embutidas do egui.
-    { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained; só fontes embutidas do egui" },
-    # Stack D-Bus do accesskit no Linux (atspi -> zbus), unmaintained sem successor.
-    { id = "RUSTSEC-2026-0370", reason = "zvariant unmaintained; stack a11y Linux via accesskit_unix" },
-    { id = "RUSTSEC-2026-0371", reason = "zbus_names unmaintained; stack a11y Linux via accesskit_unix" },
-    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive unmaintained; stack a11y Linux via accesskit_unix" },
-    # zip 2.6.1 (sem release fixada): as três abaixo são do ZipArchive::extract() com
-    # alvo hostil. O autoupdate usa by_index + escrita manual e baixa zip SÓ do
-    # nosso release no GitHub via HTTPS (ureq + webpki-roots). Revisitar quando sair zip fixado.
-    # Decompressores (zstd/legacy) do zip: o zip processado é o do nosso release
-    # oficial (canal HTTPS autenticado), não entrada hostil. Revisitar com zip fixado.
-    # ── // local-player-rs: experimento TLS 100% Rust (fork vendored do rustls-rustcrypto) ──
-    # Os advisories do rustls-webpki 0.102 SAÍRAM: o fork em libs/rustls-rustcrypto
-    # não depende mais dele (as constantes `alg_id` vêm do rustls-pki-types 1.14),
-    # então a verificação de cadeia do app é só a do rustls 0.23.46 (webpki 0.103)
-    # com o verifier do SO.
-    #
-    # Sobram dois, ambos sem correção possível hoje:
-    # - RUSTSEC-2023-0071 (rsa, Marvin): `patched = []` no advisory — nem o 0.9.10
-    #   nem o 0.10.0-rc são corrigidos. O cliente só VERIFICA assinatura com chave
-    #   pública (CertificateVerify do servidor); recuperação de chave privada por
-    #   timing não tem alvo aqui. Sair do `rsa` significaria abrir mão de verificar
-    #   servidores com certificado RSA — não é opção.
-    # - RUSTSEC-2026-0387 (crypto-bigint 0.5.5): corrigido em >= 0.7.6, mas o
-    #   crypto-bigint 0.5 chega pelo rsa 0.9 (que exige a série 0.5). As operações
-    #   secret-dependentes (subtração, Montgomery, invert) são de chave privada;
-    #   o cliente só faz aritmética de chave pública. Revisitar quando o
-    #   rustls-rustcrypto migrar para rsa 0.10/crypto-bigint 0.7.
-    { id = "RUSTSEC-2023-0071", reason = "rsa sem patch (0.9.10 e 0.10-rc afetados); cliente só verifica assinatura de servidor com chave pública" },
-    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 via rsa 0.9 (fix exige rsa 0.10); cliente não opera chave privada" },
-]
-
-# Fontes padrão do egui (Ubuntu-Light, Hack, emoji-icon-font): licenças de fonte
-# na allowlist via exceção, como no local-pdf.
+# egui's default fonts (Ubuntu-Light, Hack, emoji-icon-font): allowed font licenses,
+# credited in assets/ATTRIBUTION.md as assets that come with the dependency.
 [[licenses.exceptions]]
 crate = "epaint_default_fonts"
 allow = ["OFL-1.1", "Ubuntu-font-1.0"]
+# <<< common
 
 # symphonia (decodificação de áudio do player) é MPL-2.0: copyleft só no nível de arquivo, usado sem
 # modificação como dependência do crates.io (o código modificado de arquivos MPL é que teria de ser
@@ -155,3 +101,49 @@ allow = ["MPL-2.0"]
 [[licenses.exceptions]]
 crate = "symphonia-utils-xiph"
 allow = ["MPL-2.0"]
+
+
+# >>> common (template)
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+# No bundled C (audit A-005): `aws-lc-*` compiles C (CMake) and `ring` brings C and assembly; the suite is
+# pure Rust. `ring` may show up in Cargo.lock as an unused option of rustls-webpki.
+deny = [
+    { crate = "aws-lc-sys" },
+    { crate = "aws-lc-rs" },
+    { crate = "ring" },
+# <<< common
+]
+
+# >>> common (template)
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+# No git dependencies: everything comes from crates.io (pinned by the lock) or libs/ (vendored, path).
+allow-git = []
+
+[advisories]
+yanked = "warn"
+# Every exception says why it does not reach the app. Without a concrete reason it stays out.
+ignore = [
+    # curve25519-dalek 4.1.3 (via craft-update's rustls-rustcrypto): the bug is only in the AVX-512 backend,
+    # which on 4.x needs nightly + cfg unstable_avx512. We build on stable, with no cfg or target-cpu.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512; backend not in our build (stable, no cfg)" },
+    # craft-update's 100% Rust TLS (vendored fork of rustls-rustcrypto) only VERIFIES the server's signature
+    # with a public key; it does not decrypt, sign or use a private key.
+    { id = "RUSTSEC-2023-0071", reason = "rsa unpatched (Marvin); the client only verifies with a public key" },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint/elliptic-curve via rustls-rustcrypto; no private-key operation" },
+    { id = "RUSTSEC-2024-0436", reason = "paste unmaintained; proc macro at build time only" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant unmaintained; Linux D-Bus stack (portal/accessibility)" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names unmaintained; Linux D-Bus stack (portal/accessibility)" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive unmaintained; Linux D-Bus stack (portal/accessibility)" },
+# <<< common
+    # chrono unmaintained (sem vulnerabilidade): chega pelo código do app, não pelo craft-update (que usa jiff).
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; sem vulnerabilidade, vem do código do app, não do craft-update (jiff)" },
+    # quick-xml (dev/graph do keepass + svg do image): DoS ao parsear XML hostil.
+    # O único XML que deciframos em runtime é o KDBX importado pelo PRÓPRIO usuário.
+    # ttf-parser unmaintained (sem vulnerabilidade): fontes são as embutidas do egui.
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained; só fontes embutidas do egui" },
+]

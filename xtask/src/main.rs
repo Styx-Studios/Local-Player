@@ -2,12 +2,15 @@
 //!
 //! - `cargo xtask ci` — o gate local, igual ao CI: fmt, clippy -D warnings, build, test,
 //!   cargo-deny e espelhos do local-libs (deny/mirror pulam com aviso se faltar a ferramenta).
+//! - `cargo xtask wix` — o instalador MSI ainda compila (wix-check do local-libs; só no Windows).
 //! - `cargo xtask fmt` — `fmt --check` só dos pacotes do workspace (nunca as árvores de `libs/`).
 //! - `cargo xtask version set X.Y.Z` (ou `version X.Y.Z`, o jeito antigo) — bump atômico: Cargo.toml do
 //!   app + refresh do Cargo.lock.
 //! - `cargo xtask check` — confere a versão do Cargo.toml.
 //!
 //! Zero dependências: manipulação de texto com std só (política de deps).
+
+mod wix_check;
 
 use std::fs;
 use std::process::Command;
@@ -24,8 +27,9 @@ fn main() {
         }
         Some("check") => check(),
         Some("fmt") => fmt().unwrap_or_else(|e| die(&e)),
-        Some("ci") => ci().unwrap_or_else(|e| die(&e)),
-        _ => die("uso: cargo xtask <ci|fmt|version set X.Y.Z|check>"),
+        Some("ci") => wix_check::around(ci).unwrap_or_else(|e| die(&e)),
+        Some("wix") => wix_check::run().unwrap_or_else(|e| die(&e)),
+        _ => die("uso: cargo xtask <ci|fmt|wix|version set X.Y.Z|check>"),
     }
 }
 
