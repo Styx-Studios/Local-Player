@@ -1,0 +1,80 @@
+# Differences from the local-app-template workflows (ci.yml, release.yml) that this app keeps on purpose.
+# Checked by check-workflows.py (dev-notes, Styx-Studios-Crates/scripts): any other difference is an error.
+# Change a workflow -> run `check-workflows.py --write <app>` and give every new block its reason.
+# "subst" lines rename the template's placeholders; "extra path | reason" lists the workflows and composite
+# actions the template does not have; each "@@ file | reason" block is one diff hunk
+# ("-" template, "+" this app, " " context).
+
+subst com.localapp.app => ai.storyteller.local-player
+subst localapp => local-player-rs
+subst Local App => Local Player
+
+@@ ci.yml | small app: Check runs in 2-4 min
+     runs-on: ${{ matrix.os }}
+-    timeout-minutes: 60
++    timeout-minutes: 20
+     steps:
+
+@@ ci.yml | this app's Linux build deps (GTK for rfd's dialogs, ALSA for audio)
+           for try in 1 2 3 4 5; do
+-            sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev \
+-              libxcursor-dev libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev libgl1-mesa-dev libdbus-1-dev \
+-              mesa-vulkan-drivers pkg-config fonts-dejavu-core && ok=1 && break
++            sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev \
++              libxcursor-dev libxrandr-dev libxi-dev libgtk-3-dev libfontconfig1-dev \
++              mesa-vulkan-drivers libasound2-dev && ok=1 && break
+             echo "apt: attempt $try failed - retrying in 20s (runner mirror blip)"
+
+@@ ci.yml | older app layout: plain cargo fmt/clippy, no xtask assets/layers gates; no GPU-bound UI tests, so tests run on Windows too
+           save-if: ${{ github.ref == 'refs/heads/main' }}
+-      - name: Formatting (workspace members only - libs/ and assets/craft-fonts keep their upstream style)
+-        shell: bash
+-        run: cargo xtask fmt
++      - name: Formatação
++        run: cargo fmt --check
+       - name: Clippy
+-        run: cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
++        run: cargo clippy --locked --all-targets -- -D warnings
+       - name: Build --locked
+         run: cargo build --locked
+-      - name: Repository gates (assets, layers)
+-        run: |
+-          cargo xtask assets
+-          cargo xtask layers
+-      - name: Tests (Linux)
+-        if: runner.os == 'Linux'
++      - name: Testes
+         run: cargo test --locked
+-      # The window does not open on the runner (no GPU); the target builds, and the icon/VERSIONINFO is required
+-      # in the release, so it is required here too.
+-      - name: Tests build (Windows)
+-        if: runner.os == 'Windows'
+-        env:
+-          LOCALAPP_REQUIRE_WINRES: 1
+-        run: cargo test --locked --no-run
+ 
+
+@@ ci.yml | ALSA headers for audio output (alsa-sys)
+         run: |
+-          pacman -Syu --noconfirm rust clang lld
++          pacman -Syu --noconfirm rust clang lld alsa-lib
+       - name: Build --locked
+
+@@ release.yml | no vendored fonts (assets/craft-fonts) in this app
+       - uses: Swatinem/rust-cache@<ref>
+-      - name: Vendored fonts
+-        run: 'echo "CRAFT_FONTS_DIR=$env:GITHUB_WORKSPACE\assets\craft-fonts" >> $env:GITHUB_ENV'
+       - name: WiX Toolset
+
+@@ release.yml | no vendored fonts (assets/craft-fonts) in this app
+       - uses: Swatinem/rust-cache@<ref>
+-      - name: Vendored fonts
+-        run: echo "CRAFT_FONTS_DIR=$GITHUB_WORKSPACE/assets/craft-fonts" >> "$GITHUB_ENV"
+       - name: Packaging dependencies
+
+@@ release.yml | packaging deps of this app (ALSA for audio, zsync for the AppImage update file)
+           for try in 1 2 3 4 5; do
+-            sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y libxcb1-dev libxrandr-dev libxi-dev libxcursor-dev \
+-              libxkbcommon-dev ninja-build && ok=1 && break
++            sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y pkg-config libasound2-dev libxcb1-dev libxrandr-dev libxi-dev libxcursor-dev libxkbcommon-dev zsync && ok=1 && break
+             echo "apt: attempt $try failed - retrying in 20s (runner mirror blip)"
