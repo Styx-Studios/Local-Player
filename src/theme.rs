@@ -14,7 +14,8 @@ fn preference(mode: ThemeMode) -> egui::ThemePreference {
     }
 }
 
-/// As cores da identidade do Local Player; widgets nunca hard-codam cor.
+/// As cores do Local Player: os cinzas neutros da suíte (os do Local PDF) e a cor do app como destaque;
+/// widgets nunca hard-codam cor.
 #[derive(Clone, Copy, Debug)]
 pub struct Tokens {
     pub dark: bool,
@@ -40,11 +41,11 @@ impl Tokens {
     pub fn light() -> Self {
         Tokens {
             dark: false,
-            base: Color32::from_rgb(0xf2, 0xf3, 0xf1),
+            base: Color32::from_rgb(0xf1, 0xf1, 0xf3),
             input: Color32::from_rgb(0xff, 0xff, 0xff),
             border: Color32::from_black_alpha(25),
             border_strong: Color32::from_black_alpha(55),
-            text: Color32::from_rgb(0x1f, 0x26, 0x21),
+            text: Color32::from_rgb(0x22, 0x22, 0x26),
             hover: Color32::from_black_alpha(14),
             pressed: Color32::from_black_alpha(28),
             accent: Color32::from_rgb(0x22, 0x6f, 0x41),
@@ -55,11 +56,11 @@ impl Tokens {
     pub fn dark() -> Self {
         Tokens {
             dark: true,
-            base: Color32::from_rgb(0x16, 0x1b, 0x17),
-            input: Color32::from_rgb(0x0e, 0x12, 0x0f),
+            base: Color32::from_rgb(0x26, 0x26, 0x2a),
+            input: Color32::from_rgb(0x19, 0x19, 0x1c),
             border: Color32::from_white_alpha(30),
             border_strong: Color32::from_white_alpha(65),
-            text: Color32::from_rgb(0xdf, 0xe7, 0xdf),
+            text: Color32::from_rgb(0xec, 0xec, 0xef),
             hover: Color32::from_white_alpha(16),
             pressed: Color32::from_white_alpha(30),
             accent: Color32::from_rgb(0x7c, 0xbf, 0x7f),
