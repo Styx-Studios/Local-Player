@@ -115,6 +115,7 @@ pub const LOCALMINDMAP: App = App {
 pub const LOCALMIND: App = LOCALMINDMAP;
 pub const LOCALAGENDA: App = App {
     publisher: "Local Agenda contributors",
+    icon_png: Some(include_bytes!("../assets/icons/localagenda.png")),
     ..App::new(
         "localagenda",
         "Local Agenda",

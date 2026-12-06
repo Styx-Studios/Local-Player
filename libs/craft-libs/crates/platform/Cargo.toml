@@ -16,9 +16,15 @@ dialogs = []
 appearance = ["dep:zbus", "dep:futures-lite", "dep:async-channel", "dep:async-io", "dep:async-process"]
 browser = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
 egui = ["dep:egui"]
+# `graphics`: the backends the app's window may use (DirectX 12 alone on Windows).
+eframe = ["dep:eframe"]
 
 [dependencies]
 egui = { workspace = true, optional = true }
+# The app's own eframe (the vendored fork, through the app's [patch]); `wgpu` for the instance types.
+# `wayland` and `x11`, which every app turns on anyway, so the crate also builds on Linux when it is
+# tested alone (winit refuses to compile for Unix with neither).
+eframe = { version = "0.37", default-features = false, features = ["wgpu", "wayland", "x11"], optional = true }
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))'.dependencies]
 zbus = { version = "5", default-features = false, features = ["async-io"], optional = true }
