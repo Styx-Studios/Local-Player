@@ -138,6 +138,14 @@ to finish; use `cmd /c "local-player-rs --bench film.mkv"` in scripts.
 | `Z` / `X` | subtitle delay −0.5 s / +0.5 s |
 | `D` | statistics overlay |
 
+### Keyboard only and screen readers
+
+`Tab` and `Shift+Tab` walk every control of each screen and dialog, and `Space` or `Enter` activates the focused
+one; a test walks them on every change, so a control that Tab cannot reach fails the build. Controls announce a
+name and a role to screen readers through AccessKit (UI Automation on Windows, AT-SPI on Linux). We have not yet
+run the app end to end with NVDA, Narrator or Orca: if something reads wrong or cannot be reached, please open an
+issue.
+
 ## Build from source
 
 ```sh
