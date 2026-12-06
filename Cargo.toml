@@ -119,6 +119,8 @@ symphonia = { version = "0.5.5", default-features = false, features = [
 [dev-dependencies]
 # Testes de UI sem janela (egui_kittest): a barra, as Configurações e a paleta respondem a cliques e teclas.
 egui_kittest = { version = "0.37", default-features = false, features = ["wgpu"] }
+# Keyboard reach: Tab stops at every enabled input widget of each screen and dialog.
+craft-a11y = { path = "libs/craft-libs/crates/a11y" }
 # Valida o WGSL do vídeo na CPU: um erro no shader derrubaria o app no
 # arranque, não na hora de pintar. `naga` já está no lock (dependência do wgpu).
 naga = { version = "30", features = ["wgsl-in"] }
