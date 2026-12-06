@@ -11,7 +11,7 @@ exclude = ["libs"]
 # `cargo-deny` (wildcards). Cada membro herda com `publish.workspace = true`.
 publish = false
 
-# Forks vendored (egui 6d518fc, winit a517b38) — receita no AGENTS.md do local-office.
+# Forks vendored (egui 079906a, winit 3fd7ae6) — receita no AGENTS.md do local-office.
 [patch.crates-io]
 # craft-libs vendored: o workspace do FilmCraft (libs/filmcraft) aponta pra
 # estes paths também; o patch cobre qualquer resolução vinda da registry.
