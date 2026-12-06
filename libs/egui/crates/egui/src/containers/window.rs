@@ -1102,6 +1102,7 @@ fn do_resize_interaction(
                 // First to read the result (to avoid frame delay)
                 // and the second time to move it to the top, above the window contents.
                 move_to_top: true,
+                ..Default::default()
             },
         );
 
@@ -1537,7 +1538,7 @@ fn close_button(ui: &mut Ui, rect: Rect) -> Response {
     ui.expand_to_include_rect(response.rect);
 
     let visuals = ui.style().interact(&response);
-    // Craft E22: the hover/press background every other button has, so the X reads as a button.
+    // Local suite S1: the hover/press background every other button has, so the X reads as a button.
     if response.hovered() || response.is_pointer_button_down_on() || response.has_focus() {
         ui.painter()
             .rect_filled(rect.expand(2.0), visuals.corner_radius, visuals.weak_bg_fill);
