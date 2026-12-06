@@ -1,0 +1,21 @@
+[package]
+name = "craft-a11y"
+description = "The suite's keyboard-reach check for tests: Tab reaches every enabled input widget of a screen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# A test helper: apps take it as a dev-dependency, next to their own egui_kittest.
+egui = { workspace = true }
+egui_kittest = { version = "0.37" }
+
+[dev-dependencies]
+# The craft-libs workspace builds egui without fonts; the tests lay out text.
+egui = { workspace = true, features = ["default_fonts"] }

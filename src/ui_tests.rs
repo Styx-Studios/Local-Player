@@ -511,3 +511,36 @@ fn the_main_screen_with_long_names_fits_the_initial_window() {
     shot(&mut harness, "main-long-480");
     assert_inside(&harness, "main", NARROW, 640.0);
 }
+
+/// O Tab chega em todo controle de cada tela e diálogo (sem faixas, com playlist, estatísticas, Configurações,
+/// paleta e o cartão de atualização).
+#[test]
+fn tab_reaches_every_control() {
+    let _serial = serial();
+    type Setup = fn(&mut PlayerApp);
+    let setups: [(&str, bool, Setup); 6] = [
+        ("empty", false, |_| {}),
+        ("with-tracks", true, |_| {}),
+        ("stats", true, |app| app.show_stats = true),
+        ("settings", true, |app| app.settings_open = true),
+        ("palette", true, |app| app.palette.open()),
+        // O cartão de atualização do craft-update, com uma versão nova oferecida.
+        ("update", true, |app| {
+            let release =
+                craft_update::Release { tag: "v9.9.9".into(), version: craft_update::version::parse("9.9.9"), ..craft_update::Release::default() };
+            app.updater.offer(release);
+        }),
+    ];
+    let mut problems = Vec::new();
+    for (name, with_tracks, setup) in setups {
+        let prefs = Prefs::new("en", ThemeMode::Dark);
+        let mut app = if with_tracks { app_with_tracks("reach", prefs) } else { app("reach", prefs) };
+        setup(&mut app);
+        let mut harness = harness_sized(app, 700.0, 640.0);
+        harness.run_steps(4);
+        for finding in craft_a11y::not_reached_by_tab(&mut harness, &craft_a11y::Options::default()) {
+            problems.push(format!("{name}: {finding}"));
+        }
+    }
+    assert!(problems.is_empty(), "o Tab não chega em: {problems:#?}");
+}
