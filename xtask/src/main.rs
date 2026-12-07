@@ -1,7 +1,8 @@
 //! Build/CI tasks of Local Player RS (suite xtask, minimal version).
 //!
-//! - `cargo xtask ci` - the local gate, same as the CI: fmt, clippy -D warnings, build, layers, tests,
+//! - `cargo xtask ci` - the local gate, same as the CI: fmt, clippy -D warnings, build, assets, layers, tests,
 //!   cargo-deny and the local-libs mirrors (deny/mirror are skipped with a note when the tool is missing).
+//! - `cargo xtask assets` - every image/icon/font file is attributed in `assets/ATTRIBUTION.md`; no Adobe assets.
 //! - `cargo xtask layers` - the dependency layering of the workspace crates (`xtask/src/layers.rs`).
 //! - `cargo xtask wix` - the MSI installer sources still build (local-libs wix-check; Windows only).
 //! - `cargo xtask fmt` - `fmt --check` for the workspace's own packages only (never the trees in `libs/`).
@@ -11,6 +12,7 @@
 //!
 //! Dependencies: `serde_json` only (reads `cargo metadata`).
 
+mod assets;
 mod layers;
 mod wix_check;
 
@@ -52,10 +54,11 @@ fn main() {
         }
         Some("check") => check(),
         Some("fmt") => fmt().unwrap_or_else(|e| die(&e)),
+        Some("assets") => assets::run(&root()).unwrap_or_else(|e| die(&e)),
         Some("layers") => layers_cmd().unwrap_or_else(|e| die(&e)),
         Some("ci") => wix_check::around(ci).unwrap_or_else(|e| die(&e)),
         Some("wix") => wix_check::run().unwrap_or_else(|e| die(&e)),
-        _ => die("uso: cargo xtask <ci|fmt|layers|wix|version set X.Y.Z|check>"),
+        _ => die("uso: cargo xtask <ci|fmt|assets|layers|wix|version set X.Y.Z|check>"),
     }
 }
 
@@ -243,6 +246,7 @@ fn ci() -> Result<(), String> {
     let mut c = cargo();
     c.args(["build", "--locked"]);
     run(c, "cargo build --locked")?;
+    assets::run(&root())?;
     layers_cmd()?;
     let mut c = cargo();
     c.args(["test", "--locked"]);

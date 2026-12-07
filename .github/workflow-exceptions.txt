@@ -25,16 +25,6 @@ subst Local App => Local Player
 +              mesa-vulkan-drivers libasound2-dev && ok=1 && break
              echo "apt: attempt $try failed - retrying in 20s (runner mirror blip)"
 
-@@ ci.yml | `cargo xtask assets` is left out until the app has an assets/ATTRIBUTION.md (its icons have no recorded provenance yet); the layers gate runs
-         run: cargo build --locked
--      - name: Repository gates (assets, layers)
--        run: |
--          cargo xtask assets
--          cargo xtask layers
-+      - name: Repository gates (layers)
-+        run: cargo xtask layers
-       - name: Tests (Linux)
-
 @@ ci.yml | no GPU-bound UI tests in this app, so the tests run on Windows too instead of only building (build.rs reads no REQUIRE_WINRES variable)
          run: cargo test --locked
 -      # The window does not open on the runner (no GPU); the target builds, and the icon/VERSIONINFO is required
