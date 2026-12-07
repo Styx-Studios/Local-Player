@@ -68,8 +68,10 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
       - name: Build --locked
         run: cargo build --locked
-      - name: Repository gates (layers)
-        run: cargo xtask layers
+      - name: Repository gates (assets, layers)
+        run: |
+          cargo xtask assets
+          cargo xtask layers
       - name: Tests (Linux)
         if: runner.os == 'Linux'
         run: cargo test --locked

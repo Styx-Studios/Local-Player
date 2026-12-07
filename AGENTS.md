@@ -78,8 +78,9 @@ changing anything:** the rules below are the summary, not the whole.
 cargo check                                # engine + shell (no target/ afterwards: cargo clean)
 cargo build --locked                       # debug
 cargo test --locked                        # tests
-cargo xtask ci                             # the local gate: the same as CI (fmt, clippy, build, layers, tests, cargo-deny,
+cargo xtask ci                             # the local gate: the same as CI (fmt, clippy, build, assets, layers, tests, cargo-deny,
                                            # local-libs mirrors)
+cargo xtask assets                         # every image/icon/font file is attributed in assets/ATTRIBUTION.md; no Adobe assets
 cargo xtask layers                         # the crate layering rule (xtask/src/layers.rs)
 cargo xtask version set X.Y.Z              # bump (Cargo.toml + lock); release.sh runs it
 cargo xtask check                          # checks that the versions are in sync
