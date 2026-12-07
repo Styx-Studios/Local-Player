@@ -61,13 +61,21 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Formatação
-        run: cargo fmt --check
+      - name: Formatting (workspace members only - libs/ and assets/craft-fonts keep their upstream style)
+        shell: bash
+        run: cargo xtask fmt
       - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
       - name: Build --locked
         run: cargo build --locked
-      - name: Testes
+      - name: Repository gates (layers)
+        run: cargo xtask layers
+      - name: Tests (Linux)
+        if: runner.os == 'Linux'
+        run: cargo test --locked
+      # No GPU-bound UI tests in this app, so the tests also run on Windows (the template only builds them there).
+      - name: Tests (Windows)
+        if: runner.os == 'Windows'
         run: cargo test --locked
 
   arch:
