@@ -1,9 +1,13 @@
 //! The suite's keyboard-reach check, for kittest tests.
 //!
-//! kittest already fails a test when an input widget on screen has no accessible name
-//! (`Harness::check_accessibility`, on by default). This crate adds the other half of the suite's
-//! accessibility standard: **Tab reaches** every enabled input widget, so the screen works without
-//! a mouse.
+//! The suite's accessibility standard has two halves, and one call checks both: every input widget on
+//! screen **has an accessible name**, and **Tab reaches** every enabled one, so the screen works
+//! without a mouse.
+//!
+//! kittest has the name check too (`Harness::check_accessibility`, on by default), but it only runs
+//! when the ui settles (`Harness::run`): a test that steps frame by frame (`run_steps`), or a screen
+//! that keeps repainting, is never checked, and the result changes from one machine to another. Here
+//! the names are read from the tree as it stands when the check is called.
 //!
 //! ```ignore
 //! let mut harness = Harness::new_ui(|ui| my_screen(ui));
@@ -35,6 +39,15 @@ pub enum Problem {
     /// walk ends here: `unchecked` expected controls never had focus and are not listed. Skipping a
     /// role does not help; the control has to let go of Tab, or the test walks the screen without it.
     Trap { unchecked: usize },
+    /// The last stop before focus was lost: the next press of Tab left nothing focused (the control
+    /// it went to was rebuilt under another id, or something cleared the focus), and the press after
+    /// it starts over from the first stop. `unchecked` expected controls never had focus and are not
+    /// listed, as with a trap.
+    Lost { unchecked: usize },
+    /// No accessible name (a label, or a hint in an empty text field): a screen reader announces only
+    /// the role. Reported for every input widget on screen, disabled ones included, whether or not
+    /// Tab is expected to reach it.
+    Unnamed,
 }
 
 /// One control that fails the check.
@@ -55,6 +68,8 @@ impl std::fmt::Display for Finding {
         match self.problem {
             Problem::NotReached => write!(f, " is not reached by Tab"),
             Problem::Trap { unchecked } => write!(f, " keeps focus when Tab is pressed; {unchecked} control(s) were not checked"),
+            Problem::Lost { unchecked } => write!(f, " is the last stop before focus was lost; {unchecked} control(s) were not checked"),
+            Problem::Unnamed => write!(f, " has no accessible name"),
         }
     }
 }
@@ -100,6 +115,9 @@ struct Control {
     role: Role,
     name: String,
     rect: egui::Rect,
+    /// An input widget a screen reader would announce with no name (as kittest's own check: hidden
+    /// and read-only nodes need none, and a text field's hint counts).
+    unnamed: bool,
 }
 
 /// Every node on screen now, in tree order, with whether the check expects Tab to reach it.
@@ -123,13 +141,18 @@ fn nodes<State>(harness: &Harness<'_, State>, options: &Options) -> Vec<(Control
                 // The raw flag, as in kittest's name check: a read-only text field takes no focus.
                 && !ak.data().is_read_only()
                 && in_modal();
-            (Control { id: ak.locate().0, role, name: ak.label().unwrap_or_default(), rect }, expected)
+            let name = ak.label().unwrap_or_default();
+            // The raw placeholder: the consumer hides it once the field has text.
+            let hint = ak.data().placeholder().is_some_and(|hint| !hint.trim().is_empty());
+            let unnamed = input && !ak.is_hidden() && !ak.data().is_read_only() && name.trim().is_empty() && !hint;
+            (Control { id: ak.locate().0, role, name, rect, unnamed }, expected)
         })
         .collect()
 }
 
-/// Presses Tab until focus is back on the first stop, and returns the expected controls that never
-/// had focus, or the one that would not let focus go ([`Problem::Trap`]).
+/// Returns the input widgets on screen with no accessible name ([`Problem::Unnamed`]), then presses
+/// Tab until focus is back on the first stop and returns the expected controls that never had
+/// focus, or the one that would not let focus go ([`Problem::Trap`]).
 ///
 /// The walk moves focus and fires the screen's focus handlers: run it last, or on a harness of its
 /// own. What is expected is read before the first press; a control that is gone when the walk ends
@@ -140,12 +163,19 @@ fn nodes<State>(harness: &Harness<'_, State>, options: &Options) -> Vec<(Control
 /// When the walk does not close within `max_tabs` presses: the screen has more stops than the
 /// limit, or every press lands on a node that did not exist before.
 pub fn not_reached_by_tab<State>(harness: &mut Harness<'_, State>, options: &Options) -> Vec<Finding> {
-    let wanted: Vec<Control> = nodes(harness, options).into_iter().filter_map(|(c, expected)| expected.then_some(c)).collect();
+    let before = nodes(harness, options);
+    let mut findings: Vec<Finding> = before
+        .iter()
+        .filter(|(c, _)| c.unnamed)
+        .map(|(c, _)| Finding { problem: Problem::Unnamed, role: c.role, name: String::new(), rect: c.rect })
+        .collect();
+    let wanted: Vec<Control> = before.into_iter().filter_map(|(c, expected)| expected.then_some(c)).collect();
     if wanted.is_empty() {
-        return Vec::new();
+        return findings;
     }
     let mut visited: Vec<NodeId> = Vec::new();
     let mut trap = None;
+    let mut lost = false;
     let mut closed = false;
     // Presses in a row that left nothing focused: a screen with nothing to focus never leaves it.
     let mut idle = 0;
@@ -154,6 +184,8 @@ pub fn not_reached_by_tab<State>(harness: &mut Harness<'_, State>, options: &Opt
         harness.run_steps(2);
         let Some(id) = harness.ctx.memory(|m| m.focused()).map(|id| id.accesskit_id()) else {
             idle += 1;
+            // A press that leaves nothing focused after a stop: the stop it went to is gone.
+            lost |= !visited.is_empty();
             if idle == 3 {
                 closed = true;
                 break;
@@ -177,19 +209,25 @@ pub fn not_reached_by_tab<State>(harness: &mut Harness<'_, State>, options: &Opt
 
     let now = nodes(harness, options);
     let missed: Vec<Control> = wanted.into_iter().filter(|c| !visited.contains(&c.id) && now.iter().any(|(n, _)| n.id == c.id)).collect();
-    if let Some(id) = trap {
+    // Focus that vanished mid-walk hides what comes after it, like a trap; with nothing missed the
+    // idle press was the end of the round.
+    let lost_at = if lost && !missed.is_empty() { visited.last().copied() } else { None };
+    if let Some(id) = trap.or(lost_at) {
         let unchecked = missed.len();
         let at = now.into_iter().map(|(c, _)| c).find(|c| c.id == id);
         let (role, name, rect) = at.map_or((Role::Unknown, String::new(), egui::Rect::NOTHING), |c| (c.role, c.name, c.rect));
-        return vec![Finding { problem: Problem::Trap { unchecked }, role, name, rect }];
+        let problem = if trap.is_some() { Problem::Trap { unchecked } } else { Problem::Lost { unchecked } };
+        findings.push(Finding { problem, role, name, rect });
+        return findings;
     }
-    missed.into_iter().map(|c| Finding { problem: Problem::NotReached, role: c.role, name: c.name, rect: c.rect }).collect()
+    findings.extend(missed.into_iter().map(|c| Finding { problem: Problem::NotReached, role: c.role, name: c.name, rect: c.rect }));
+    findings
 }
 
 /// [`not_reached_by_tab`] with the default [`Options`], failing the test with one line per finding.
 ///
 /// # Panics
-/// When Tab does not reach an expected control. `screen` names the screen in the message.
+/// When a control has no name or Tab does not reach an expected one. `screen` names the screen in the message.
 pub fn assert_tab_reaches_all<State>(harness: &mut Harness<'_, State>, screen: &str) {
     assert_tab_reaches_all_with(harness, screen, &Options::default());
 }
@@ -201,7 +239,7 @@ pub fn assert_tab_reaches_all<State>(harness: &mut Harness<'_, State>, screen: &
 pub fn assert_tab_reaches_all_with<State>(harness: &mut Harness<'_, State>, screen: &str, options: &Options) {
     let findings = not_reached_by_tab(harness, options);
     let lines: Vec<String> = findings.iter().map(ToString::to_string).collect();
-    assert!(findings.is_empty(), "{screen}: Tab does not reach every control ({} finding(s)):\n{}", findings.len(), lines.join("\n"));
+    assert!(findings.is_empty(), "{screen}: keyboard and name check failed ({} finding(s)):\n{}", findings.len(), lines.join("\n"));
 }
 
 #[cfg(test)]
