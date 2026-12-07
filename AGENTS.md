@@ -17,8 +17,9 @@ changing anything:** the rules below are the summary, not the whole.
   checkout stays clean on `main`. Nothing is committed directly to `main`.
 - **Commits:** in Portuguese, one intent per commit, no `Co-Authored-By`. Everything published in the
   repository (README, ROADMAP, docs, code comments, this file) is in English.
-- **Local gate before every push:** `cargo xtask ci` (format, clippy with `-D warnings`, build, unit
-  and kittest tests, the app's own checks, `cargo deny`, the `local-libs` mirror check). Never
+- **Local gate before every push:** `cargo xtask ci` (format, clippy with `-D warnings` over the whole
+  workspace, build, the layering gate, unit and kittest tests, the app's own checks, `cargo deny`,
+  the `local-libs` mirror check). Never
   `cargo fmt --all`: it reformats the vendored code in `libs/`. Changed `packaging/`? The gate still
   runs: tests read the `.wxs`, `.desktop` and metainfo files.
 - **Release only through `release.sh`** (`Styx-Studios-Crates/scripts/release.sh <app> <branch> <X.Y.Z>`
@@ -38,10 +39,10 @@ changing anything:** the rules below are the summary, not the whole.
   - docs that the change made false (README, ROADMAP, this file) fixed in the same change.
 - **Dependencies:** every added, removed or updated dependency needs the committed `Cargo.lock` and a
   line in the `Styx-Studios/local-deps` inventory. No git dependencies.
-- **Shared code** (`craft-update`, `craft-mcp`, `craft-ai-ui`, `craft-icons`, `craft-palette` under
-  `libs/craft-libs/crates/`, the fonts under `assets/craft-fonts/`, and `libs/local-ai/` where the app
-  has it): these are mirrors of `Styx-Studios/local-libs` and `Styx-Studios/local-ai`. Change them at
-  the source and sync; `scripts/check-mirror.sh` fails otherwise.
+- **Shared code** (`craft-a11y`, `craft-desktop-theme`, `craft-i18n`, `craft-icons`, `craft-mcp`,
+  `craft-media`, `craft-palette`, `craft-platform`, `craft-update`, under `libs/craft-libs/crates/`):
+  these are mirrors of `Styx-Studios/local-libs`. Change them at the source and sync;
+  `scripts/check-mirror.sh` fails otherwise.
 - **Secrets:** never read, copy or print keys, keystores, passphrases or `.env` files.
 
 ## Rules
@@ -77,8 +78,9 @@ changing anything:** the rules below are the summary, not the whole.
 cargo check                                # engine + shell (no target/ afterwards: cargo clean)
 cargo build --locked                       # debug
 cargo test --locked                        # tests
-cargo xtask ci                             # the local gate: the same as CI (fmt, clippy, build, tests, cargo-deny,
+cargo xtask ci                             # the local gate: the same as CI (fmt, clippy, build, layers, tests, cargo-deny,
                                            # local-libs mirrors)
+cargo xtask layers                         # the crate layering rule (xtask/src/layers.rs)
 cargo xtask version set X.Y.Z              # bump (Cargo.toml + lock); release.sh runs it
 cargo xtask check                          # checks that the versions are in sync
 ```
