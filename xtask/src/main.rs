@@ -1,18 +1,21 @@
-//! Tarefas de build/CI do Local Player RS (padrão local-office, versão mínima).
+//! Build/CI tasks of Local Player RS (suite xtask, minimal version).
 //!
-//! - `cargo xtask ci` — o gate local, igual ao CI: fmt, clippy -D warnings, build, test,
-//!   cargo-deny e espelhos do local-libs (deny/mirror pulam com aviso se faltar a ferramenta).
-//! - `cargo xtask wix` — o instalador MSI ainda compila (wix-check do local-libs; só no Windows).
-//! - `cargo xtask fmt` — `fmt --check` só dos pacotes do workspace (nunca as árvores de `libs/`).
-//! - `cargo xtask version set X.Y.Z` (ou `version X.Y.Z`, o jeito antigo) — bump atômico: Cargo.toml do
-//!   app + refresh do Cargo.lock.
-//! - `cargo xtask check` — confere a versão do Cargo.toml.
+//! - `cargo xtask ci` - the local gate, same as the CI: fmt, clippy -D warnings, build, layers, tests,
+//!   cargo-deny and the local-libs mirrors (deny/mirror are skipped with a note when the tool is missing).
+//! - `cargo xtask layers` - the dependency layering of the workspace crates (`xtask/src/layers.rs`).
+//! - `cargo xtask wix` - the MSI installer sources still build (local-libs wix-check; Windows only).
+//! - `cargo xtask fmt` - `fmt --check` for the workspace's own packages only (never the trees in `libs/`).
+//! - `cargo xtask version set X.Y.Z` (or `version X.Y.Z`, the old form) - atomic bump: the app's
+//!   Cargo.toml plus a Cargo.lock refresh.
+//! - `cargo xtask check` - checks the Cargo.toml version.
 //!
-//! Zero dependências: manipulação de texto com std só (política de deps).
+//! Dependencies: `serde_json` only (reads `cargo metadata`).
 
+mod layers;
 mod wix_check;
 
 use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 
 /// The bash that runs this repository's scripts. On Windows, the one Git for Windows installs: a bare
@@ -49,9 +52,10 @@ fn main() {
         }
         Some("check") => check(),
         Some("fmt") => fmt().unwrap_or_else(|e| die(&e)),
+        Some("layers") => layers_cmd().unwrap_or_else(|e| die(&e)),
         Some("ci") => wix_check::around(ci).unwrap_or_else(|e| die(&e)),
         Some("wix") => wix_check::run().unwrap_or_else(|e| die(&e)),
-        _ => die("uso: cargo xtask <ci|fmt|wix|version set X.Y.Z|check>"),
+        _ => die("uso: cargo xtask <ci|fmt|layers|wix|version set X.Y.Z|check>"),
     }
 }
 
@@ -130,41 +134,94 @@ fn die(msg: &str) -> ! {
     std::process::exit(1);
 }
 
+/// Workspace root (parent of the xtask crate).
+fn root() -> PathBuf {
+    // `cargo run` sets it at run time; prefer that over the compile-time value, which goes stale
+    // when the checkout moves and the cached xtask binary isn't rebuilt.
+    let dir = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from).filter(|d| d.join("Cargo.toml").is_file());
+    let dir = dir.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    dir.parent().expect("xtask has a parent dir").to_path_buf()
+}
+
 fn cargo() -> Command {
-    Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+    let mut c = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    c.current_dir(root());
+    c
 }
 
 fn run(mut cmd: Command, what: &str) -> Result<(), String> {
     eprintln!("$ {what}");
-    let status = cmd.status().map_err(|e| format!("{what}: falhou ao iniciar: {e}"))?;
-    if status.success() { Ok(()) } else { Err(format!("{what}: saiu com {status}")) }
+    let status = cmd.status().map_err(|e| format!("{what}: failed to spawn: {e}"))?;
+    if status.success() { Ok(()) } else { Err(format!("{what}: exited with {status}")) }
 }
 
-/// Nomes dos pacotes do workspace (`cargo metadata --no-deps`), sem dependências: o objeto de um pacote é
-/// o único que começa por `{"name":"…","version":`; os alvos começam por `"kind"`.
-fn workspace_packages() -> Result<Vec<String>, String> {
-    let out = cargo().args(["metadata", "--no-deps", "--format-version", "1"]).output().map_err(|e| format!("cargo metadata: {e}"))?;
+fn metadata() -> Result<serde_json::Value, String> {
+    let out = cargo().args(["metadata", "--format-version", "1", "--no-deps"]).output().map_err(|e| format!("cargo metadata: {e}"))?;
     if !out.status.success() {
-        return Err(format!("cargo metadata falhou:\n{}", String::from_utf8_lossy(&out.stderr)));
+        return Err(format!(
+            "cargo metadata failed:
+{}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
     }
-    let json = String::from_utf8_lossy(&out.stdout);
-    let mut names = Vec::new();
-    for (i, _) in json.match_indices("{\"name\":\"") {
-        let rest = &json[i + 9..];
-        if let Some(end) = rest.find('"')
-            && rest[end..].starts_with("\",\"version\":")
-        {
-            names.push(rest[..end].to_string());
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata: bad JSON: {e}"))
+}
+
+/// `cargo xtask layers`: prints the workspace crates with their layer and fails on a violation.
+fn layers_cmd() -> Result<(), String> {
+    let crates = layers::from_metadata(&metadata()?)?;
+    println!(
+        "Dependency layering
+"
+    );
+    println!("{:<28} {:<14} workspace deps", "crate", "layer");
+    for c in &crates {
+        let ws: Vec<String> = c
+            .deps
+            .iter()
+            .filter(|d| d.workspace)
+            .map(|d| {
+                let k = match d.kind {
+                    layers::DepKind::Normal => "",
+                    layers::DepKind::Dev => " (dev)",
+                    layers::DepKind::Build => " (build)",
+                };
+                format!("{}{k}", layers::short_name(&d.name))
+            })
+            .collect();
+        println!("{:<28} {:<14} {}", c.name, layers::describe(layers::classify(&c.name)), ws.join(", "));
+    }
+    let violations = layers::check(&crates);
+    println!();
+    if violations.is_empty() {
+        println!("OK: {} crates, no layering violations.", crates.len());
+        Ok(())
+    } else {
+        println!("{} violation(s):", violations.len());
+        for v in &violations {
+            println!("  - {v}");
         }
+        Err(format!("{} layering violation(s)", violations.len()))
+    }
+}
+
+/// The workspace's own package names, for the `fmt` gate: the vendored trees under `libs/` keep their
+/// origin formatting style, so they are never formatted here.
+fn workspace_packages() -> Result<Vec<String>, String> {
+    let value = metadata()?;
+    let packages = value["packages"].as_array().ok_or("cargo metadata: no packages list")?;
+    let mut names = Vec::with_capacity(packages.len());
+    for p in packages {
+        names.push(p["name"].as_str().ok_or("cargo metadata: a package has no name")?.to_owned());
     }
     if names.is_empty() {
-        return Err("cargo metadata: o workspace não lista pacotes".into());
+        return Err("cargo metadata: the workspace lists no packages".into());
     }
     Ok(names)
 }
 
-/// `cargo xtask fmt`: só os pacotes do workspace. `cargo fmt --all` reformataria também as dependências por
-/// caminho em `libs/`, que mantêm o estilo de origem.
+/// `cargo xtask fmt`: checks only the workspace's own packages. `cargo fmt --all` would also reformat
+/// the path dependencies under `libs/`, which keep their origin style; the CI runs this same command.
 fn fmt() -> Result<(), String> {
     let members = workspace_packages()?;
     let mut c = cargo();
@@ -173,7 +230,7 @@ fn fmt() -> Result<(), String> {
         c.args(["-p", name]);
     }
     c.args(["--", "--check"]);
-    run(c, "cargo fmt -p <pacotes do workspace> -- --check")
+    run(c, "cargo fmt -p <workspace members> -- --check")
 }
 
 /// `cargo xtask ci`: o gate local — o mesmo que `.github/workflows/ci.yml`, na ordem dele, parando na
@@ -181,11 +238,12 @@ fn fmt() -> Result<(), String> {
 fn ci() -> Result<(), String> {
     fmt()?;
     let mut c = cargo();
-    c.args(["clippy", "--locked", "--all-targets", "--", "-D", "warnings"]);
-    run(c, "cargo clippy --locked --all-targets -- -D warnings")?;
+    c.args(["clippy", "--locked", "--workspace", "--all-targets", "--keep-going", "--", "-D", "warnings"]);
+    run(c, "cargo clippy --locked --workspace --all-targets -- -D warnings")?;
     let mut c = cargo();
     c.args(["build", "--locked"]);
     run(c, "cargo build --locked")?;
+    layers_cmd()?;
     let mut c = cargo();
     c.args(["test", "--locked"]);
     run(c, "cargo test --locked")?;
@@ -199,7 +257,7 @@ fn ci() -> Result<(), String> {
         eprintln!("aviso: cargo-deny não instalado (cargo install cargo-deny --locked): pulado, o CI roda");
     }
     let mut c = Command::new(bash());
-    c.arg("scripts/check-mirror.sh");
+    c.current_dir(root()).arg("scripts/check-mirror.sh");
     match c.status() {
         Ok(status) if status.success() => Ok(()),
         Ok(status) => Err(format!("scripts/check-mirror.sh: saiu com {status}")),
