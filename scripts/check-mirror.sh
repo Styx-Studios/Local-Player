@@ -10,7 +10,9 @@
 #    byte for byte. Other media, snapshots and the rest of the tree may differ.
 # For both:
 #   - equal to the current source                 -> ok
-#   - equal to an older version of the source     -> warning (stale mirror: rerun the sync)
+#   - equal to an older version of the source     -> stale mirror (rerun the sync): an error for code
+#     that is on, or going to, the app's `main` (a push to it, a pull request into it, the local gate
+#     on it); a warning on any other branch
 #   - equal to no version of the source           -> error   (someone edited the copy in the app)
 # Which source: on the app's `main`, the sources' `main`. On any other branch, the sources' branch of
 # the same name when it exists (a change of the source and its rollout to a pilot app go together,
@@ -23,6 +25,12 @@ set -euo pipefail
 src_url=${LOCAL_LIBS_URL:-https://github.com/Styx-Studios/local-libs.git}
 ai_url=${LOCAL_AI_URL:-https://github.com/Styx-Studios/local-ai.git}
 branch=${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)}}
+# Stale mirrors fail where the code reaches `main`; MIRROR_STRICT=0/1 overrides. The CI passes the
+# repository variable of that name: set it to 0 in an app that cannot follow a source change yet (the
+# release script reads it too), and delete it when the app is synced.
+strict=0
+if [ "$branch" = main ] || [ "${GITHUB_BASE_REF:-}" = main ]; then strict=1; fi
+strict=${MIRROR_STRICT:-$strict}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -49,6 +57,15 @@ cp "$(git rev-parse --git-path index)" "$work/index" 2>/dev/null || true
 GIT_INDEX_FILE="$work/index" git add -A libs assets 2>/dev/null || true
 tree=$(GIT_INDEX_FILE="$work/index" git write-tree)
 fail=0
+# stale <message>: an older version of the source.
+stale() {
+  if [ "$strict" = 1 ]; then
+    echo "::error::$1"
+    fail=1
+  else
+    echo "::warning::$1"
+  fi
+}
 # check <source path> <app path> <sync.ps1 argument>
 check() {
   local src_path=$1 app_path=$2 how=$3 app_tree head_tree found t c
@@ -64,7 +81,7 @@ check() {
     if [ "$t" = "$app_tree" ]; then found=$c; break; fi
   done
   if [ -n "$found" ]; then
-    echo "::warning::$app_path: stale mirror (equal to the source at ${found:0:7}); run sync.ps1 $how -Mode push"
+    stale "$app_path: stale mirror (equal to the source at ${found:0:7}); run sync.ps1 $how -Mode push"
   else
     echo "::error::$app_path is no version of $src_path in the local-libs (edited in the app?)"
     fail=1
@@ -122,7 +139,7 @@ check_vendor() {
     if [ "$t" = "$app_tree" ]; then found=$c; break; fi
   done
   if [ -n "$found" ]; then
-    echo "::warning::$app_path: stale code (equal to the source at ${found:0:7}); $how"
+    stale "$app_path: stale code (equal to the source at ${found:0:7}); $how"
   else
     echo "::error::$app_path: the code is no version of its source (edited in the app?); $how. Files that differ:"
     git --git-dir="$gd" diff-tree -r --name-status "$head_tree" "$app_tree" | sed 's/^/  /'
