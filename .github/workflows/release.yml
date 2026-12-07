@@ -15,7 +15,58 @@ permissions:
   contents: read
 
 jobs:
+  # A tag builds only when it names the version in Cargo.toml, its commit is on main and the CI of that
+  # push to main passed. A manual run from a branch (packaging test, publishes nothing) skips the checks.
+  # Emergency: set the repository variable RELEASE_GUARD_SKIP to 1; the run says so in its log.
+  guard:
+    name: Release guard (tag = version, commit on main, CI green)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SKIP: ${{ vars.RELEASE_GUARD_SKIP }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" != tag ]; then
+            echo "Not a tag ($GITHUB_REF): nothing is published, nothing to check."
+            exit 0
+          fi
+          if [ "$SKIP" = 1 ]; then
+            echo "::warning::RELEASE_GUARD_SKIP=1: release guard skipped for $GITHUB_REF_NAME"
+            exit 0
+          fi
+          version=$(grep -m1 -E '^version = "' Cargo.toml | sed -E 's/^version = "([^"]*)".*/\1/' || true)
+          if [ -z "$version" ]; then
+            echo "::error::no version line in the root Cargo.toml"
+            exit 1
+          fi
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the version in Cargo.toml ($version)"
+            exit 1
+          fi
+          # origin/main comes from the checkout (fetch-depth: 0) and is current: the tag is pushed after main.
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::commit $GITHUB_SHA of tag $GITHUB_REF_NAME is not on main"
+            exit 1
+          fi
+          ci=$(gh run list -R "$GITHUB_REPOSITORY" -b main -c "$GITHUB_SHA" -w CI -e push --json conclusion -q '.[0].conclusion // "none"')
+          if [ "$ci" != success ]; then
+            echo "::error::the CI of the push of $GITHUB_SHA to main is '$ci', not success: no release"
+            exit 1
+          fi
+          echo "$GITHUB_REF_NAME: version, branch and CI check out."
+
   windows:
+    needs: guard
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
@@ -42,6 +93,7 @@ jobs:
           if-no-files-found: error
 
   linux:
+    needs: guard
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     steps:
