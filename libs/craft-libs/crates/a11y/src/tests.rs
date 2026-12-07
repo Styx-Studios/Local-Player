@@ -159,11 +159,48 @@ fn a_control_that_leaves_with_focus_is_not_reported() {
 }
 
 #[test]
-#[should_panic(expected = "settings: Tab does not reach every control (1 finding(s)):\nSlider \"Drawn by hand\"")]
+#[should_panic(expected = "settings: keyboard and name check failed (1 finding(s)):\nSlider \"Drawn by hand\"")]
 fn the_assertion_names_the_screen_and_the_control() {
     let mut h = harness(|ui| {
         let _ = ui.button("First");
         drawn_by_hand(ui, Role::Slider);
     });
     assert_tab_reaches_all(&mut h, "settings");
+}
+
+/// A widget with no name is reported whether or not the ui settled, and without stopping the walk:
+/// the control Tab does not reach is still listed. A hint names an empty text field.
+#[test]
+fn a_control_without_a_name_is_reported() {
+    let (mut text, mut hinted, mut value) = (String::new(), String::new(), 1.0_f32);
+    // No `run`: kittest's own name check never ran on this harness.
+    let mut h = Harness::builder().with_size(egui::vec2(400.0, 300.0)).with_accessibility_check(false).build_ui(move |ui| {
+        ui.text_edit_singleline(&mut text);
+        ui.add(egui::TextEdit::singleline(&mut hinted).hint_text("Search"));
+        ui.add_enabled(false, egui::DragValue::new(&mut value));
+        drawn_by_hand(ui, Role::Button);
+    });
+    h.run_steps(2);
+    let found = not_reached_by_tab(&mut h, &Options::default());
+    let got: Vec<(Problem, Role)> = found.iter().map(|f| (f.problem, f.role)).collect();
+    assert_eq!(got, [(Problem::Unnamed, Role::TextInput), (Problem::Unnamed, Role::SpinButton), (Problem::NotReached, Role::Button)], "{found:?}");
+    assert!(found[0].to_string().ends_with("has no accessible name"), "{}", found[0]);
+}
+
+/// A control rebuilt under a new id every frame drops the focus it was given: the walk ends there,
+/// and says where, instead of listing the rest of the screen as out of reach.
+#[test]
+fn focus_lost_mid_walk_is_reported_at_the_last_stop() {
+    let mut frame = 0_u64;
+    // Stepped, not run: a screen that changes every frame never settles.
+    let mut h = Harness::builder().with_size(egui::vec2(400.0, 300.0)).build_ui(move |ui| {
+        frame += 1;
+        let _ = ui.button("First");
+        ui.push_id(frame, |ui| ui.button("Reborn"));
+        let _ = ui.button("Last");
+    });
+    h.run_steps(2);
+    let found = not_reached_by_tab(&mut h, &Options::default());
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!((found[0].problem, found[0].name.as_str()), (Problem::Lost { unchecked: 1 }, "First"), "{found:?}");
 }
