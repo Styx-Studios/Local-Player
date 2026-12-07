@@ -8,6 +8,7 @@ fn main() {
     #[cfg(windows)]
     {
         let mut res = winresource::WindowsResource::new();
+        res.set("CompanyName", "Styx Studios");
         res.set_icon("icon.ico");
         res.compile().expect("winresource");
     }
