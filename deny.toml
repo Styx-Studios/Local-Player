@@ -30,8 +30,6 @@ allow = [
     "Unlicense",
     # libfuzzer-sys (dev-graph de rav1e/image): licença de NCSA, estilo BSD.
     "NCSA",
-    # libbz2-rs-sys (via zip?/imagem no graph): licen�a historicamente usada pelo bzip2, estilo BSD.`n    "bzip2-1.0.6",`n    # libbz2-rs-sys: licença historicamente usada pelo bzip2, estilo BSD.
-    "bzip2-1.0.6",
     # webpki-roots (via ureq/autoupdate): bundle de CAs — dados, CDLA-Permissive-2.0.
     "CDLA-Permissive-2.0",
 ]
