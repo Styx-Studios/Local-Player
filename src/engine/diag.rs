@@ -39,6 +39,8 @@ pub struct ProbeAudio {
     pub sample_rate: u32,
     pub channels: u32,
     pub bits_per_sample: Option<u32>,
+    /// Language, title and flags as the player lists the track (A key).
+    pub track: super::AudioTrackInfo,
 }
 
 /// Metadados de uma faixa de legenda embutida no container.
@@ -89,7 +91,8 @@ pub fn probe(path: &str) -> Result<ProbeReport, EngineError> {
     let audio = info
         .audio_streams
         .iter()
-        .map(|a| ProbeAudio { codec: a.codec.clone(), sample_rate: a.sample_rate, channels: a.channels, bits_per_sample: a.bits_per_sample })
+        .zip(super::audio_tracks::from_media(info))
+        .map(|(a, track)| ProbeAudio { codec: a.codec.clone(), sample_rate: a.sample_rate, channels: a.channels, bits_per_sample: a.bits_per_sample, track })
         .collect();
     let hwdec = match info.video.as_ref() {
         Some(v) => hwdec_line(&v.codec, v.width, v.height, &v.pixel_format),

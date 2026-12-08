@@ -1,9 +1,10 @@
 //! Legendas: arquivo externo (SRT, WebVTT, ASS/SSA) e faixa embutida no
 //! container (SubRip/WebVTT/ASS do Matroska e `tx3g`/`mov_text` do MP4).
 //!
-//! O arquivo externo é procurado ao lado do vídeo com o mesmo nome-base
-//! (`filme.srt`, `filme.pt-br.ass`, `filme.en.vtt`, ...) - a lista de candidatos
-//! e a ordem de preferência ficam em [`candidates`]. O parser de cada formato é
+//! O arquivo externo é procurado ao lado do vídeo com o mesmo nome-base e qualquer
+//! sufixo de idioma (`filme.srt`, `filme.por.srt`, `filme.pt-BR.forced.ass`, ...) - a
+//! ordem de preferência fica em [`pick_sidecar`]; o usuário também carrega um à mão
+//! (arrastando para a janela ou pela paleta). O parser de cada formato é
 //! tolerante: BOM UTF-8/UTF-16, CRLF/CR solto, marcação desconhecida e entradas
 //! quebradas (puladas, nunca abortam o arquivo).
 //!
@@ -29,7 +30,7 @@ mod tx3g;
 
 use std::path::{Path, PathBuf};
 
-pub use embedded::{Embedded, Source, choose_source, load as load_embedded, preferred_language};
+pub use embedded::{Embedded, Source, choose_source, language_matches, load as load_embedded, preferred_language};
 pub use filmcraft_codecs::subtitles::SubtitleSample as EmbeddedSample;
 pub use layout::{Margins, place};
 
@@ -216,26 +217,59 @@ fn format_of(path: &Path, text: &str) -> Format {
     }
 }
 
-/// Primeiro arquivo de legenda ao lado de `media`, na ordem de preferência.
-pub fn find_for(media: &Path) -> Option<PathBuf> {
-    candidates(media).into_iter().find(|p| p.is_file())
+/// Subtitle file extensions the player reads, in order of preference for the same name.
+pub const EXTENSIONS: &[&str] = &["srt", "vtt", "ass", "ssa"];
+
+/// Is `path` a subtitle file the player reads (by extension)?
+pub fn is_subtitle(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-/// Candidatos de legenda para um arquivo de vídeo, na ordem de preferência:
-/// `filme.srt` — o SRT genérico ao lado do vídeo costuma ser a legenda
-/// escolhida — antes de `filme.vtt`, `.ass`/`.ssa` e das variantes de idioma.
-fn candidates(media: &Path) -> Vec<PathBuf> {
-    let Some(stem) = media.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty()) else {
-        return Vec::new();
-    };
-    let dir = media.parent().unwrap_or(Path::new(""));
-    let mut out = Vec::new();
-    for tag in ["", ".sub", ".pt-br", ".pt", ".en", ".es"] {
-        for ext in ["srt", "vtt", "ass", "ssa"] {
-            out.push(dir.join(format!("{stem}{tag}.{ext}")));
+/// The subtitle file next to `media` to load, or `None`. `preferred` is the language to favour (ISO 639-2
+/// or a short code, from the app's language).
+pub fn find_for(media: &Path, preferred: &str) -> Option<PathBuf> {
+    let dir = media.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let names: Vec<String> = std::fs::read_dir(dir).ok()?.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    pick_sidecar(media, &names, preferred).map(|name| dir.join(name))
+}
+
+/// Among the file names of the video's folder, the subtitle that belongs to `media`: same base name
+/// (case ignored), then an optional tag of dot-separated parts (`.pt-BR`, `.por`, `.en.forced`), then a
+/// subtitle extension. Preference: no tag (`movie.srt`, the one the user put there for this video),
+/// then a tag in the preferred language, then any other tag; a `forced` tag (signs only) after the
+/// full ones; then SRT before VTT before ASS/SSA; then by name.
+fn pick_sidecar(media: &Path, names: &[String], preferred: &str) -> Option<String> {
+    let stem = media.file_stem()?.to_string_lossy().to_lowercase();
+    if stem.is_empty() {
+        return None;
+    }
+    let mut best: Option<((u8, bool, usize), &String)> = None;
+    for name in names {
+        let lower = name.to_lowercase();
+        let Some((rest, ext)) = lower.rsplit_once('.') else { continue };
+        let Some(ext_rank) = EXTENSIONS.iter().position(|e| *e == ext) else { continue };
+        let tag = if rest == stem {
+            ""
+        } else if let Some(tag) = rest.strip_prefix(&stem).and_then(|t| t.strip_prefix('.')) {
+            tag
+        } else {
+            continue;
+        };
+        let parts: Vec<&str> = tag.split('.').filter(|p| !p.is_empty()).collect();
+        let forced = parts.iter().any(|p| matches!(*p, "forced" | "signs"));
+        let rank = if parts.is_empty() {
+            0
+        } else if parts.iter().any(|p| embedded::language_matches(preferred, p)) {
+            1
+        } else {
+            2
+        };
+        let key = (rank, forced, ext_rank);
+        if best.as_ref().is_none_or(|(k, n)| key < *k || (key == *k && name < *n)) {
+            best = Some((key, name));
         }
     }
-    out
+    best.map(|(_, name)| name.clone())
 }
 
 /// Bytes do arquivo → texto: BOM UTF-8/UTF-16 (LE/BE); UTF-8 normal; sem
@@ -309,18 +343,48 @@ mod tests {
         assert_eq!(subs.cue_at(4.0).map(|c| c.segments[0].text.as_str()), Some("longa"));
     }
 
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
     #[test]
-    fn candidatos_ordenados_por_preferencia() {
-        let c = candidates(Path::new("videos/filme.mkv"));
-        assert!(c[0].ends_with("filme.srt"), "{c:?}");
-        assert!(c.iter().any(|p| p.ends_with("filme.pt-br.srt")), "{c:?}");
-        assert!(c.iter().any(|p| p.ends_with("filme.en.vtt")), "{c:?}");
-        // ASS/SSA entram na mesma lista, depois de SRT/VTT.
-        let ass = c.iter().position(|p| p.ends_with("filme.ass")).expect("ass");
-        let srt = c.iter().position(|p| p.ends_with("filme.srt")).expect("srt");
-        assert!(srt < ass, "{c:?}");
-        assert!(c.iter().any(|p| p.ends_with("filme.pt-br.ssa")), "{c:?}");
-        assert!(candidates(Path::new("")).is_empty());
+    fn legenda_ao_lado_sem_sufixo_vence() {
+        let media = Path::new("videos/Filme.mkv");
+        let found = pick_sidecar(media, &names(&["Filme.mkv", "Filme.en.srt", "Filme.ass", "filme.srt", "Outro.srt"]), "por");
+        assert_eq!(found.as_deref(), Some("filme.srt"), "same name, case ignored, SRT before ASS");
+        assert_eq!(pick_sidecar(media, &names(&["Filme.ass", "Filme.vtt"]), "por").as_deref(), Some("Filme.vtt"));
+    }
+
+    /// Language suffixes of every common shape are found (the old list only knew `.pt-br`, `.pt`, `.en`,
+    /// `.es`, so `movie.por.srt` was never loaded), and the app's language wins among them.
+    #[test]
+    fn sufixo_de_idioma_qualquer_e_o_idioma_do_app_vence() {
+        let media = Path::new("Série S01E01.mkv");
+        let all = names(&["Série S01E01.eng.srt", "Série S01E01.por.srt", "Série S01E01.pt-BR.forced.srt", "Série S01E01.spa.ass"]);
+        assert_eq!(pick_sidecar(media, &all, "por").as_deref(), Some("Série S01E01.por.srt"));
+        assert_eq!(pick_sidecar(media, &all, "eng").as_deref(), Some("Série S01E01.eng.srt"));
+        assert_eq!(pick_sidecar(media, &all, "spa").as_deref(), Some("Série S01E01.spa.ass"));
+        assert_eq!(pick_sidecar(media, &names(&["Série S01E01.pt-BR.forced.srt", "Série S01E01.pt-BR.srt"]), "por").as_deref(), Some("Série S01E01.pt-BR.srt"), "full before forced");
+        assert_eq!(pick_sidecar(media, &names(&["Série S01E01.jpn.srt"]), "por").as_deref(), Some("Série S01E01.jpn.srt"), "another language still beats none");
+    }
+
+    #[test]
+    fn nome_parecido_nao_conta() {
+        let media = Path::new("Filme.mkv");
+        assert_eq!(pick_sidecar(media, &names(&["Filme 2.srt", "Filmes.srt", "Filme.txt", "Filme.idx", "Filme.sub"]), "por"), None);
+        assert_eq!(pick_sidecar(Path::new(""), &names(&["a.srt"]), "por"), None);
+        assert!(is_subtitle(Path::new("x.ASS")) && !is_subtitle(Path::new("x.mkv")));
+    }
+
+    #[test]
+    fn find_for_le_a_pasta_do_video() {
+        let dir = std::env::temp_dir().join(format!("local-player-rs-sidecar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("ep.mkv"), b"").expect("video");
+        std::fs::write(dir.join("ep.por.srt"), b"").expect("sub");
+        assert_eq!(find_for(&dir.join("ep.mkv"), "por"), Some(dir.join("ep.por.srt")));
+        assert_eq!(find_for(&dir.join("other.mkv"), "por"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A extensão vence; sem extensão conhecida o conteúdo decide.

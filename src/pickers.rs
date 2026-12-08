@@ -20,6 +20,16 @@ pub enum Picked {
     File(PathBuf),
     /// Pasta escolhida num `ask_folder`.
     Folder(PathBuf),
+    /// Subtitle file picked in `ask_subtitle` (loaded over the playing video, not added to the playlist).
+    Subtitle(PathBuf),
+}
+
+/// What a dialog asks for, and so which [`Picked`] its answer becomes.
+#[derive(Clone, Copy)]
+enum Ask {
+    File,
+    Folder,
+    Subtitle,
 }
 
 /// Seletor em andamento + escolhas prontas.
@@ -35,7 +45,7 @@ impl Pickers {
         self.showing.load(Ordering::SeqCst)
     }
 
-    fn spawn(&self, ctx: &egui::Context, dialog: rfd::AsyncFileDialog, file: bool) -> bool {
+    fn spawn(&self, ctx: &egui::Context, dialog: rfd::AsyncFileDialog, ask: Ask) -> bool {
         if self.busy() {
             return false;
         }
@@ -47,10 +57,10 @@ impl Pickers {
             .name("file-picker".into())
             .spawn(move || {
                 let picked = pollster::block_on(async {
-                    if file {
-                        dialog.pick_file().await.map(|h| Picked::File(h.path().to_path_buf()))
-                    } else {
-                        dialog.pick_folder().await.map(|h| Picked::Folder(h.path().to_path_buf()))
+                    match ask {
+                        Ask::File => dialog.pick_file().await.map(|h| Picked::File(h.path().to_path_buf())),
+                        Ask::Subtitle => dialog.pick_file().await.map(|h| Picked::Subtitle(h.path().to_path_buf())),
+                        Ask::Folder => dialog.pick_folder().await.map(|h| Picked::Folder(h.path().to_path_buf())),
                     }
                 });
                 if let Some(p) = picked {
@@ -70,12 +80,22 @@ impl Pickers {
         for (name, exts) in filters {
             dialog = dialog.add_filter(*name, exts);
         }
-        self.spawn(ctx, dialog, true)
+        self.spawn(ctx, dialog, Ask::File)
+    }
+
+    /// Asks for a subtitle file (`exts`), starting in the playing video's folder; the answer comes back
+    /// as [`Picked::Subtitle`].
+    pub fn ask_subtitle(&self, ctx: &egui::Context, name: &str, exts: &[&str], folder: Option<&std::path::Path>) -> bool {
+        let mut dialog = rfd::AsyncFileDialog::new().add_filter(name, exts);
+        if let Some(folder) = folder {
+            dialog = dialog.set_directory(folder);
+        }
+        self.spawn(ctx, dialog, Ask::Subtitle)
     }
 
     /// Pede uma pasta; resposta em [`Self::take`]; cancelamento = silêncio.
     pub fn ask_folder(&self, ctx: &egui::Context) -> bool {
-        self.spawn(ctx, rfd::AsyncFileDialog::new(), false)
+        self.spawn(ctx, rfd::AsyncFileDialog::new(), Ask::Folder)
     }
 
     /// Escolhas prontas — o frame que consome limpa a fila.

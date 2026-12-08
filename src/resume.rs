@@ -36,6 +36,10 @@ pub struct Prefs {
     pub volume: f64,
     #[serde(default)]
     pub muted: bool,
+    /// Language of the audio track the user picked last (A key): the next file with several audio
+    /// tracks starts on that language when it has it. Empty = none picked yet.
+    #[serde(default)]
+    pub audio_language: String,
 }
 
 fn default_volume() -> f64 {
@@ -44,7 +48,7 @@ fn default_volume() -> f64 {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { volume: default_volume(), muted: false }
+        Self { volume: default_volume(), muted: false, audio_language: String::new() }
     }
 }
 
@@ -138,5 +142,10 @@ mod tests {
         let p = Prefs::default();
         assert_eq!(p.volume, 100.0);
         assert!(!p.muted);
+        assert!(p.audio_language.is_empty());
+        // A player.json written before the audio language existed still loads.
+        let old: Prefs = serde_json::from_str(r#"{"volume":40,"muted":true}"#).expect("old prefs");
+        assert!(old.audio_language.is_empty());
+        assert_eq!(old.volume, 40.0);
     }
 }

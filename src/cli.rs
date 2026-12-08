@@ -230,7 +230,21 @@ fn print_probe(out: &mut dyn Write, r: &engine::ProbeReport) -> std::io::Result<
     }
     for (i, a) in r.audio.iter().enumerate() {
         let bits = a.bits_per_sample.map_or(String::new(), |b| format!(" {b} bits"));
-        writeln!(out, "audio #{}   {} {} Hz {} ch{}", i + 1, a.codec, a.sample_rate, a.channels, bits)?;
+        let mut label: Vec<String> = Vec::new();
+        if !a.track.language.is_empty() {
+            label.push(a.track.language.clone());
+        }
+        if !a.track.title.is_empty() {
+            label.push(format!("\"{}\"", a.track.title));
+        }
+        if a.track.default {
+            label.push("default".into());
+        }
+        if a.track.forced {
+            label.push("forced".into());
+        }
+        let label = if label.is_empty() { String::new() } else { format!("  {}", label.join(" ")) };
+        writeln!(out, "audio #{}   {} {} Hz {} ch{}{label}", i + 1, a.codec, a.sample_rate, a.channels, bits)?;
     }
     if r.subtitles.is_empty() {
         writeln!(out, "subtitles  (nenhuma)")?;

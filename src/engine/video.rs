@@ -110,6 +110,8 @@ pub(super) fn subtitle_tracks(path: &str) -> Result<Vec<filmcraft_codecs::subtit
 /// Faixa de áudio do container via hub: janelas aleatórias na taxa do device.
 pub(super) struct MediaAudio {
     source: SharedSource,
+    /// Which of the container's audio streams this reads (`MediaInfo::audio_streams` index).
+    stream: usize,
     rate: u32,
     /// Total de frames na taxa do device (`i64::MAX` quando a duração é desconhecida).
     total: i64,
@@ -117,15 +119,15 @@ pub(super) struct MediaAudio {
 }
 
 impl MediaAudio {
-    pub(super) fn open(source: SharedSource, rate: u32, duration: f64) -> Result<Box<dyn AudioSource>, EngineError> {
-        if source.info().audio().is_none() {
+    pub(super) fn open(source: SharedSource, stream: usize, rate: u32, duration: f64) -> Result<Box<dyn AudioSource>, EngineError> {
+        if source.info().audio_streams.get(stream).is_none() {
             return Err(EngineError::Open("no audio track".into()));
         }
         if rate == 0 {
             return Err(EngineError::NoDevice("device sample rate is zero".into()));
         }
         let total = if duration.is_finite() && duration > 0.0 { (duration * f64::from(rate)) as i64 } else { i64::MAX };
-        Ok(Box::new(Self { source, rate, total: total.max(1), pos: 0 }))
+        Ok(Box::new(Self { source, stream, rate, total: total.max(1), pos: 0 }))
     }
 }
 
@@ -138,7 +140,7 @@ impl AudioSource for MediaAudio {
         if frames == 0 {
             return Ok(None);
         }
-        let buf = self.source.audio(self.pos, frames, self.rate).map_err(|e| e.to_string())?;
+        let buf = self.source.audio_stream(self.stream, self.pos, frames, self.rate).map_err(|e| e.to_string())?;
         self.pos += frames as i64;
         let channels = buf.channel_count();
         let n = buf.frames();

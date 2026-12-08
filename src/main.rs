@@ -326,6 +326,11 @@ struct PlayerApp {
     /// container de novo (MKV lê os cabeçalhos dos clusters) travaria a janela
     /// em arquivo grande.
     embedded_rx: Option<Receiver<Result<Vec<subtitle::Embedded>, String>>>,
+    /// Audio tracks of the current container (empty or one = nothing to choose) and the one playing.
+    audio_tracks: Vec<engine::AudioTrackInfo>,
+    audio_idx: usize,
+    /// Language of the audio track the user picked last (persisted in `player.json`).
+    audio_language: String,
     /// Contadores de desempenho compartilhados com o motor e a thread de decode.
     metrics: Arc<metrics::Metrics>,
     /// Overlay de estatísticas (tecla D).
@@ -421,6 +426,9 @@ impl PlayerApp {
             resume: resume::load(),
             volume,
             muted: saved.muted,
+            audio_tracks: Vec::new(),
+            audio_idx: 0,
+            audio_language: saved.audio_language.clone(),
             transport: engine::Transport::Stopped,
             position: 0.0,
             duration: 0.0,
@@ -492,7 +500,7 @@ impl PlayerApp {
         self.scrubbing = false;
         self.drop_video();
         self.last_video_pts = start;
-        self.engine.play(&path, start);
+        self.engine.play(&path, start, &self.audio_language);
     }
 
     /// Lembra a posição da faixa atual (memória; persistir é com `resume::save`).
@@ -505,7 +513,7 @@ impl PlayerApp {
     }
 
     fn save_prefs(&self) {
-        resume::save_prefs(&resume::Prefs { volume: self.volume, muted: self.muted });
+        resume::save_prefs(&resume::Prefs { volume: self.volume, muted: self.muted, audio_language: self.audio_language.clone() });
     }
 
     /// Botão play/pause: tocando → pausa; pausado → retoma; parado → abre a
@@ -520,7 +528,7 @@ impl PlayerApp {
                     // "pula a playlist" (falhas anteriores não bloqueiam).
                     self.error_streak = 0;
                     let start = self.position.max(0.0);
-                    self.engine.play(&path, start);
+                    self.engine.play(&path, start, &self.audio_language);
                 }
             }
         }
@@ -555,7 +563,7 @@ impl PlayerApp {
                     self.error_streak = 0;
                     self.position = point;
                     self.last_video_pts = point;
-                    self.engine.play(&path, point);
+                    self.engine.play(&path, point, &self.audio_language);
                 }
             }
             _ => self.seek_to(point),
@@ -676,6 +684,7 @@ impl PlayerApp {
                 self.status_warn = true;
                 eprintln!("engine: {e}");
             }
+            engine::Event::AudioTracks { tracks, active } => self.on_audio_tracks(tracks, active),
             engine::Event::VideoOpened(pipeline) => {
                 self.video = Some(pipeline);
                 self.video_frames.clear();
@@ -705,6 +714,59 @@ impl PlayerApp {
         self.embedded.clear();
         self.embedded_idx = 0;
         self.embedded_rx = None;
+        // The audio tracks belong to the container that just closed.
+        self.audio_tracks.clear();
+        self.audio_idx = 0;
+    }
+
+    /// The engine opened a container with several audio tracks, or switched to another: keep the list
+    /// (A key, the track button) and say which one plays.
+    fn on_audio_tracks(&mut self, tracks: Vec<engine::AudioTrackInfo>, active: usize) {
+        let switched = !self.audio_tracks.is_empty();
+        self.audio_idx = active.min(tracks.len().saturating_sub(1));
+        self.audio_tracks = tracks;
+        let Some(track) = self.audio_tracks.get(self.audio_idx) else { return };
+        let label = if switched { tr("Audio track (A)") } else { tr("Audio tracks (A)") };
+        self.status = format!("{label} {}/{}: {}", self.audio_idx + 1, self.audio_tracks.len(), track.describe());
+        self.status_warn = false;
+    }
+
+    /// The audio-track button of the control bar (only with two or more tracks): it shows the playing
+    /// track's language (or its number) and switches to the next one, like the A key.
+    fn audio_track_button(&mut self, ui: &mut egui::Ui) {
+        let count = self.audio_tracks.len();
+        let Some(track) = self.audio_tracks.get(self.audio_idx) else { return };
+        let language = track.language.trim();
+        let text = if language.is_empty() || language.eq_ignore_ascii_case("und") {
+            format!("{}/{count}", self.audio_idx + 1)
+        } else {
+            language.to_uppercase()
+        };
+        let detail = format!("{}/{count} · {}", self.audio_idx + 1, track.describe());
+        let name = format!("{}: {detail}", tr("Audio track (A)"));
+        let response = ui
+            .add(egui::Button::new(egui::RichText::new(text).small()).min_size(icons::BUTTON))
+            .on_hover_text(format!("{}\n{detail}", tr("Audio track (A)")));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name.clone()));
+        if response.clicked() {
+            self.cycle_audio_track();
+        }
+    }
+
+    /// A key and the track button: the next audio track of the container. The language picked is
+    /// remembered for the next file.
+    fn cycle_audio_track(&mut self) {
+        if self.audio_tracks.len() < 2 {
+            return;
+        }
+        let next = (self.audio_idx + 1) % self.audio_tracks.len();
+        self.audio_idx = next;
+        self.engine.select_audio_stream(next);
+        let language = self.audio_tracks[next].language.clone();
+        if !language.is_empty() && !language.eq_ignore_ascii_case("und") {
+            self.audio_language = language;
+            self.save_prefs();
+        }
     }
 
     /// Mute/unmute (botão e tecla M), persistindo a preferência.
@@ -819,7 +881,7 @@ impl PlayerApp {
         if self.settings_open || self.palette.is_open() || ctx.egui_wants_keyboard_input() {
             return;
         }
-        let (f, r, space, m, left, right, esc, shift, s, c, z, x, d) = ctx.input(|i| {
+        let (f, r, space, m, left, right, esc, shift, s, c, z, x, d, a) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::F),
                 i.key_pressed(egui::Key::R),
@@ -834,6 +896,7 @@ impl PlayerApp {
                 i.key_pressed(egui::Key::Z),
                 i.key_pressed(egui::Key::X),
                 i.key_pressed(egui::Key::D),
+                i.key_pressed(egui::Key::A),
             )
         });
         if f {
@@ -861,6 +924,9 @@ impl PlayerApp {
         }
         if c {
             self.cycle_subtitle_track();
+        }
+        if a {
+            self.cycle_audio_track();
         }
         if z {
             self.adjust_subtitle_delay(-0.5);
@@ -909,7 +975,8 @@ impl PlayerApp {
         let Some(path) = self.idx.and_then(|i| self.playlist.files.get(i)).cloned() else {
             return;
         };
-        if let Some(file) = subtitle::find_for(std::path::Path::new(&path)) {
+        let preferred = subtitle::preferred_language(i18n::active_code());
+        if let Some(file) = subtitle::find_for(std::path::Path::new(&path), preferred) {
             match subtitle::Subtitles::load(&file) {
                 Ok(subs) => {
                     eprintln!("engine: legenda: externa {}", file.display());
@@ -928,6 +995,37 @@ impl PlayerApp {
             let _ = tx.send(result);
         });
         self.embedded_rx = Some(rx);
+    }
+
+    /// A subtitle file the user chose (dropped on the window or picked): it replaces the one showing,
+    /// for this video, and the subtitles are turned on. The embedded tracks stay in the list (C key).
+    fn load_subtitle_file(&mut self, file: &std::path::Path) {
+        if self.video.is_none() {
+            return;
+        }
+        match subtitle::Subtitles::load(file) {
+            Ok(subs) => {
+                eprintln!("engine: legenda: externa escolhida {}", file.display());
+                self.subtitles = Some(Arc::new(subs));
+                self.subtitles_on = true;
+                self.subtitle_delay = 0.0;
+                self.subtitle_source = SubtitleSource::External;
+                let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.status = format!("{}: {name}", tr("Subtitles (S)"));
+                self.status_warn = false;
+            }
+            Err(e) => {
+                eprintln!("engine: legenda: {e}");
+                self.status = tr("Could not read the subtitle file").to_owned();
+                self.status_warn = true;
+            }
+        }
+    }
+
+    /// "Load subtitle file…": the native picker, in the video's folder (answer in a later frame).
+    fn ask_subtitle_file(&self, ctx: &egui::Context) {
+        let folder = self.idx.and_then(|i| self.playlist.files.get(i)).and_then(|p| std::path::Path::new(p).parent().map(std::path::Path::to_path_buf));
+        self.pickers.ask_subtitle(ctx, tr("Subtitles"), subtitle::EXTENSIONS, folder.as_deref());
     }
 
     /// Drena a extração de legenda embutida (thread própria) sem travar a UI.
@@ -1300,6 +1398,9 @@ impl PlayerApp {
                         self.toggle_subtitles();
                     }
                 }
+                if self.audio_tracks.len() >= 2 {
+                    self.audio_track_button(ui);
+                }
             });
         });
         // Seek: durante o arrasto a UI manda; fora dele a posição vem do
@@ -1435,6 +1536,7 @@ impl PlayerApp {
                     });
                     self.dir_rx = Some(rx);
                 }
+                pickers::Picked::Subtitle(p) => self.load_subtitle_file(&p),
             }
         }
         // Atividade do usuário e atalhos (F fullscreen, R/Shift+R rotação,
@@ -1543,6 +1645,11 @@ impl PlayerApp {
         if !dropped.is_empty() {
             let mut added = false;
             for f in dropped {
+                // A subtitle dropped on a playing video is loaded over it (not a playlist entry).
+                if subtitle::is_subtitle(std::path::Path::new(&f)) && self.video.is_some() {
+                    self.load_subtitle_file(std::path::Path::new(&f));
+                    continue;
+                }
                 if is_media(std::path::Path::new(&f)) && !self.playlist.files.contains(&f) {
                     self.playlist.files.push(f);
                     added = true;

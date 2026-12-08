@@ -71,6 +71,11 @@
 	Statistics overlay	Painel de estatísticas
 	Show/hide subtitles	Mostrar/ocultar legendas
 	Next subtitle track	Próxima faixa de legenda
+	Load subtitle file…	Carregar arquivo de legenda…
+	Could not read the subtitle file	Não deu para ler o arquivo de legenda
+	Audio track (A)	Faixa de áudio (A)
+	Audio tracks (A)	Faixas de áudio (A)
+	Next audio track	Próxima faixa de áudio
 	Subtitle delay -0.5 s	Atraso da legenda -0,5 s
 	Subtitle delay +0.5 s	Atraso da legenda +0,5 s
 	Seek	Posição

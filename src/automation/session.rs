@@ -193,7 +193,7 @@ pub fn probe(roots: Option<&Roots>, path: &str) -> Result<Value, String> {
     let audio: Vec<Value> = report
         .audio
         .iter()
-        .map(|a| json!({"codec": a.codec, "sampleRate": a.sample_rate, "channels": a.channels, "bitsPerSample": a.bits_per_sample}))
+        .map(|a| json!({"codec": a.codec, "sampleRate": a.sample_rate, "channels": a.channels, "bitsPerSample": a.bits_per_sample, "language": a.track.language, "title": a.track.title, "default": a.track.default, "forced": a.track.forced}))
         .collect();
     let subtitles: Vec<Value> =
         report.subtitles.iter().map(|s| json!({"language": s.language, "codec": s.codec, "name": s.name, "supported": s.supported})).collect();

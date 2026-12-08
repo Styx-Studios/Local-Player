@@ -28,6 +28,7 @@
 //! não é renderizado na fase 3; seek que falha vira [`Event::SeekFailed`]
 //! (aviso não-fatal) e a faixa continua — nunca vira fim de faixa.
 
+mod audio_tracks;
 mod decoder;
 mod diag;
 mod error;
@@ -37,6 +38,7 @@ mod ring;
 mod transport;
 mod video;
 
+pub use audio_tracks::AudioTrackInfo;
 pub use diag::{BenchReport, ProbeReport, bench, probe};
 pub use error::{EngineError, ErrorKind};
 pub use transport::Transport;
@@ -110,7 +112,11 @@ enum Cmd {
     Play {
         path: String,
         start_at: f64,
+        /// Language of the audio track to start with (the user's last choice); empty = none.
+        audio_language: String,
     },
+    /// Switches the current track's audio to stream `n` of the container, at the current position.
+    AudioStream(usize),
     Pause,
     Resume,
     Stop,
@@ -139,6 +145,9 @@ pub enum Event {
     SeekFailed { position: f64 },
     /// O container tem vídeo: a UI passa a dirigir o pipeline (frame por PTS).
     VideoOpened(VideoPipeline),
+    /// The container's audio tracks and the one playing (sent on open and after each switch; only for
+    /// containers, an audio-only file has one track and sends nothing).
+    AudioTracks { tracks: Vec<AudioTrackInfo>, active: usize },
 }
 
 /// Relógio mestre visto pela UI: o ring de áudio quando há faixa de áudio;
@@ -227,13 +236,19 @@ impl PlayerEngine {
         }
     }
 
-    /// Abre `path` e toca a partir de `start_at` segundos.
-    pub fn play(&mut self, path: &str, start_at: f64) {
+    /// Abre `path` e toca a partir de `start_at` segundos. `audio_language` is the language of the audio
+    /// track to prefer when the container has several (empty = the default-flagged one).
+    pub fn play(&mut self, path: &str, start_at: f64, audio_language: &str) {
         self.position = start_at.max(0.0);
         self.duration = 0.0;
         self.clock.set_audio(None);
         self.clock.publish(self.position);
-        self.send(Cmd::Play { path: path.to_string(), start_at });
+        self.send(Cmd::Play { path: path.to_string(), start_at, audio_language: audio_language.to_owned() });
+    }
+
+    /// Plays audio stream `stream` of the current container from where playback is now.
+    pub fn select_audio_stream(&mut self, stream: usize) {
+        self.send(Cmd::AudioStream(stream));
     }
 
     pub fn pause(&mut self) {
@@ -292,7 +307,7 @@ impl PlayerEngine {
                             self.transport = Transport::Stopped;
                             self.position = 0.0;
                         }
-                        Event::Error(_) | Event::VideoOpened(_) => {}
+                        Event::Error(_) | Event::VideoOpened(_) | Event::AudioTracks { .. } => {}
                         Event::SeekFailed { position } => self.position = *position,
                     }
                     out.push(ev);
@@ -378,6 +393,9 @@ struct Track {
     path: String,
     duration: Option<f64>,
     audio: Option<AudioPart>,
+    /// The opened container (to reopen another of its audio streams); `None` for audio-only files.
+    media: Option<filmcraft_media::SharedSource>,
+    audio_tracks: Vec<AudioTrackInfo>,
 }
 
 impl Track {
@@ -436,6 +454,10 @@ struct OpenedTrack {
     audio: Option<Box<dyn decoder::AudioSource>>,
     video: Option<VideoPipeline>,
     duration: Option<f64>,
+    media: Option<filmcraft_media::SharedSource>,
+    audio_tracks: Vec<AudioTrackInfo>,
+    /// Stream index of `audio` among `audio_tracks`.
+    audio_active: usize,
 }
 
 /// Estado mutável da thread do motor (o que o loop toca a cada tick).
@@ -539,7 +561,7 @@ fn stop_track(st: &mut EngineState, clock: &Clock) {
 
 fn handle_command(cmd: Cmd, st: &mut EngineState, tx: &Sender<Event>, clock: &Arc<Clock>, metrics: &Arc<Metrics>) {
     match cmd {
-        Cmd::Play { path, start_at } => {
+        Cmd::Play { path, start_at, audio_language } => {
             let mut start_at = start_at;
             // Troca de faixa: descarta a anterior e o buffer velho.
             st.track = None;
@@ -560,7 +582,7 @@ fn handle_command(cmd: Cmd, st: &mut EngineState, tx: &Sender<Event>, clock: &Ar
                 }
             }
             let rate = st.session.as_ref().map_or(48_000, |s| s.rate);
-            let opened = match catch_unwind(AssertUnwindSafe(|| open_track_media(&path, start_at, rate, metrics, clock))) {
+            let opened = match catch_unwind(AssertUnwindSafe(|| open_track_media(&path, start_at, rate, &audio_language, metrics, clock))) {
                 Ok(Ok(o)) => o,
                 Ok(Err(e)) => {
                     fail_play(st, clock, tx, e);
@@ -571,7 +593,7 @@ fn handle_command(cmd: Cmd, st: &mut EngineState, tx: &Sender<Event>, clock: &Ar
                     return;
                 }
             };
-            let OpenedTrack { audio, video, duration } = opened;
+            let OpenedTrack { audio, video, duration, media, audio_tracks, audio_active } = opened;
             let mut audio = audio;
             // Sem saída de áudio: vídeo continua mudo; só áudio é fatal.
             if audio.is_some() && st.session.is_none() {
@@ -612,7 +634,10 @@ fn handle_command(cmd: Cmd, st: &mut EngineState, tx: &Sender<Event>, clock: &Ar
                     clock.set_audio(Some(s.ring.clone()));
                 }
             }
-            st.track = Some(Track { path, duration, audio });
+            if audio.is_some() && audio_tracks.len() > 1 {
+                let _ = tx.send(Event::AudioTracks { tracks: audio_tracks.clone(), active: audio_active });
+            }
+            st.track = Some(Track { path, duration, audio, media, audio_tracks });
             st.wall = WallClock::playing(start_at);
             st.transport = Transport::Playing;
             let _ = tx.send(Event::DurationKnown(duration.unwrap_or(0.0)));
@@ -664,6 +689,7 @@ fn handle_command(cmd: Cmd, st: &mut EngineState, tx: &Sender<Event>, clock: &Ar
                 None => st.wall.seek(secs),
             }
         }
+        Cmd::AudioStream(stream) => switch_audio_stream(st, tx, clock, stream),
         Cmd::Volume(gain) => {
             if let Some(s) = st.session.as_ref() {
                 s.ring.set_volume(gain);
@@ -677,6 +703,40 @@ fn handle_command(cmd: Cmd, st: &mut EngineState, tx: &Sender<Event>, clock: &Ar
     }
 }
 
+/// Reopens the current container's audio on `stream`, at the position playing now. The video pipeline
+/// is not touched (it follows the clock), so the picture does not stall; a stream that will not open
+/// leaves the current one playing.
+fn switch_audio_stream(st: &mut EngineState, tx: &Sender<Event>, clock: &Arc<Clock>, stream: usize) {
+    let Some(session) = st.session.as_ref() else { return };
+    let rate = session.rate;
+    let Some(track) = st.track.as_mut() else { return };
+    let (Some(media), Some(_)) = (track.media.clone(), track.audio.as_ref()) else { return };
+    if stream >= track.audio_tracks.len() {
+        return;
+    }
+    let position = clock.position();
+    let duration = track.duration.unwrap_or(0.0);
+    let source = match catch_unwind(AssertUnwindSafe(|| video::MediaAudio::open(media, stream, rate, duration))) {
+        Ok(Ok(source)) => source,
+        Ok(Err(e)) => {
+            eprintln!("engine: faixa de áudio {stream}: {e}");
+            let _ = tx.send(Event::Error(e));
+            return;
+        }
+        Err(_) => {
+            eprintln!("engine: faixa de áudio {stream}: decoder panicked while opening");
+            return;
+        }
+    };
+    let mut part = AudioPart::new(source, rate);
+    let outcome = part.seek(position);
+    track.audio = Some(part);
+    st.pending.reset();
+    session.ring.flush(secs_to_frames(outcome.position, rate));
+    eprintln!("engine: faixa de áudio {}/{} em {:.3}s", stream + 1, track.audio_tracks.len(), outcome.position);
+    let _ = tx.send(Event::AudioTracks { tracks: track.audio_tracks.clone(), active: stream });
+}
+
 /// Erro fatal de abertura/troca: zera o estado e manda a UI pular a faixa.
 fn fail_play(st: &mut EngineState, clock: &Clock, tx: &Sender<Event>, e: EngineError) {
     stop_track(st, clock);
@@ -687,7 +747,7 @@ fn fail_play(st: &mut EngineState, clock: &Clock, tx: &Sender<Event>, e: EngineE
 
 /// Abre o arquivo pelo melhor backend: container de vídeo pelo hub do FilmCraft
 /// (vídeo + áudio de uma vez); arquivo de áudio pela fase 2 (symphonia/Opus).
-fn open_track_media(path: &str, start_at: f64, rate: u32, metrics: &Arc<Metrics>, clock: &Arc<Clock>) -> Result<OpenedTrack, EngineError> {
+fn open_track_media(path: &str, start_at: f64, rate: u32, audio_language: &str, metrics: &Arc<Metrics>, clock: &Arc<Clock>) -> Result<OpenedTrack, EngineError> {
     if video::is_video_container(path) {
         let source = video::open_media(path)?;
         let info = source.info();
@@ -703,8 +763,10 @@ fn open_track_media(path: &str, start_at: f64, rate: u32, metrics: &Arc<Metrics>
             }
             None => None,
         };
-        let audio = if has_audio { Some(video::MediaAudio::open(source.clone(), rate, duration)?) } else { None };
-        Ok(OpenedTrack { audio, video, duration: (duration > 0.0).then_some(duration) })
+        let audio_tracks = audio_tracks::from_media(info);
+        let audio_active = audio_tracks::choose(&audio_tracks, audio_language);
+        let audio = if has_audio { Some(video::MediaAudio::open(source.clone(), audio_active, rate, duration)?) } else { None };
+        Ok(OpenedTrack { audio, video, duration: (duration > 0.0).then_some(duration), media: Some(source), audio_tracks, audio_active })
     } else {
         let source = decoder::open(path).map_err(EngineError::Open)?;
         let duration = source.duration();
@@ -721,7 +783,7 @@ fn open_track_media(path: &str, start_at: f64, rate: u32, metrics: &Arc<Metrics>
             bitrate: crate::metrics::estimate_bitrate(std::fs::metadata(path).ok().map(|m| m.len()), duration.unwrap_or(0.0)),
             file_size: std::fs::metadata(path).ok().map(|m| m.len()),
         });
-        Ok(OpenedTrack { audio: Some(source), video: None, duration })
+        Ok(OpenedTrack { audio: Some(source), video: None, duration, media: None, audio_tracks: Vec::new(), audio_active: 0 })
     }
 }
 
@@ -782,6 +844,8 @@ mod tests {
                 path: "faixa.mp3".into(),
                 duration: Some(10.0),
                 audio: Some(AudioPart { source: Box::new(FakeSource), resampler: None }),
+                media: None,
+                audio_tracks: Vec::new(),
             }),
             pending: Pending::default(),
             transport: Transport::Playing,

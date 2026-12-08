@@ -71,6 +71,11 @@
 	Statistics overlay	Panel de estadísticas
 	Show/hide subtitles	Mostrar/ocultar subtítulos
 	Next subtitle track	Siguiente pista de subtítulos
+	Load subtitle file…	Cargar archivo de subtítulos…
+	Could not read the subtitle file	No se pudo leer el archivo de subtítulos
+	Audio track (A)	Pista de audio (A)
+	Audio tracks (A)	Pistas de audio (A)
+	Next audio track	Siguiente pista de audio
 	Subtitle delay -0.5 s	Retraso de subtítulos -0,5 s
 	Subtitle delay +0.5 s	Retraso de subtítulos +0,5 s
 	Seek	Posición

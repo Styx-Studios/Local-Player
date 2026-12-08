@@ -291,6 +291,49 @@ fn track_and_video_commands_follow_the_player_state() {
     assert!(off(&tracks, "video.rotate_cw"));
 }
 
+/// A dual-audio file as the engine reports it: Japanese original (playing) and a Portuguese dub.
+fn with_two_audio_tracks(app: &mut PlayerApp) {
+    let track = |language: &str, title: &str| crate::engine::AudioTrackInfo {
+        language: language.into(),
+        title: title.into(),
+        codec: "AAC".into(),
+        channels: 2,
+        default: false,
+        forced: false,
+    };
+    app.audio_tracks = vec![track("jpn", "Original"), track("por", "Dublado")];
+    app.audio_idx = 0;
+}
+
+/// Dual audio: the bar shows a named button with the playing track's language only when there are two
+/// or more tracks; the button, the A key and the palette switch to the next track, and the language
+/// picked is remembered for the next file.
+#[test]
+fn the_audio_track_button_key_and_palette_switch_tracks() {
+    let _serial = serial();
+    let mut single = harness(app_with_tracks("audio-one", Prefs::new("en", ThemeMode::Dark)));
+    single.run_steps(2);
+    assert!(single.query_by_label_contains("Audio track (A)").is_none(), "one track: nothing to choose, no button");
+    assert!(single.state().commands().into_iter().find(|c| c.id == "audio.track").is_some_and(|c| !c.enabled));
+
+    let mut app = app_with_tracks("audio-two", Prefs::new("en", ThemeMode::Dark));
+    with_two_audio_tracks(&mut app);
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    let button = harness.get_by_label_contains("Audio track (A)");
+    assert_eq!(button.accesskit_node().role(), Role::Button);
+    assert!(button.accesskit_node().label().unwrap_or_default().contains("jpn · Original"), "{:?}", button.accesskit_node().label());
+    button.click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().audio_idx, 1);
+    assert_eq!(harness.state().audio_language, "por", "the picked language is remembered");
+    press(&mut harness, egui::Key::A, egui::Modifiers::NONE);
+    assert_eq!(harness.state().audio_idx, 0, "A wraps to the first track");
+    run_palette(&mut harness, "next audio");
+    assert_eq!(harness.state().audio_idx, 1);
+    shot(&mut harness, "audio-tracks");
+}
+
 /// "Exit" na paleta pede o encerramento (o quadro responde com Close).
 #[test]
 fn exit_in_the_palette_asks_to_quit() {
@@ -518,9 +561,10 @@ fn the_main_screen_with_long_names_fits_the_initial_window() {
 fn tab_reaches_every_control() {
     let _serial = serial();
     type Setup = fn(&mut PlayerApp);
-    let setups: [(&str, bool, Setup); 6] = [
+    let setups: [(&str, bool, Setup); 7] = [
         ("empty", false, |_| {}),
         ("with-tracks", true, |_| {}),
+        ("audio-tracks", true, with_two_audio_tracks),
         ("stats", true, |app| app.show_stats = true),
         ("settings", true, |app| app.settings_open = true),
         ("palette", true, |app| app.palette.open()),
