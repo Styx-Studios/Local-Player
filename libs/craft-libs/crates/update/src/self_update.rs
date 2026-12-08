@@ -77,20 +77,28 @@ impl Install {
 }
 
 /// Makes an installed copy believe it's this version, to try the self-update against the current
-/// release. The restart helper drops it, so it lasts one run.
+/// release. The restart helper drops it, so it lasts one run. Read only by a debug build (see
+/// [`TEST_SWITCHES`]).
 pub const PRETEND_VAR: &str = "ARTCRAFT_LAUNCHER_PRETEND_VERSION";
 
-/// Makes a development build believe it's an installed copy, to try the self-update.
+/// Makes a development build believe it's an installed copy, to try the self-update. Read only by
+/// a debug build (see [`TEST_SWITCHES`]).
 pub const DEV_VAR: &str = "CRAFT_UPDATE_DEV";
+
+/// Whether the environment may change what the updater believes ([`PRETEND_VAR`], the app's own
+/// pretend variable, [`DEV_VAR`]). A release build ignores them: a variable set by anything else on
+/// the machine must not make a shipped app offer, refuse or reinstall a version.
+const TEST_SWITCHES: bool = cfg!(debug_assertions);
 
 /// The version this app counts as (see [`PRETEND_VAR`]).
 pub fn current_version(app: &App, fallback_pkg_version: &str) -> Option<Version> {
-    let app_pretend = pretend_var(app);
-    std::env::var(&app_pretend)
-        .or_else(|_| std::env::var(PRETEND_VAR))
-        .ok()
-        .and_then(|v| version::parse(&v))
-        .or_else(|| version::parse(fallback_pkg_version))
+    current_version_with(app, fallback_pkg_version, TEST_SWITCHES)
+}
+
+/// [`current_version`] with the test switches on or off, whatever the build.
+fn current_version_with(app: &App, fallback_pkg_version: &str, switches: bool) -> Option<Version> {
+    let pretend = || std::env::var(pretend_var(app)).or_else(|_| std::env::var(PRETEND_VAR)).ok().and_then(|v| version::parse(&v));
+    switches.then(pretend).flatten().or_else(|| version::parse(fallback_pkg_version))
 }
 
 fn pretend_var(app: &App) -> String {
@@ -122,7 +130,7 @@ fn marker(paths: &Paths) -> PathBuf {
 /// How this copy is installed, if it's one the app knows how to replace.
 pub fn current(app: &App) -> Option<Install> {
     let exe = std::env::current_exe().ok()?;
-    current_at(app, &exe, std::env::var_os(DEV_VAR).is_some())
+    current_at(app, &exe, TEST_SWITCHES && std::env::var_os(DEV_VAR).is_some())
 }
 
 /// [`current`] for a known executable and opt-in setting, without reading the ambient
@@ -365,20 +373,32 @@ pub fn update(
     last: &dyn Fn() -> Result<(), String>,
     running_version: Option<&str>,
 ) -> Result<(), String> {
-    let cur_v = running_version.and_then(|v| current_version(app, v));
-    if let (Some(rel_v), Some(cur_v)) = (release.version.as_ref(), cur_v.as_ref())
-        && !version::offers_update(rel_v, cur_v)
-    {
+    if let Some(running) = running_version {
         // Compare the effective version: an explicit pretend version also exercises installation.
         // Without that opt-in, a build from source requires a strictly higher release.
-        return Err(format!("{} {} is not newer than currently running version {}", app.name, release.version_label(), cur_v));
+        match (release.version.as_ref(), current_version(app, running)) {
+            (Some(rel_v), Some(cur_v)) if version::offers_update(rel_v, &cur_v) => {}
+            (Some(_), Some(cur_v)) => {
+                return Err(format!("{} {} is not newer than currently running version {}", app.name, release.version_label(), cur_v));
+            }
+            // A version that can't be read can't be shown to be newer: installing it could be a downgrade.
+            _ => {
+                return Err(format!(
+                    "couldn't tell whether {} {} is newer than the running version {running}, so it wasn't installed",
+                    app.name,
+                    release.version_label()
+                ));
+            }
+        }
     }
     let (asset, _) = pick_asset(release, &[app.id], platform, &[install.kind()])
         .ok_or_else(|| format!("{} {} has no {} for {}", app.name, release.version_label(), install.kind().label(), platform.label()))?;
     let asset = asset.clone();
     crate::install::bind_artifact_version(app, release, &asset)?;
     let mut job = Job { http, paths, stop, phase, install_locations: &Default::default(), replace: false };
-    let file = install::download(release, &asset, &mut job)?;
+    let (file, sha256) = install::download_checked(release, &asset, &mut job)?;
+    #[cfg(not(windows))]
+    let _ = &sha256;
     #[cfg(windows)]
     windows_precheck(app, install, paths, &file)?;
     // The restart ends this process: nothing else may be under way.
@@ -426,16 +446,30 @@ pub fn update(
                 relaunch_flatpak_after_exit(app)
             }
             #[cfg(windows)]
-            Install::Msi(exe) => windows_helper(app, paths, pid, exe, &msi_finish(&file)?),
+            Install::Msi(exe) => windows_helper(app, paths, pid, exe, &msi_finish(&file)?, &sha256),
             #[cfg(windows)]
             Install::Portable(exe) => {
                 exe.parent().ok_or_else(|| format!("{} isn't in a folder", app.name))?;
-                windows_helper(app, paths, pid, exe, &Finish::Portable { zip: file, tmp: paths.cache.join(PORTABLE_STAGING) })
+                windows_helper(
+                    app,
+                    paths,
+                    pid,
+                    exe,
+                    &Finish::Portable { zip: resolved_download(&file)?, tmp: paths.cache.join(PORTABLE_STAGING) },
+                    &sha256,
+                )
             }
             #[cfg(windows)]
             Install::Standalone(exe) => {
                 exe.parent().ok_or_else(|| format!("{} isn't in a folder", app.name))?;
-                windows_helper(app, paths, pid, exe, &Finish::Portable { zip: file, tmp: paths.cache.join(PORTABLE_STAGING) })
+                windows_helper(
+                    app,
+                    paths,
+                    pid,
+                    exe,
+                    &Finish::Portable { zip: resolved_download(&file)?, tmp: paths.cache.join(PORTABLE_STAGING) },
+                    &sha256,
+                )
             }
             #[cfg(unix)]
             Install::Standalone(exe) => {
@@ -632,10 +666,10 @@ enum Finish {
 }
 
 /// The helper's arguments: [`FINISH_FLAG`], the process id to wait for, the exe to start
-/// afterwards, then the step.
+/// afterwards, the SHA-256 the download was checked against, then the step.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn helper_args(pid: u32, exe: &Path, finish: &Finish) -> Vec<OsString> {
-    let mut args: Vec<OsString> = vec![FINISH_FLAG.into(), pid.to_string().into(), exe.into()];
+fn helper_args(pid: u32, exe: &Path, finish: &Finish, sha256: &str) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![FINISH_FLAG.into(), pid.to_string().into(), exe.into(), sha256.into()];
     match finish {
         Finish::Msi(msi) => args.extend(["msi".into(), msi.into()]),
         Finish::Portable { zip, tmp } => args.extend(["portable".into(), zip.into(), tmp.into()]),
@@ -645,23 +679,31 @@ fn helper_args(pid: u32, exe: &Path, finish: &Finish) -> Vec<OsString> {
 
 /// Reads [`helper_args`] back.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn parse_helper_args(args: &[OsString]) -> Option<(u32, PathBuf, Finish)> {
-    let [flag, pid, exe, step @ ..] = args else { return None };
+fn parse_helper_args(args: &[OsString]) -> Option<(u32, PathBuf, Finish, String)> {
+    let [flag, pid, exe, sha256, step @ ..] = args else { return None };
     if flag != FINISH_FLAG {
         return None;
     }
     let pid = pid.to_str()?.parse().ok()?;
+    let sha256 = sha256.to_str().filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))?.to_string();
     let finish = match step {
         [kind, msi] if kind == "msi" => Finish::Msi(msi.into()),
         [kind, zip, tmp] if kind == "portable" => Finish::Portable { zip: zip.into(), tmp: tmp.into() },
         _ => return None,
     };
-    Some((pid, exe.into(), finish))
+    Some((pid, exe.into(), finish, sha256))
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 fn msi_finish(file: &Path) -> Result<Finish, String> {
     install::msi_path(file).map(Finish::Msi)
+}
+
+/// The download's path with every link and junction resolved: the helper refuses a download it
+/// reaches through one (see [`hold_verified`]).
+#[cfg(windows)]
+fn resolved_download(file: &Path) -> Result<PathBuf, String> {
+    dunce::canonicalize(file).map_err(|e| format!("couldn't resolve {} ({e})", file.display()))
 }
 
 /// The cache folder the update helper is copied into.
@@ -675,7 +717,7 @@ const PORTABLE_STAGING: &str = "launcher-update";
 /// `pid` to exit, does `finish` and starts `exe`. Run from the cache, the helper doesn't hold the
 /// installed exe that the step replaces.
 #[cfg(windows)]
-fn windows_helper(app: &App, paths: &Paths, pid: u32, exe: &Path, finish: &Finish) -> Result<(), String> {
+fn windows_helper(app: &App, paths: &Paths, pid: u32, exe: &Path, finish: &Finish, sha256: &str) -> Result<(), String> {
     let program = std::env::current_exe().map_err(|e| format!("couldn't find this program ({e})"))?;
     let dir = paths.cache.join(HELPER_DIR);
     // The previous update's copy, when it's still there.
@@ -684,7 +726,7 @@ fn windows_helper(app: &App, paths: &Paths, pid: u32, exe: &Path, finish: &Finis
     let helper = dir.join(program.file_name().ok_or("this program has no file name")?);
     std::fs::copy(&program, &helper).map_err(|e| format!("couldn't schedule the update ({e})"))?;
     let mut cmd = process::command(&helper);
-    cmd.args(helper_args(pid, exe, finish));
+    cmd.args(helper_args(pid, exe, finish, sha256));
     clear_pretend_version(&mut cmd, app);
     process::spawn_detached(cmd).map_err(|e| format!("couldn't schedule the update ({e})"))
 }
@@ -697,7 +739,7 @@ pub fn finish(app: &App, args: &[OsString]) -> Option<Result<(), String>> {
     if args.first().is_none_or(|a| a != FINISH_FLAG) {
         return None;
     }
-    let Some((pid, exe, step)) = parse_helper_args(args) else { return Some(Err("the update helper's arguments are incomplete".into())) };
+    let Some((pid, exe, step, sha256)) = parse_helper_args(args) else { return Some(Err("the update helper's arguments are incomplete".into())) };
     let Ok(me) = std::env::current_exe() else { return Some(Err("the update helper couldn't find itself".into())) };
     let paths = match Paths::for_exe(app, &exe) {
         Ok(paths) => paths,
@@ -711,7 +753,7 @@ pub fn finish(app: &App, args: &[OsString]) -> Option<Result<(), String>> {
     // Read before the step: the update may move or replace the old exe.
     let registered =
         matches!(step, Finish::Msi(_)) && matches!(crate::msi_copy::windows::find(app, &exe), Some(crate::msi_copy::MsiCopy::Registered { .. }));
-    let done = run_step(app, &me, pid, &exe, &step, std::time::Duration::from_secs(60));
+    let done = run_step(app, &me, pid, &exe, &step, &sha256, std::time::Duration::from_secs(60));
     if let Err(e) = &done {
         record_failure(&paths, e);
     }
@@ -918,19 +960,54 @@ mod wait_watch {
     }
 }
 
+/// Opens the downloaded `file` so that nothing can write, replace or delete it while the handle
+/// lives, and checks that it's still the file the app verified (`sha256`). The app checked the
+/// download before it exited; the folder is the user's own, so any of their programs could have
+/// swapped the file since, and an MSI then runs with whatever rights the user grants the update.
+#[cfg(windows)]
+fn hold_verified(file: &Path, sha256: &str) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// `FILE_SHARE_READ` alone: others may read, as Windows Installer does, but not write or delete.
+    const SHARE_READ: u32 = 1;
+    let unreadable = |e: std::io::Error| format!("couldn't read {} ({e})", file.display());
+    // The installer opens the file by its path again. With a link or junction on the way, the
+    // path could be pointed at another file while this one is held; without one, a folder that
+    // holds an open file can't be renamed, so the path keeps naming the held file. The app hands
+    // over a resolved path, so a link here was put there afterwards.
+    let linked = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink());
+    if let Some(link) = file.ancestors().find(|p| linked(p)) {
+        return Err(format!("{} is a link, so the update in {} wasn't installed", link.display(), file.display()));
+    }
+    let mut held = std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ).open(file).map_err(unreadable)?;
+    let found = crate::http::sha256_reader(&mut held).map_err(unreadable)?;
+    if file.ancestors().any(linked) {
+        // Checked again with the file held: from here on the path can't change.
+        Err(format!("{} is reached through a link, so the update wasn't installed", file.display()))
+    } else if found.eq_ignore_ascii_case(sha256) {
+        Ok(held)
+    } else {
+        Err(format!("{} changed after it was verified, so the update wasn't installed", file.display()))
+    }
+}
+
 /// Waits up to `wait` for `pid` to exit, does `step` once it has, and removes the download either
-/// way. The MSI, and every program in the portable zip, must be signed like `reference`.
+/// way. The download must still be the file the app verified (`sha256`), and stays locked while
+/// the step runs; the MSI, and every program in the portable zip, must be signed like `reference`.
 #[cfg(windows)]
 /// Returns the program to start afterwards: `exe`, or the renamed program a portable update put beside it.
-fn run_step(app: &App, reference: &Path, pid: u32, exe: &Path, step: &Finish, wait: std::time::Duration) -> Result<PathBuf, String> {
+fn run_step(app: &App, reference: &Path, pid: u32, exe: &Path, step: &Finish, sha256: &str, wait: std::time::Duration) -> Result<PathBuf, String> {
     #[cfg(test)]
     wait_watch::entered(pid);
     // The test hook needs the result, so it is stored rather than consumed by the branch.
     let waited = process::wait_for_exit(pid, wait);
     #[cfg(test)]
     wait_watch::returned(pid, waited);
+    let download = match step {
+        Finish::Msi(file) | Finish::Portable { zip: file, .. } => file,
+    };
     let result = if waited {
-        match step {
+        // Held until the step is over: the installer reads the very file whose hash was checked.
+        hold_verified(download, sha256).and_then(|_held| match step {
             Finish::Msi(msi) => signed_like(app, reference, msi)
                 .and_then(|()| msi_step(app, exe))
                 .and_then(|step| crate::msi_migrate::windows::run(msi, &step))
@@ -957,7 +1034,7 @@ fn run_step(app: &App, reference: &Path, pid: u32, exe: &Path, step: &Finish, wa
                 }
                 _ => Err(format!("{} isn't in a folder", app.name)),
             },
-        }
+        })
     } else {
         Err(format!("{} was still running after a minute, so the update wasn't installed", app.name))
     };
@@ -976,6 +1053,97 @@ fn run_step(app: &App, reference: &Path, pid: u32, exe: &Path, step: &Finish, wa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The checksum the app would hand the helper for `step`'s download as it is on disk now.
+    #[cfg(windows)]
+    fn sha_of(step: &Finish) -> String {
+        let (Finish::Msi(file) | Finish::Portable { zip: file, .. }) = step;
+        crate::http::sha256_file(file).unwrap_or_else(|_| "0".repeat(64))
+    }
+
+    /// The window the helper closes: the app verified the download and exited, and another program
+    /// of the same user replaced the file before the helper got to it.
+    #[cfg(windows)]
+    #[test]
+    fn a_download_replaced_after_the_app_verified_it_is_not_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("app");
+        std::fs::create_dir_all(&folder).unwrap();
+        let exe = folder.join("artcraft-launcher.exe");
+        std::fs::write(&exe, "0.1.0").unwrap();
+        let zip = dir.path().join("artcraft-launcher-0.2.0-windows-x64-portable.zip");
+        std::fs::write(&zip, b"what the release published").unwrap();
+        let step = Finish::Portable { zip: zip.clone(), tmp: dir.path().join("cache").join(PORTABLE_STAGING) };
+        let verified = sha_of(&step);
+        std::fs::write(&zip, b"what something else put there").unwrap();
+        let error =
+            run_step(&crate::suite::LAUNCHER, &system_program("cmd.exe"), exited_pid(), &exe, &step, &verified, std::time::Duration::from_secs(5))
+                .unwrap_err();
+        assert!(error.contains("changed after it was verified"), "{error}");
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "0.1.0");
+        assert!(!zip.exists(), "the swapped download is removed");
+    }
+
+    /// While the helper holds the verified download nothing can write, replace or delete it, so
+    /// the file the installer reads is the file whose checksum matched.
+    #[cfg(windows)]
+    #[test]
+    fn a_verified_download_cannot_be_swapped_while_it_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("update.msi");
+        std::fs::write(&file, b"package").unwrap();
+        let sha = crate::http::sha256_file(&file).unwrap();
+        let held = hold_verified(&file, &sha).unwrap();
+        assert!(std::fs::write(&file, b"other").is_err(), "written while held");
+        assert!(std::fs::remove_file(&file).is_err(), "deleted while held");
+        assert!(std::fs::rename(dir.path().join("update.msi"), dir.path().join("moved.msi")).is_err(), "moved while held");
+        assert_eq!(std::fs::read(&file).unwrap(), b"package", "reading stays possible: Windows Installer reads it");
+        drop(held);
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// The installer opens the download by path: the folders on the way can't be swapped while
+    /// the file is held, and a download reached through a junction is refused.
+    #[cfg(windows)]
+    #[test]
+    fn a_verified_download_keeps_its_path_and_is_not_reached_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let downloads = root.join("downloads");
+        std::fs::create_dir(&downloads).unwrap();
+        let file = downloads.join("update.msi");
+        std::fs::write(&file, b"package").unwrap();
+        let sha = crate::http::sha256_file(&file).unwrap();
+        let held = hold_verified(&file, &sha).unwrap();
+        assert!(std::fs::rename(&downloads, root.join("moved")).is_err(), "the folder was renamed under the held file");
+        drop(held);
+
+        let link = root.join("link");
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&downloads).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let error = hold_verified(&link.join("update.msi"), &sha).unwrap_err();
+        assert!(error.contains("is a link"), "{error}");
+        let _ = std::fs::remove_dir(&link);
+    }
+
+    /// A shipped app ignores the pretend variables: with the switches off only its own version counts.
+    #[test]
+    fn without_the_test_switches_only_the_real_version_counts() {
+        let child = "CRAFT_UPDATE_SWITCH_TEST_CHILD";
+        if std::env::var_os(child).is_some() {
+            let app = &crate::suite::LAUNCHER;
+            assert_eq!(current_version_with(app, "1.2.3", true), version::parse("0.0.1"));
+            assert_eq!(current_version_with(app, "1.2.3", false), version::parse("1.2.3"));
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "self_update::tests::without_the_test_switches_only_the_real_version_counts", "--nocapture"])
+            .env(child, "1")
+            .env(PRETEND_VAR, "0.0.1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1003,21 +1171,28 @@ mod tests {
         let portable =
             Finish::Portable { zip: PathBuf::from(r"D:\Tools\x 1.zip"), tmp: PathBuf::from(r"D:\Tools\ArtCraftLauncherData\cache\launcher-update") };
         for finish in [msi, portable] {
-            let args = helper_args(4242, exe, &finish);
+            let sha = "0123456789abcdefABCDEF".repeat(3)[..64].to_string();
+            let args = helper_args(4242, exe, &finish, &sha);
             assert_eq!(args.first().map(OsString::as_os_str), Some(std::ffi::OsStr::new(FINISH_FLAG)));
-            assert_eq!(parse_helper_args(&args), Some((4242, exe.to_path_buf(), finish)));
+            assert_eq!(parse_helper_args(&args), Some((4242, exe.to_path_buf(), finish, sha)));
         }
+        const SHA: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
         let os = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(parse_helper_args(&os(&[FINISH_FLAG, "4242", "launcher.exe", SHA, "msi", "a.msi"])).is_some());
         for bad in [
             os(&[]),
             os(&["--hidden"]),
             os(&[FINISH_FLAG, "4242", "launcher.exe"]),
-            os(&[FINISH_FLAG, "4242", "launcher.exe", "msi"]),
-            os(&[FINISH_FLAG, "4242", "launcher.exe", "msi", "a.msi", "extra"]),
-            os(&[FINISH_FLAG, "4242", "launcher.exe", "portable", "a.zip"]),
-            os(&[FINISH_FLAG, "not a pid", "launcher.exe", "msi", "a.msi"]),
-            os(&[FINISH_FLAG, "4242", "launcher.exe", "script", "Remove-Item C:\\"]),
-            os(&["--finish", "4242", "launcher.exe", "msi", "a.msi"]),
+            os(&[FINISH_FLAG, "4242", "launcher.exe", SHA, "msi"]),
+            os(&[FINISH_FLAG, "4242", "launcher.exe", SHA, "msi", "a.msi", "extra"]),
+            os(&[FINISH_FLAG, "4242", "launcher.exe", SHA, "portable", "a.zip"]),
+            os(&[FINISH_FLAG, "not a pid", "launcher.exe", SHA, "msi", "a.msi"]),
+            os(&[FINISH_FLAG, "4242", "launcher.exe", SHA, "script", "Remove-Item C:\\"]),
+            os(&["--finish", "4242", "launcher.exe", SHA, "msi", "a.msi"]),
+            // the step without the checksum the download was verified against, or with one that isn't a SHA-256
+            os(&[FINISH_FLAG, "4242", "launcher.exe", "msi", "a.msi"]),
+            os(&[FINISH_FLAG, "4242", "launcher.exe", &SHA[1..], "msi", "a.msi"]),
+            os(&[FINISH_FLAG, "4242", "launcher.exe", &SHA.replace('0', "g"), "msi", "a.msi"]),
         ] {
             assert_eq!(parse_helper_args(&bad), None, "{bad:?}");
         }
@@ -1063,7 +1238,7 @@ mod tests {
         let helper = {
             let (exe, step, pid) = (exe.clone(), step.clone(), old.id());
             std::thread::spawn(move || {
-                run_step(&crate::suite::LAUNCHER, &system_program("cmd.exe"), pid, &exe, &step, std::time::Duration::from_secs(30))
+                run_step(&crate::suite::LAUNCHER, &system_program("cmd.exe"), pid, &exe, &step, &sha_of(&step), std::time::Duration::from_secs(30))
             })
         };
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -1174,7 +1349,15 @@ mod tests {
             let helper_exe = exe.clone();
             let step = step.clone();
             let helper = scope.spawn(move || {
-                run_step(&crate::suite::LAUNCHER, &system_program("cmd.exe"), pid, &helper_exe, &step, std::time::Duration::from_secs(30))
+                run_step(
+                    &crate::suite::LAUNCHER,
+                    &system_program("cmd.exe"),
+                    pid,
+                    &helper_exe,
+                    &step,
+                    &sha_of(&step),
+                    std::time::Duration::from_secs(30),
+                )
             });
             match watch.entered.recv_timeout(entered_timeout) {
                 Ok(()) => {}
@@ -1359,6 +1542,7 @@ mod tests {
             running,
             &exe,
             &Finish::Msi(msi.clone()),
+            &sha_of(&Finish::Msi(msi.clone())),
             std::time::Duration::from_millis(300),
         )
         .unwrap_err();
@@ -1425,6 +1609,7 @@ mod tests {
             exited_pid(),
             &exe,
             &Finish::Msi(msi.clone()),
+            &sha_of(&Finish::Msi(msi.clone())),
             std::time::Duration::from_secs(5),
         )
         .unwrap_err();
@@ -1455,8 +1640,16 @@ mod tests {
         writer.finish().unwrap();
         let tmp = dir.path().join("cache").join(PORTABLE_STAGING);
         let step = Finish::Portable { zip: zip.clone(), tmp: tmp.clone() };
-        let error =
-            run_step(&crate::suite::LAUNCHER, &system_program("cmd.exe"), exited_pid(), &exe, &step, std::time::Duration::from_secs(5)).unwrap_err();
+        let error = run_step(
+            &crate::suite::LAUNCHER,
+            &system_program("cmd.exe"),
+            exited_pid(),
+            &exe,
+            &step,
+            &sha_of(&step),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap_err();
         assert!(error.contains("isn't signed"), "{error}");
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "0.1.0");
         assert!(!folder.join("README.md").exists() && !folder.join("notes.txt").exists(), "nothing is copied");
@@ -1487,8 +1680,16 @@ mod tests {
             writer.finish().unwrap();
             let tmp = dir.path().join(PORTABLE_STAGING);
             let step = Finish::Portable { zip: zip.clone(), tmp: tmp.clone() };
-            let error = run_step(&crate::suite::LAUNCHER, &system_program("cmd.exe"), exited_pid(), &exe, &step, std::time::Duration::from_secs(5))
-                .unwrap_err();
+            let error = run_step(
+                &crate::suite::LAUNCHER,
+                &system_program("cmd.exe"),
+                exited_pid(),
+                &exe,
+                &step,
+                &sha_of(&step),
+                std::time::Duration::from_secs(5),
+            )
+            .unwrap_err();
             assert!(error.contains(if launcher.is_some() { "isn't signed" } else { "doesn't contain" }), "{error}");
             assert_eq!(std::fs::read(&exe).unwrap(), b"old launcher");
             assert_eq!(std::fs::read(&settings).unwrap(), b"settings");
@@ -1523,8 +1724,16 @@ mod tests {
         writer.finish().unwrap();
         let tmp = dir.path().join("cache").join(PORTABLE_STAGING);
         let step = Finish::Portable { zip: zip.clone(), tmp: tmp.clone() };
-        let error =
-            run_step(&crate::suite::LAUNCHER, &system_program("cmd.exe"), exited_pid(), &exe, &step, std::time::Duration::from_secs(5)).unwrap_err();
+        let error = run_step(
+            &crate::suite::LAUNCHER,
+            &system_program("cmd.exe"),
+            exited_pid(),
+            &exe,
+            &step,
+            &sha_of(&step),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap_err();
         assert!(error.contains("NOTICE"), "{error}");
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "0.1.0", "the previous exe is put back");
         assert!(!folder.join("README.md").exists(), "a file the update added is removed");
@@ -1884,6 +2093,24 @@ mod tests {
         assert!(restarts(true, false));
         assert!(restarts(false, true));
         assert!(!restarts(false, false));
+    }
+
+    /// A release or a running copy whose version can't be read is never shown to be an upgrade.
+    #[test]
+    fn update_refuses_a_release_it_cannot_compare() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let http = Http::new(crate::TEST_AGENT).unwrap();
+        let platform = Platform { os: crate::Os::Windows, arch: crate::Arch::X64 };
+        let install = Install::Standalone(PathBuf::from("launcher.exe"));
+        let unreadable = Release { tag: "nightly".into(), ..Release::default() };
+        let readable = Release { tag: "v9.0.0".into(), version: version::parse("9.0.0"), ..Release::default() };
+        for (release, running) in [(&unreadable, "0.1.0"), (&readable, "not a version")] {
+            let error =
+                update(&crate::suite::LAUNCHER, &install, release, platform, &http, &paths, &Stop::default(), &mut |_| (), &|| Ok(()), Some(running))
+                    .unwrap_err();
+            assert!(error.contains("couldn't tell whether"), "{running}: {error}");
+        }
     }
 
     #[test]
