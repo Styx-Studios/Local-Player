@@ -1,12 +1,13 @@
 use paste::paste;
 use pki_types::{AlgorithmIdentifier, InvalidSignature, SignatureVerificationAlgorithm};
 use rsa::pkcs1::DecodeRsaPublicKey;
-use rsa::{pkcs1v15, pss, RsaPublicKey};
-use sha2::{Sha256, Sha384, Sha512};
-use signature::Verifier;
-// // local-player-rs: `alg_id` vem do `rustls-pki-types` 1.14 — o `rustls-webpki`
-// // 0.102 (só por causa destas constantes) saiu do fork. Os bytes DER são os
-// // mesmos (`data/alg-*.der` idênticos entre os dois crates).
+// fork R3: `rsa` 0.10. Its hash and signature traits are the next RustCrypto generation (`sha2` 0.11,
+// `signature` 3), taken from its re-exports: the crate's own `sha2`/`signature` are the older ones.
+use rsa::sha2::{Sha256, Sha384, Sha512};
+use rsa::signature::Verifier;
+use rsa::{pkcs1v15, pss, PublicKey as RsaPublicKey};
+// fork R1 (PATCHES.md): `alg_id` comes from `rustls-pki-types` 1.14; `rustls-webpki` 0.102, needed
+// upstream only for these constants, left the fork. The DER bytes are the same in both crates.
 use pki_types::alg_id;
 
 macro_rules! impl_generic_rsa_verifer {

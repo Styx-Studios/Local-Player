@@ -1,13 +1,19 @@
 #[cfg(feature = "alloc")]
-use alloc::{boxed::Box, format, string::ToString, sync::Arc};
+use alloc::{boxed::Box, format, string::ToString, vec::Vec};
 
-use pkcs8::DecodePrivateKey;
+use core::marker::PhantomData;
+
 use pki_types::PrivateKeyDer;
+// fork R3: `rsa` 0.10. Its key decoding, hash and signature traits are the next RustCrypto generation
+// (`pkcs8` 0.11, `sha2` 0.11, `signature` 3), taken from its re-exports: the crate's own `pkcs8`,
+// `sha2` and `signature` are the older ones, which `rsa` 0.10's types do not implement.
 use rsa::pkcs1::DecodeRsaPrivateKey;
-use rsa::RsaPrivateKey;
+use rsa::pkcs8::DecodePrivateKey;
+use rsa::sha2::{Sha256, Sha384, Sha512};
+use rsa::signature::SignatureEncoding;
+use rsa::PrivateKey as RsaPrivateKey;
 use rustls::sign::{Signer, SigningKey};
 use rustls::{SignatureAlgorithm, SignatureScheme};
-use sha2::{Sha256, Sha384, Sha512};
 
 const ALL_RSA_SCHEMES: &[SignatureScheme] = &[
     SignatureScheme::RSA_PSS_SHA512,
@@ -44,12 +50,15 @@ impl SigningKey for RsaSigningKey {
             .iter()
             .find(|scheme| offered.contains(scheme))
             .and_then(|&scheme| {
+                // fork R3: `rsa` 0.10 signs through `signature` 3's `Signer`, which draws the PSS salt
+                // and the blinding factor from the OS RNG (its `getrandom` feature); the crate's
+                // `GenericRandomizedSigner` is bound to `signature` 2 and `rand_core` 0.6.
                 macro_rules! signer {
                     ($key:ty) => {{
-                        Some(Box::new(super::GenericRandomizedSigner {
-                            _marker: Default::default(),
-                            key: Arc::new(<$key>::new(self.0.clone())),
+                        Some(Box::new(RsaSigner {
+                            key: <$key>::new(self.0.clone()),
                             scheme,
+                            _signature: PhantomData,
                         }) as Box<_>)
                     }};
                 }
@@ -74,5 +83,31 @@ impl SigningKey for RsaSigningKey {
 
     fn algorithm(&self) -> SignatureAlgorithm {
         SignatureAlgorithm::RSA
+    }
+}
+
+/// fork R3: a `rustls` signer over one of `rsa` 0.10's signing keys (`signature` 3).
+#[derive(Debug)]
+struct RsaSigner<T, S> {
+    key: T,
+    scheme: SignatureScheme,
+    // `fn() -> S`: the signer makes signatures, it holds none (Send and Sync whatever `S` is).
+    _signature: PhantomData<fn() -> S>,
+}
+
+impl<T, S> Signer for RsaSigner<T, S>
+where
+    T: rsa::signature::Signer<S> + Send + Sync + core::fmt::Debug,
+    S: SignatureEncoding + core::fmt::Debug,
+{
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+        self.key
+            .try_sign(message)
+            .map_err(|_| rustls::Error::General("signing failed".into()))
+            .map(|sig: S| sig.to_vec())
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        self.scheme
     }
 }

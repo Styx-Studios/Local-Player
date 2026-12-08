@@ -4,22 +4,23 @@ description = """
 Pure Rust cryptography provider for the Rustls TLS library using algorithm implementations from the
 RustCrypto organization
 """
-# // local-player-rs: fork vendored (libs/rustls-rustcrypto) do crate do crates.io.
-# A versão tem que continuar 0.0.2-alpha para o [patch.crates-io] do app casar
-# com a exigência do craft-update (`rustls-rustcrypto = "0.0.2-alpha"`).
+# The Local suite's fork (PATCHES.md); canonical tree in local-libs `vendor/rustls-rustcrypto`.
+# The version stays 0.0.2-alpha so the app's [patch.crates-io] matches craft-update's requirement
+# (`rustls-rustcrypto = "0.0.2-alpha"`).
 version = "0.0.2-alpha"
-authors = ["RustCrypto Developers", "Local Player RS contributors (fork)"]
+authors = ["RustCrypto Developers", "Styx Studios (fork)"]
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/RustCrypto/rustls-rustcrypto"
 categories = ["cryptography", "no-std"]
 keywords = ["rustls", "tls"]
 edition = "2021"
-rust-version = "1.75"
+# fork R3: 1.87 is the MSRV of `rsa` 0.10.
+rust-version = "1.87"
 resolver = "1" # Hack to enable the `custom` feature of `getrandom`
 
-# // local-player-rs: o fork é workspace próprio — `libs/` está no `exclude` do
-# workspace do app, então sem isto o cargo tentaria encaixar o crate nele.
+# fork R2: a workspace of its own; `libs/` is in the app workspace's `exclude`, and without this cargo
+# would try to fit the crate into it.
 [workspace]
 
 # Ensure all dependencies + feats are mapped to crate features for correct usage
@@ -38,18 +39,22 @@ p256 = { version = "0.13.2", default-features = false, features = ["pem", "ecdsa
 p384 = { version = "0.13.0", default-features = false, features = ["pem", "ecdsa", "ecdh"] }
 paste = { version = "1.0.14", default-features = false }
 pkcs8 = { version = "0.10.2", default-features = false, features = ["pem", "pkcs5"] }
-# // local-player-rs: 1.14 é a primeira faixa que expõe `pki_types::alg_id` (as
-# constantes DER que antes vinham do rustls-webpki 0.102 — ver src/verify/*.rs).
+# fork R1: 1.14 is the first release with `pki_types::alg_id` (the DER constants that came from
+# rustls-webpki 0.102; see src/verify/*.rs).
 pki-types = { package = "rustls-pki-types", version = "1.14", default-features = false }
 rand_core = { version = "0.6.4", default-features = false, features = ["getrandom"] }
-rsa = { version = "0.9.2", default-features = false, features = ["sha2"] }
+# fork R3: `rsa` 0.10 (RUSTSEC-2023-0071 has no fix in 0.9). It brings the next RustCrypto generation
+# (`sha2`/`digest` 0.11, `signature` 3, `pkcs1` 0.8, `pkcs8` 0.11, `rand_core` 0.10); src/{verify,sign}/rsa.rs
+# reach it only through `rsa`'s re-exports, while the rest of the crate stays on the deps below.
+# `pkcs1v15` gates that module in 0.10; `getrandom` gives signing the OS RNG (salts and blinding).
+rsa = { version = "0.10", default-features = false, features = ["encoding", "pkcs1v15", "getrandom"] }
 rustls = { version = "0.23.0", default-features = false }
 sec1 = { version = "0.7.3", default-features = false, features = ["pkcs8", "pem"] }
 sha2 = { version = "0.10.7", default-features = false }
 signature = { version = "2.1.0", default-features = false }
 x25519-dalek = { version = "2", default-features = false }
-# // local-player-rs: rustls-webpki 0.102 saiu do fork (era só pelas constantes
-# `alg_id`); a verificação de cadeia é do rustls 0.23 com webpki 0.103 + SO.
+# fork R1: rustls-webpki 0.102 left the fork (it was there for the `alg_id` constants only); chain
+# verification is rustls 0.23's, with webpki 0.103 or the OS verifier.
 
 [dev-dependencies]
 getrandom = { version = "0.2", features = ["custom"] } # workaround to build on no_std targets
@@ -63,7 +68,7 @@ tls12 = ["rustls/tls12"]
 # zeroize is another typical that can be turned off
 
 # TODO: go through all of these that what gets exposed re: std error type
-# // local-player-rs: sem `webpki/std` (a dep saiu do fork).
+# fork R1: no `webpki/std` (the dependency left the fork).
 std = ["alloc", "pki-types/std", "rustls/std", "ed25519-dalek/std"]
 # TODO: go through all of these to ensure to_vec etc. impls are exposed
 alloc = ["pki-types/alloc", "aead/alloc", "ed25519-dalek/alloc"]
