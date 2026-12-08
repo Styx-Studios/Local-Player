@@ -4,7 +4,7 @@
 //! (SRT) ou ponto (VTT), `MM:SS` sem hora e `HH:MM:SS.mmm`. No VTT, além do
 //! texto: cabeçalho `WEBVTT`, configuração da cue (`align:`, `position:` e
 //! `line:` em %), blocos `NOTE`/`STYLE`/`REGION` ignorados, `<c.classe>`,
-//! `<v Nome>`, `<lang>` e `<ruby>` removidos como marcação (sobra o texto) e
+//! `<v Nome>`, `<lang>`, `<ruby>`, `<font …>` e overrides ASS `{\…}` removidos como marcação (sobra o texto) e
 //! capítulos (`chapter-*`) ignorados com aviso.
 //!
 //! Fora do alcance (documentado): `line:<número>` (posição em linhas), `size:`,
@@ -180,11 +180,27 @@ fn strip_tags(line: &str) -> String {
         rest = &rest[close + 1..];
     }
     out.push_str(rest);
-    decode_entities(&out)
+    decode_entities(&strip_ass_overrides(&out))
+}
+
+/// Removes ASS override blocks (`{\an8}`, `{\i1}`) that converters leave in SRT. A brace block that does
+/// not start with a backslash (`{risos}`) is text and stays.
+fn strip_ass_overrides(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(open) = rest.find("{\\") {
+        let Some(rel_close) = rest[open..].find('}') else {
+            break;
+        };
+        out.push_str(&rest[..open]);
+        rest = &rest[open + rel_close + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn is_markup(name: &str) -> bool {
-    if matches!(name, "i" | "b" | "u" | "s" | "c" | "v" | "lang" | "ruby" | "rt") || name.starts_with("c.") {
+    if matches!(name, "i" | "b" | "u" | "s" | "c" | "v" | "font" | "lang" | "ruby" | "rt") || name.starts_with("c.") {
         return true;
     }
     // Etiqueta de timestamp do WebVTT (`<00:00:05.000>`, usada em karaokê).
@@ -229,6 +245,16 @@ mod tests {
     fn tags_e_entidades_saem() {
         let src = "1\n00:00:01,000 --> 00:00:02,000\n<i>itálico</i> e <b>negrito</b> &amp; <u>sublinhado</u>\n";
         assert_eq!(texts(&parse(src, false).cues), vec!["itálico e negrito & sublinhado"]);
+    }
+
+    /// Real-world SRT: `<font color=…>` (the most common tag after `<i>`) and ASS overrides such as
+    /// `{\an8}` left by converters are markup, never text on screen.
+    #[test]
+    fn font_e_override_ass_saem_do_srt() {
+        let src = "1\n00:00:01,000 --> 00:00:02,000\n{\\an8}<font color=\"#ffff00\">Amarelo</font> {\\i1}fim{\\i0}\n";
+        assert_eq!(texts(&parse(src, false).cues), vec!["Amarelo fim"]);
+        let braces = "1\n00:00:01,000 --> 00:00:02,000\n{risos} sem barra fica\n";
+        assert_eq!(texts(&parse(braces, false).cues), vec!["{risos} sem barra fica"], "only a brace block that starts with a backslash is an override");
     }
 
     /// VTT de verdade: `<c.classe>` e `<v Nome>` saem do texto, `WEBVTT` não
