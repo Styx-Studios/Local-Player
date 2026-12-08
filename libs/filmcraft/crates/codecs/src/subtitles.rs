@@ -36,7 +36,8 @@ pub enum SubtitleCodec {
     /// `S_TEXT/WEBVTT` / `D_WEBVTT/*`: payload é o texto da cue WebVTT.
     WebVtt,
     /// `S_TEXT/ASS` / `S_TEXT/SSA`: `header` é o script (`CodecPrivate`) com
-    /// estilos; cada amostra é o texto de um `Dialogue:`.
+    /// estilos; cada amostra é um bloco `ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`
+    /// (a linha `Dialogue:` sem o prefixo e sem os tempos, que vêm do bloco).
     Ass { header: Vec<u8>, ssa: bool },
     /// `tx3g` (ISO/IEC 14496-17) ou QuickTime `text` (`mov_text`): amostra com
     /// tamanho u16 + texto.

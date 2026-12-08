@@ -116,40 +116,90 @@ fn vtt_cues(samples: &[SubtitleSample]) -> Vec<super::Cue> {
     srt::parse(&text, true).cues
 }
 
-/// Script ASS: `CodecPrivate` (estilos) + um `Dialogue:` por amostra.
+/// The `[Events]` format of the rebuilt script: the order the Dialogue lines below are written in,
+/// whatever the `CodecPrivate` declared (SSA says `Marked` where ASS says `Layer`).
+const EVENT_FORMAT: &str = "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text";
+
+/// ASS script: the `CodecPrivate` up to its `[Events]` (info and styles) + one `Dialogue:` per sample.
 fn ass_cues(header: &[u8], samples: &[SubtitleSample]) -> Result<Vec<super::Cue>, String> {
     if samples.iter().all(|s| body(s).trim().is_empty()) {
         return Ok(Vec::new());
     }
     let header = String::from_utf8_lossy(header).trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
+    // ASCII lowercase keeps byte offsets, so the position is valid in `header`.
+    let head = match header.to_ascii_lowercase().find("[events]") {
+        Some(at) => &header[..at],
+        None => header.as_str(),
+    };
     let mut script = String::new();
-    if !header.contains("[Script Info]") {
+    if !head.to_ascii_lowercase().contains("[script info]") {
         script.push_str("[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n");
     }
-    script.push_str(&header);
+    script.push_str(head);
     if !script.ends_with('\n') {
         script.push('\n');
     }
-    if !script.contains("[Events]") {
-        script.push_str("[Events]\n");
-    }
-    // `[Events]` sem `Format:` (CodecPrivate só com estilos): o parser tem o
-    // formato padrão, mas o próprio script fica legível com a linha explícita.
-    let events = script.rfind("[Events]").map(|at| &script[at..]).unwrap_or("");
-    if !events.contains("Format:")
-        && let Some(at) = script.rfind("[Events]")
-    {
-        let after = at + "[Events]".len();
-        script.insert_str(after, "\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text");
-    }
+    script.push_str("[Events]\n");
+    script.push_str(EVENT_FORMAT);
+    script.push('\n');
     for sample in samples {
-        let text = body(sample).trim().replace('\n', "\\N");
+        let body = body(sample);
+        let line = BlockLine::parse(body.trim());
+        let text = line.text.trim().replace('\n', "\\N");
         if text.is_empty() || !valid_range(sample) {
             continue;
         }
-        script.push_str(&format!("Dialogue: 0,{},{},Default,,0,0,0,,{text}\n", stamp_ass(sample.start), stamp_ass(sample.end)));
+        script.push_str(&format!(
+            "Dialogue: {},{},{},{},{},{},{},{},{},{text}\n",
+            line.layer,
+            stamp_ass(sample.start),
+            stamp_ass(sample.end),
+            line.style,
+            line.name,
+            line.margin_l,
+            line.margin_r,
+            line.margin_v,
+            line.effect,
+        ));
     }
     Ok(super::ass::parse(&script).cues)
+}
+
+/// One ASS/SSA block of a Matroska track: `ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`
+/// (the Dialogue line without its prefix and without the times, which come from the block). Only the Text
+/// may hold commas, so the split stops at the ninth field.
+#[derive(Debug, PartialEq, Eq)]
+struct BlockLine<'a> {
+    layer: &'a str,
+    style: &'a str,
+    name: &'a str,
+    margin_l: &'a str,
+    margin_r: &'a str,
+    margin_v: &'a str,
+    effect: &'a str,
+    text: &'a str,
+}
+
+impl<'a> BlockLine<'a> {
+    /// A payload that is not in the block form (no numeric ReadOrder, fewer than nine fields) is taken
+    /// as the bare text of a line in the `Default` style, so a non-conforming muxer still shows words.
+    fn parse(raw: &'a str) -> Self {
+        let fields: Vec<&str> = raw.splitn(9, ',').collect();
+        match fields.as_slice() {
+            [read_order, layer, style, name, margin_l, margin_r, margin_v, effect, text] if read_order.trim().parse::<u64>().is_ok() => Self {
+                // SSA writes `Marked=0` here; the layer is not used for drawing, so anything else is 0.
+                layer: Some(layer.trim()).filter(|l| l.parse::<i64>().is_ok()).unwrap_or("0"),
+                style: style.trim(),
+                name: name.trim(),
+                margin_l: margin_l.trim(),
+                margin_r: margin_r.trim(),
+                margin_v: margin_v.trim(),
+                effect: effect.trim(),
+                text,
+            },
+            _ => Self { layer: "0", style: "Default", name: "", margin_l: "0", margin_r: "0", margin_v: "0", effect: "", text: raw },
+        }
+    }
 }
 
 /// `HH:MM:SS,mmm` (SRT).
@@ -290,6 +340,38 @@ mod tests {
         assert_eq!(subs.cue_at(1.5).map(|c| c.segments[0].text.as_str()), Some("topo"));
         assert!(subs.cue_at(1.5).expect("cue").style.size < 0.05);
         assert_eq!(subs.cue_at(3.5).map(|c| c.segments[0].text.as_str()), Some("linha1\nlinha2"));
+    }
+
+    /// A Matroska block of an ASS track carries `ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`
+    /// (no `Dialogue:` and no times): only the Text may reach the screen, with its own commas, `\N` and the
+    /// line's style from the `CodecPrivate`.
+    #[test]
+    fn bloco_ass_do_matroska_mostra_so_o_texto() {
+        let header = b"[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\nStyle: Sign,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,1,0,0,100,100,0,0,1,2,0,8,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+        let subs = from_payloads(
+            &track(SubtitleCodec::Ass { header: header.to_vec(), ssa: false }, "por"),
+            &[
+                sample(1.0, 2.0, "81,0,Default,,0,0,0,,Só mais nove.".as_bytes()),
+                sample(3.0, 4.0, b"82,0,Default,Ana,0,0,0,,Sim, claro,\\Nagora{\\i1} mesmo"),
+                sample(5.0, 6.0, b"83,1,Sign,,0,0,0,,Placa"),
+            ],
+        )
+        .expect("ass");
+        assert_eq!(subs.cue_at(1.5).map(|c| c.segments[0].text.as_str()), Some("Só mais nove."));
+        let second: String = subs.cue_at(3.5).expect("cue").segments.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(second, "Sim, claro,\nagora mesmo");
+        let sign = subs.cue_at(5.5).expect("cue");
+        assert_eq!(sign.segments[0].text, "Placa");
+        assert!(sign.style.italic, "the line's Style field picks the style from CodecPrivate");
+        assert_eq!(sign.anchor.v, super::super::VAlign::Top);
+    }
+
+    /// SSA (`S_TEXT/SSA`): the same nine block fields, with `Marked` where ASS has `Layer`.
+    #[test]
+    fn bloco_ssa_do_matroska_mostra_so_o_texto() {
+        let header = b"[Script Info]\nScriptType: v4.00\n\n[V4 Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding\nStyle: Default,Arial,20,16777215,65535,65535,0,0,0,1,2,0,2,10,10,10,0,0\n\n[Events]\nFormat: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+        let subs = from_payloads(&track(SubtitleCodec::Ass { header: header.to_vec(), ssa: true }, "eng"), &[sample(1.0, 2.0, b"1,Marked=0,Default,,0000,0000,0000,,Hello, there")]).expect("ssa");
+        assert_eq!(subs.cue_at(1.5).map(|c| c.segments[0].text.as_str()), Some("Hello, there"));
     }
 
     #[test]
