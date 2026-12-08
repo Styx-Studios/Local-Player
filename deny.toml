@@ -131,7 +131,7 @@ ignore = [
     { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512; backend not in our build (stable, no cfg)" },
     # crypto-bigint 0.5 comes in through elliptic-curve 0.13: p256/p384 of the vendored rustls-rustcrypto fork,
     # craft-update's 100% Rust TLS.
-    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint/elliptic-curve via rustls-rustcrypto; no private-key operation" },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint/elliptic-curve via rustls-rustcrypto; ECDHE keys are single-use, no long-term private key" },
     { id = "RUSTSEC-2024-0436", reason = "paste unmaintained; proc macro at build time only" },
     { id = "RUSTSEC-2026-0370", reason = "zvariant unmaintained; Linux D-Bus stack (portal/accessibility)" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names unmaintained; Linux D-Bus stack (portal/accessibility)" },
