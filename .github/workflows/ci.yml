@@ -75,7 +75,8 @@ jobs:
       - name: Tests (Linux)
         if: runner.os == 'Linux'
         run: cargo test --locked
-      # No GPU-bound UI tests in this app, so the tests also run on Windows (the template only builds them there).
+      # The UI tests drive egui through kittest, with no window and no GPU, so they run on the Windows
+      # runner too: that is where the Windows paths, the save code and the accessibility walk are exercised.
       - name: Tests (Windows)
         if: runner.os == 'Windows'
         run: cargo test --locked

@@ -25,19 +25,11 @@ subst Local App => Local Player
 +              mesa-vulkan-drivers libasound2-dev && ok=1 && break
              echo "apt: attempt $try failed - retrying in 20s (runner mirror blip)"
 
-@@ ci.yml | no GPU-bound UI tests in this app, so the tests run on Windows too instead of only building (build.rs reads no REQUIRE_WINRES variable)
-         run: cargo test --locked
--      # The window does not open on the runner (no GPU); the target builds, and the icon/VERSIONINFO is required
--      # in the release, so it is required here too.
--      - name: Tests build (Windows)
-+      # No GPU-bound UI tests in this app, so the tests also run on Windows (the template only builds them there).
-+      - name: Tests (Windows)
+@@ ci.yml | build.rs reads no REQUIRE_WINRES variable, so the Windows test step sets none
          if: runner.os == 'Windows'
 -        env:
 -          LOCALAPP_REQUIRE_WINRES: 1
--        run: cargo test --locked --no-run
-+        run: cargo test --locked
- 
+         run: cargo test --locked
 
 @@ ci.yml | ALSA headers for audio output (alsa-sys)
          run: |
