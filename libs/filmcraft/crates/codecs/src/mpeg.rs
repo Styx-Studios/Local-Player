@@ -503,7 +503,7 @@ impl MpegSource {
         }
         self.unsupported_audio = Some(why);
         self.info.audio_streams =
-            vec![AudioStreamInfo { sample_rate: 48_000, channels: 2, codec: format!("{codec_name} (unsupported)"), bits_per_sample: None }];
+            vec![AudioStreamInfo { label: Default::default(), sample_rate: 48_000, channels: 2, codec: format!("{codec_name} (unsupported)"), bits_per_sample: None }];
         None
     }
 
@@ -620,7 +620,7 @@ impl MpegSource {
                 self.info.kind = MediaKind::AudioOnly;
             }
         }
-        self.info.audio_streams.push(AudioStreamInfo {
+        self.info.audio_streams.push(AudioStreamInfo { label: Default::default(),
             sample_rate: rate.max(1),
             channels: channels.max(1) as u32,
             codec: codec_name,

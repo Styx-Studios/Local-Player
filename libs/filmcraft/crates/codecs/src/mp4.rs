@@ -610,7 +610,8 @@ fn audio_stream_info(t: &filmcraft_isobmff::Track, bytes: &crate::Src) -> Option
         c => codec_label(c),
     };
     let (rate, ch) = filmcraft_media::bounded_audio_dimensions(rate, ch).ok()?;
-    Some(AudioStreamInfo { sample_rate: rate, channels: ch, codec, bits_per_sample: bits })
+    let label = filmcraft_media::StreamLabel { language: t.language.clone(), title: t.handler_name.clone(), default: t.enabled, forced: false };
+    Some(AudioStreamInfo { label, sample_rate: rate, channels: ch, codec, bits_per_sample: bits })
 }
 
 fn codec_label(c: &CodecConfig) -> String {

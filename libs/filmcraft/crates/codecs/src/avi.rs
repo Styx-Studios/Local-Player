@@ -385,7 +385,7 @@ impl AviSource {
             // a stream that starts late (dwStart, in scale / rate units)
             let delay = (i128::from(st.start) * i128::from(st.scale) * i128::from(sample_rate) / i128::from(st.rate.max(1))) as i64;
             let starts: Vec<i64> = starts.into_iter().map(|s: i64| s.saturating_add(delay)).collect();
-            audio_streams.push(AudioStreamInfo {
+            audio_streams.push(AudioStreamInfo { label: Default::default(),
                 sample_rate,
                 channels,
                 codec: label,

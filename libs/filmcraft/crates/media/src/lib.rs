@@ -142,6 +142,24 @@ pub struct AudioStreamInfo {
     pub channels: u32,
     pub codec: String,
     pub bits_per_sample: Option<u32>,
+    /// What the container says about the stream (language, title, flags), so a player can list it.
+    /// Containers that carry nothing of the kind leave it empty.
+    #[serde(default)]
+    pub label: StreamLabel,
+}
+
+/// The container's description of a stream, as a player shows it in a track list.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamLabel {
+    /// Language code as the container stores it (ISO 639-2 such as `por`, or BCP 47); empty or `und`
+    /// when undeclared.
+    pub language: String,
+    /// Track title (Matroska `Name`, MP4 handler name); empty when there is none.
+    pub title: String,
+    /// Matroska `FlagDefault`, MP4 `tkhd` enabled flag.
+    pub default: bool,
+    /// Matroska `FlagForced`.
+    pub forced: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -153,7 +153,13 @@ fn audio_info(t: &filmcraft_matroska::Track) -> Option<AudioStreamInfo> {
         channels = h.channels as u32;
     }
     let (rate, channels) = filmcraft_media::bounded_audio_dimensions(rate, channels).ok()?;
-    Some(AudioStreamInfo { sample_rate: rate, channels, codec: codec_label(&t.codec), bits_per_sample: a.bit_depth.map(|b| b as u32) })
+    let label = filmcraft_media::StreamLabel {
+        language: t.language_bcp47.clone().filter(|l| !l.is_empty()).unwrap_or_else(|| t.language.clone()),
+        title: t.name.clone(),
+        default: t.default,
+        forced: t.forced,
+    };
+    Some(AudioStreamInfo { label, sample_rate: rate, channels, codec: codec_label(&t.codec), bits_per_sample: a.bit_depth.map(|b| b as u32) })
 }
 
 /// The track timestamp that media time zero stands for (#715): the earliest start among the
@@ -708,6 +714,7 @@ mod multi_audio_tests {
                 let mut t = TrackSpec::new(TrackKind::Audio, "A_PCM/INT/LIT");
                 t.audio = Some((rate, 1, Some(16)));
                 t.name = Some(name.into());
+                t.language = Some(if name == "first" { "por" } else { "eng" }.into());
                 t
             })
             .collect();
@@ -718,6 +725,8 @@ mod multi_audio_tests {
         }
         let source = super::MkvSource::open("two.mkv", writer.finish().unwrap().into_inner().into()).unwrap();
         assert_eq!(source.info().audio_streams.iter().map(|a| a.sample_rate).collect::<Vec<_>>(), vec![48_000, 24_000]);
+        let labels: Vec<(&str, &str)> = source.info().audio_streams.iter().map(|a| (a.label.language.as_str(), a.label.title.as_str())).collect();
+        assert_eq!(labels, vec![("por", "first"), ("eng", "second")], "each stream keeps its track's language and name");
         let primary = source.audio(0, 50, 48_000).unwrap();
         let secondary = source.audio_stream(1, 0, 50, 48_000).unwrap();
         assert!((primary.channels[0][20] - 0.25).abs() < 0.001);

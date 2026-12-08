@@ -132,7 +132,7 @@ impl WavSource {
             kind: MediaKind::AudioOnly,
             duration: Tick::from_units(i64::try_from(frames).unwrap_or(i64::MAX), rate as i64),
             video: None,
-            audio_streams: vec![AudioStreamInfo {
+            audio_streams: vec![AudioStreamInfo { label: Default::default(),
                 sample_rate: rate,
                 channels: ch as u32,
                 codec: if float { "PCM float".into() } else { "PCM".into() },

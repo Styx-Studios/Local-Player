@@ -109,7 +109,7 @@ impl GeneratorSource {
             bitrate: None,
             hdr: None,
         });
-        let audio = generator.has_audio().then(|| AudioStreamInfo {
+        let audio = generator.has_audio().then(|| AudioStreamInfo { label: Default::default(),
             sample_rate: 48_000,
             channels: 2,
             codec: "PCM (synthetic)".into(),

@@ -809,7 +809,7 @@ impl AudioFileSource {
                 kind: MediaKind::AudioOnly,
                 duration: Tick::from_units(frames as i64, rate as i64),
                 video: None,
-                audio_streams: vec![AudioStreamInfo {
+                audio_streams: vec![AudioStreamInfo { label: Default::default(),
                     sample_rate: rate,
                     channels: samples.len() as u32,
                     codec: format!("MP{layer}"),
@@ -829,7 +829,7 @@ impl AudioFileSource {
                 kind: MediaKind::AudioOnly,
                 duration: Tick::from_units(frames as i64, rate as i64),
                 video: None,
-                audio_streams: vec![AudioStreamInfo {
+                audio_streams: vec![AudioStreamInfo { label: Default::default(),
                     sample_rate: rate,
                     channels: samples.len() as u32,
                     codec: "AAC".into(),
@@ -888,7 +888,7 @@ impl AudioFileSource {
             kind: MediaKind::AudioOnly,
             duration: Tick::from_units(frames as i64, rate as i64),
             video: None,
-            audio_streams: vec![AudioStreamInfo {
+            audio_streams: vec![AudioStreamInfo { label: Default::default(),
                 sample_rate: rate,
                 channels: samples.len() as u32,
                 codec: codec_name,
