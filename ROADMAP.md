@@ -32,11 +32,12 @@ decisions that govern the app.
   resize). If the chrome changes LATER (the subtitle status line, a new item in the list), the
   video keeps a border of a few px until the next track — chasing the chrome per frame would make
   the window "breathe" on its own, so no.
-- **Update TLS** — pure provider (vendored fork of `rustls-rustcrypto`) as the only path,
-  with no fallback; `ring`/`aws-lc-sys` out of the graph; 2 advisories ignored in `deny.toml`
-  (`RUSTSEC-2023-0071` in `rsa`, no patch even in 0.10-rc; `RUSTSEC-2026-0387` in
-  `crypto-bigint 0.5`, which only goes away by migrating to rsa 0.10), with the reason there.
-  Revisit when the `rustls-rustcrypto` upstream migrates off `rsa`.
+- **Update TLS** — pure provider (the suite's fork of `rustls-rustcrypto`, mirrored from the local-libs
+  `vendor/rustls-rustcrypto` and guarded by `check-mirror.sh`) as the only path, with no fallback;
+  `ring`/`aws-lc-sys` out of the graph. The fork is on `rsa` 0.10, which closed `RUSTSEC-2023-0071`. One
+  advisory stays ignored in `deny.toml`, with the reason there: `RUSTSEC-2026-0387` in `crypto-bigint 0.5`,
+  which the fork's ECDSA curves (`p256`/`p384` 0.13) still pull in. It goes away when the fork moves those
+  to the next RustCrypto generation.
 
 ## Technical debt
 
