@@ -3,10 +3,10 @@
 # 1. Crates (libs/craft-libs/crates/<crate>) and assets (assets/<asset>) mirrored from the local-libs
 #    (github.com/Styx-Studios/local-libs, public): git tree hash of the directory, byte-exact (the
 #    local-libs never converts EOL).
-# 2. Vendored forks: the code of libs/egui and libs/winit against the local-libs `vendor/`, and of
-#    libs/local-ai against github.com/Styx-Studios/local-ai. "Code" is everything the build reads:
-#    *.rs, *.wgsl, *.glsl, *.ttf, every Cargo.toml, the PATCHES.md register, eframe's icon.png and
-#    the files under src/ that winit includes (*.js, *.dat). Text is read with CRLF as LF; binaries
+# 2. Vendored forks: the code of libs/egui, libs/winit and libs/rustls-rustcrypto against the
+#    local-libs `vendor/`, and of libs/local-ai against github.com/Styx-Studios/local-ai. "Code" is
+#    everything the build reads: *.rs, *.wgsl, *.glsl, *.ttf, every Cargo.toml, the PATCHES.md
+#    register, eframe's icon.png and the files under src/ that winit includes (*.js, *.dat). Text is read with CRLF as LF; binaries
 #    byte for byte. Other media, snapshots and the rest of the tree may differ.
 # For both:
 #   - equal to the current source                 -> ok
@@ -147,7 +147,7 @@ check_vendor() {
   fi
 }
 has_dir() { git rev-parse -q --verify "$tree:$1" >/dev/null 2>&1; }
-for lib in egui winit; do
+for lib in egui winit rustls-rustcrypto; do
   has_dir "libs/$lib" || continue
   if ! git --git-dir="$work/src.git" rev-parse -q --verify "refs/check/src:vendor/$lib" >/dev/null; then
     echo "::error::libs/$lib: the local-libs has no vendor/$lib to check it against"
