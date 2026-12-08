@@ -121,6 +121,8 @@ jobs:
           done
           [ "$ok" = 1 ]
           curl --retry 3 --retry-all-errors -sSfL https://github.com/goreleaser/nfpm/releases/download/v2.48.0/nfpm_2.48.0_amd64.deb -o /tmp/nfpm.deb
+          # installed as root: only the file this checksum names (bump it with the version above)
+          echo "787af76e172dd5fc7cedf4d7c5a090a2f62be9001557a4db1103e270f90ddefd  /tmp/nfpm.deb" | sha256sum -c -
           sudo dpkg -i /tmp/nfpm.deb
       - name: Build and package
         run: packaging/linux/package.sh --formats "appimage deb rpm tar"
