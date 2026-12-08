@@ -229,7 +229,8 @@ pub fn is_subtitle(path: &Path) -> bool {
 /// or a short code, from the app's language).
 pub fn find_for(media: &Path, preferred: &str) -> Option<PathBuf> {
     let dir = media.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let names: Vec<String> = std::fs::read_dir(dir).ok()?.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let names: Vec<String> =
+        std::fs::read_dir(dir).ok()?.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     pick_sidecar(media, &names, preferred).map(|name| dir.join(name))
 }
 
@@ -364,8 +365,16 @@ mod tests {
         assert_eq!(pick_sidecar(media, &all, "por").as_deref(), Some("Série S01E01.por.srt"));
         assert_eq!(pick_sidecar(media, &all, "eng").as_deref(), Some("Série S01E01.eng.srt"));
         assert_eq!(pick_sidecar(media, &all, "spa").as_deref(), Some("Série S01E01.spa.ass"));
-        assert_eq!(pick_sidecar(media, &names(&["Série S01E01.pt-BR.forced.srt", "Série S01E01.pt-BR.srt"]), "por").as_deref(), Some("Série S01E01.pt-BR.srt"), "full before forced");
-        assert_eq!(pick_sidecar(media, &names(&["Série S01E01.jpn.srt"]), "por").as_deref(), Some("Série S01E01.jpn.srt"), "another language still beats none");
+        assert_eq!(
+            pick_sidecar(media, &names(&["Série S01E01.pt-BR.forced.srt", "Série S01E01.pt-BR.srt"]), "por").as_deref(),
+            Some("Série S01E01.pt-BR.srt"),
+            "full before forced"
+        );
+        assert_eq!(
+            pick_sidecar(media, &names(&["Série S01E01.jpn.srt"]), "por").as_deref(),
+            Some("Série S01E01.jpn.srt"),
+            "another language still beats none"
+        );
     }
 
     #[test]

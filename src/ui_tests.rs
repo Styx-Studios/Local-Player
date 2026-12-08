@@ -305,6 +305,15 @@ fn with_two_audio_tracks(app: &mut PlayerApp) {
     app.audio_idx = 0;
 }
 
+/// What the engine sends once it plays the asked-for track (the test app has no engine thread).
+fn engine_confirms(harness: &mut Harness<'_, PlayerApp>, active: usize) {
+    let app = harness.state_mut();
+    let path = app.playlist.files[app.idx.expect("a track")].clone();
+    let tracks = app.audio_tracks.clone();
+    app.on_audio_tracks(&path, tracks, active);
+    harness.run_steps(2);
+}
+
 /// Dual audio: the bar shows a named button with the playing track's language only when there are two
 /// or more tracks; the button, the A key and the palette switch to the next track, and the language
 /// picked is remembered for the next file.
@@ -325,11 +334,21 @@ fn the_audio_track_button_key_and_palette_switch_tracks() {
     assert!(button.accesskit_node().label().unwrap_or_default().contains("jpn · Original"), "{:?}", button.accesskit_node().label());
     button.click();
     harness.run_steps(2);
+    // The test app has no engine: the request waits, and the button keeps the track that plays.
+    assert_eq!((harness.state().audio_idx, harness.state().audio_requested), (0, Some(1)));
+    assert!(harness.state().audio_language.is_empty(), "nothing remembered before the engine confirms");
+    engine_confirms(&mut harness, 1);
     assert_eq!(harness.state().audio_idx, 1);
     assert_eq!(harness.state().audio_language, "por", "the picked language is remembered");
     press(&mut harness, egui::Key::A, egui::Modifiers::NONE);
-    assert_eq!(harness.state().audio_idx, 0, "A wraps to the first track");
+    assert_eq!(harness.state().audio_requested, Some(0), "A wraps to the first track");
+    engine_confirms(&mut harness, 0);
     run_palette(&mut harness, "next audio");
+    assert_eq!(harness.state().audio_requested, Some(1));
+    engine_confirms(&mut harness, 1);
+    // A late answer about another file changes nothing.
+    let tracks = harness.state().audio_tracks.clone();
+    harness.state_mut().on_audio_tracks("C:/media/other.mkv", tracks, 0);
     assert_eq!(harness.state().audio_idx, 1);
     shot(&mut harness, "audio-tracks");
 }

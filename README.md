@@ -55,7 +55,8 @@ BT.2020 color gamut, advanced ASS effects, older codecs like MPEG-4 Part 2 or VC
 **Subtitle next to the video.** Put the subtitle file in the video's folder with the same name: `Film.mkv`
 picks up `Film.srt` by itself. A language tag between the name and the extension works too (`Film.por.srt`,
 `Film.pt-BR.srt`, `Film.en.forced.ass`). With several, the order is: the file with no tag, then the one in the
-app's language, then any other; a `forced` (signs only) file comes after a full one; `.srt` before `.vtt`
+app's language, then any other; within the same language a `forced` (signs only) file comes after a full one
+(so `Film.pt-BR.forced.srt` still wins over `Film.en.srt` in a Portuguese app); `.srt` before `.vtt`
 before `.ass`/`.ssa`. A file next to the video wins over the tracks inside it.
 
 **Choosing a subtitle by hand.** Drop a subtitle file on the window while the video plays, or use

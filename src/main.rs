@@ -329,6 +329,8 @@ struct PlayerApp {
     /// Audio tracks of the current container (empty or one = nothing to choose) and the one playing.
     audio_tracks: Vec<engine::AudioTrackInfo>,
     audio_idx: usize,
+    /// The track the user asked the engine for and that it has not confirmed yet.
+    audio_requested: Option<usize>,
     /// Language of the audio track the user picked last (persisted in `player.json`).
     audio_language: String,
     /// Contadores de desempenho compartilhados com o motor e a thread de decode.
@@ -428,6 +430,7 @@ impl PlayerApp {
             muted: saved.muted,
             audio_tracks: Vec::new(),
             audio_idx: 0,
+            audio_requested: None,
             audio_language: saved.audio_language.clone(),
             transport: engine::Transport::Stopped,
             position: 0.0,
@@ -684,7 +687,7 @@ impl PlayerApp {
                 self.status_warn = true;
                 eprintln!("engine: {e}");
             }
-            engine::Event::AudioTracks { tracks, active } => self.on_audio_tracks(tracks, active),
+            engine::Event::AudioTracks { path, tracks, active } => self.on_audio_tracks(&path, tracks, active),
             engine::Event::VideoOpened(pipeline) => {
                 self.video = Some(pipeline);
                 self.video_frames.clear();
@@ -717,12 +720,27 @@ impl PlayerApp {
         // The audio tracks belong to the container that just closed.
         self.audio_tracks.clear();
         self.audio_idx = 0;
+        self.audio_requested = None;
     }
 
     /// The engine opened a container with several audio tracks, or switched to another: keep the list
     /// (A key, the track button) and say which one plays.
-    fn on_audio_tracks(&mut self, tracks: Vec<engine::AudioTrackInfo>, active: usize) {
+    /// Only the engine's answer moves the button: a switch that fails leaves the track that still plays,
+    /// and the language is remembered only once the track the user asked for is playing.
+    fn on_audio_tracks(&mut self, path: &str, tracks: Vec<engine::AudioTrackInfo>, active: usize) {
+        // A late answer about the file that was playing before (A, then next track at once) is dropped.
+        if self.idx.and_then(|i| self.playlist.files.get(i)).is_none_or(|current| current != path) {
+            return;
+        }
         let switched = !self.audio_tracks.is_empty();
+        if self.audio_requested.take() == Some(active)
+            && let Some(language) = tracks.get(active).map(|t| t.language.trim().to_owned())
+            && !language.is_empty()
+            && !language.eq_ignore_ascii_case("und")
+        {
+            self.audio_language = language;
+            self.save_prefs();
+        }
         self.audio_idx = active.min(tracks.len().saturating_sub(1));
         self.audio_tracks = tracks;
         let Some(track) = self.audio_tracks.get(self.audio_idx) else { return };
@@ -759,14 +777,10 @@ impl PlayerApp {
         if self.audio_tracks.len() < 2 {
             return;
         }
-        let next = (self.audio_idx + 1) % self.audio_tracks.len();
-        self.audio_idx = next;
+        // Pressed again before the engine answered: go on from the track asked for, not the old one.
+        let next = (self.audio_requested.unwrap_or(self.audio_idx) + 1) % self.audio_tracks.len();
+        self.audio_requested = Some(next);
         self.engine.select_audio_stream(next);
-        let language = self.audio_tracks[next].language.clone();
-        if !language.is_empty() && !language.eq_ignore_ascii_case("und") {
-            self.audio_language = language;
-            self.save_prefs();
-        }
     }
 
     /// Mute/unmute (botão e tecla M), persistindo a preferência.
@@ -1024,7 +1038,8 @@ impl PlayerApp {
 
     /// "Load subtitle file…": the native picker, in the video's folder (answer in a later frame).
     fn ask_subtitle_file(&self, ctx: &egui::Context) {
-        let folder = self.idx.and_then(|i| self.playlist.files.get(i)).and_then(|p| std::path::Path::new(p).parent().map(std::path::Path::to_path_buf));
+        let folder =
+            self.idx.and_then(|i| self.playlist.files.get(i)).and_then(|p| std::path::Path::new(p).parent().map(std::path::Path::to_path_buf));
         self.pickers.ask_subtitle(ctx, tr("Subtitles"), subtitle::EXTENSIONS, folder.as_deref());
     }
 

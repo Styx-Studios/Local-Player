@@ -147,7 +147,7 @@ pub enum Event {
     VideoOpened(VideoPipeline),
     /// The container's audio tracks and the one playing (sent on open and after each switch; only for
     /// containers, an audio-only file has one track and sends nothing).
-    AudioTracks { tracks: Vec<AudioTrackInfo>, active: usize },
+    AudioTracks { path: String, tracks: Vec<AudioTrackInfo>, active: usize },
 }
 
 /// Relógio mestre visto pela UI: o ring de áudio quando há faixa de áudio;
@@ -635,7 +635,7 @@ fn handle_command(cmd: Cmd, st: &mut EngineState, tx: &Sender<Event>, clock: &Ar
                 }
             }
             if audio.is_some() && audio_tracks.len() > 1 {
-                let _ = tx.send(Event::AudioTracks { tracks: audio_tracks.clone(), active: audio_active });
+                let _ = tx.send(Event::AudioTracks { path: path.clone(), tracks: audio_tracks.clone(), active: audio_active });
             }
             st.track = Some(Track { path, duration, audio, media, audio_tracks });
             st.wall = WallClock::playing(start_at);
@@ -734,7 +734,7 @@ fn switch_audio_stream(st: &mut EngineState, tx: &Sender<Event>, clock: &Arc<Clo
     st.pending.reset();
     session.ring.flush(secs_to_frames(outcome.position, rate));
     eprintln!("engine: faixa de áudio {}/{} em {:.3}s", stream + 1, track.audio_tracks.len(), outcome.position);
-    let _ = tx.send(Event::AudioTracks { tracks: track.audio_tracks.clone(), active: stream });
+    let _ = tx.send(Event::AudioTracks { path: track.path.clone(), tracks: track.audio_tracks.clone(), active: stream });
 }
 
 /// Erro fatal de abertura/troca: zera o estado e manda a UI pular a faixa.
@@ -747,7 +747,14 @@ fn fail_play(st: &mut EngineState, clock: &Clock, tx: &Sender<Event>, e: EngineE
 
 /// Abre o arquivo pelo melhor backend: container de vídeo pelo hub do FilmCraft
 /// (vídeo + áudio de uma vez); arquivo de áudio pela fase 2 (symphonia/Opus).
-fn open_track_media(path: &str, start_at: f64, rate: u32, audio_language: &str, metrics: &Arc<Metrics>, clock: &Arc<Clock>) -> Result<OpenedTrack, EngineError> {
+fn open_track_media(
+    path: &str,
+    start_at: f64,
+    rate: u32,
+    audio_language: &str,
+    metrics: &Arc<Metrics>,
+    clock: &Arc<Clock>,
+) -> Result<OpenedTrack, EngineError> {
     if video::is_video_container(path) {
         let source = video::open_media(path)?;
         let info = source.info();

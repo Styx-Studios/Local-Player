@@ -254,7 +254,11 @@ mod tests {
         let src = "1\n00:00:01,000 --> 00:00:02,000\n{\\an8}<font color=\"#ffff00\">Amarelo</font> {\\i1}fim{\\i0}\n";
         assert_eq!(texts(&parse(src, false).cues), vec!["Amarelo fim"]);
         let braces = "1\n00:00:01,000 --> 00:00:02,000\n{risos} sem barra fica\n";
-        assert_eq!(texts(&parse(braces, false).cues), vec!["{risos} sem barra fica"], "only a brace block that starts with a backslash is an override");
+        assert_eq!(
+            texts(&parse(braces, false).cues),
+            vec!["{risos} sem barra fica"],
+            "only a brace block that starts with a backslash is an override"
+        );
     }
 
     /// VTT de verdade: `<c.classe>` e `<v Nome>` saem do texto, `WEBVTT` não

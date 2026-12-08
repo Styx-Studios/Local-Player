@@ -92,7 +92,13 @@ pub fn probe(path: &str) -> Result<ProbeReport, EngineError> {
         .audio_streams
         .iter()
         .zip(super::audio_tracks::from_media(info))
-        .map(|(a, track)| ProbeAudio { codec: a.codec.clone(), sample_rate: a.sample_rate, channels: a.channels, bits_per_sample: a.bits_per_sample, track })
+        .map(|(a, track)| ProbeAudio {
+            codec: a.codec.clone(),
+            sample_rate: a.sample_rate,
+            channels: a.channels,
+            bits_per_sample: a.bits_per_sample,
+            track,
+        })
         .collect();
     let hwdec = match info.video.as_ref() {
         Some(v) => hwdec_line(&v.codec, v.width, v.height, &v.pixel_format),

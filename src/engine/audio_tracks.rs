@@ -145,9 +145,9 @@ mod tests {
             file_size: None,
         };
         let tracks = from_media(&info);
-        assert_eq!(tracks.iter().map(|t| (t.language.as_str(), t.title.as_str(), t.default)).collect::<Vec<_>>(), vec![
-            ("jpn", "Japanese", false),
-            ("por", "Dublado", true)
-        ]);
+        assert_eq!(
+            tracks.iter().map(|t| (t.language.as_str(), t.title.as_str(), t.default)).collect::<Vec<_>>(),
+            vec![("jpn", "Japanese", false), ("por", "Dublado", true)]
+        );
     }
 }

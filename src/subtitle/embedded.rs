@@ -370,7 +370,11 @@ mod tests {
     #[test]
     fn bloco_ssa_do_matroska_mostra_so_o_texto() {
         let header = b"[Script Info]\nScriptType: v4.00\n\n[V4 Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding\nStyle: Default,Arial,20,16777215,65535,65535,0,0,0,1,2,0,2,10,10,10,0,0\n\n[Events]\nFormat: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
-        let subs = from_payloads(&track(SubtitleCodec::Ass { header: header.to_vec(), ssa: true }, "eng"), &[sample(1.0, 2.0, b"1,Marked=0,Default,,0000,0000,0000,,Hello, there")]).expect("ssa");
+        let subs = from_payloads(
+            &track(SubtitleCodec::Ass { header: header.to_vec(), ssa: true }, "eng"),
+            &[sample(1.0, 2.0, b"1,Marked=0,Default,,0000,0000,0000,,Hello, there")],
+        )
+        .expect("ssa");
         assert_eq!(subs.cue_at(1.5).map(|c| c.segments[0].text.as_str()), Some("Hello, there"));
     }
 
