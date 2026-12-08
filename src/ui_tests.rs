@@ -334,6 +334,25 @@ fn the_audio_track_button_key_and_palette_switch_tracks() {
     shot(&mut harness, "audio-tracks");
 }
 
+/// At the narrowest window the audio-track button takes its slot from the volume slider and never sits
+/// on the clock.
+#[test]
+fn the_audio_track_button_fits_the_narrow_bar() {
+    let _serial = serial();
+    let mut app = app_with_tracks("audio-narrow", Prefs::new("pt-br", ThemeMode::Light));
+    with_two_audio_tracks(&mut app);
+    let mut harness = harness_sized(app, NARROW, 640.0);
+    harness.run_steps(3);
+    shot(&mut harness, "audio-tracks-480");
+    assert_inside(&harness, "audio", NARROW, 640.0);
+    let rect = |node: &egui_kittest::Node<'_>| node.accesskit_node().bounding_box().expect("rect");
+    let clock = rect(&harness.get_by_label_contains(" / "));
+    for label in ["Faixa de áudio (A)", "Volume", "(M)"] {
+        let other = rect(&harness.get_by_label_contains(label));
+        assert!(other.x0 >= clock.x1 - 0.5, "{label} {other:?} sits on the clock {clock:?}");
+    }
+}
+
 /// "Exit" na paleta pede o encerramento (o quadro responde com Close).
 #[test]
 fn exit_in_the_palette_asks_to_quit() {

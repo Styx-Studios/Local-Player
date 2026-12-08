@@ -1335,7 +1335,7 @@ impl PlayerApp {
             }
             ui.add_space(10.0);
             // Relógio em fonte de largura fixa: o tempo não "pula" a cada segundo.
-            ui.label(egui::RichText::new(format!("{:>8} / {:>8}", fmt_time(self.position), fmt_time(self.duration))).monospace());
+            ui.label(egui::RichText::new(clock_text(self.position, self.duration)).monospace());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (icon, hover) = if self.muted { (icons::Icon::Muted, tr("Unmute (M)")) } else { (icons::Icon::Volume, tr("Mute (M)")) };
                 if icons::icon_button(ui, icon, hover, self.muted, true).on_hover_text(hover).clicked() {
@@ -1344,8 +1344,10 @@ impl PlayerApp {
                 // O volume come o que sobra da linha: com vídeo aparecem girar
                 // e legenda, e o slider encolhe em vez de estourar por cima do
                 // relógio (janela de 480 pts).
-                let trailing = if self.video.is_some() { 3.0 } else { 1.0 };
-                let reserved = trailing * (icons::BUTTON.x + ui.spacing().item_spacing.x) + 4.0;
+                // The audio-track button (dual audio) takes one more slot; the CC group has 8 pts of air.
+                let trailing = if self.video.is_some() { 3.0 } else { 1.0 } + if self.audio_tracks.len() >= 2 { 1.0 } else { 0.0 };
+                let air = if self.video.is_some() { 8.0 } else { 0.0 };
+                let reserved = trailing * (icons::BUTTON.x + ui.spacing().item_spacing.x) + air + 4.0;
                 ui.spacing_mut().slider_width = (ui.available_width() - reserved).clamp(40.0, 96.0);
                 let volume = ui
                     .scope(|ui| {
@@ -1979,6 +1981,14 @@ fn fmt_time(secs: f64) -> String {
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
 
+/// The bar's clock: the position padded to the width of the duration, so it never jumps while it
+/// plays and takes no more room than the duration needs (the old fixed 8-column padding left a wide
+/// gap that the audio-track button needs at the narrowest window).
+fn clock_text(position: f64, duration: f64) -> String {
+    let total = fmt_time(duration);
+    format!("{:>width$} / {total}", fmt_time(position), width = total.len())
+}
+
 /// Cor RGB do parse de legenda para o `Color32` do egui.
 fn rgb(c: [u8; 3]) -> egui::Color32 {
     egui::Color32::from_rgb(c[0], c[1], c[2])
@@ -2114,6 +2124,15 @@ fn list_media(dir: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The clock is as wide as the duration: no jump while the position grows, no padding beyond it.
+    #[test]
+    fn relogio_na_largura_da_duracao() {
+        assert_eq!(clock_text(22.0, 245.0), "0:22 / 4:05");
+        assert_eq!(clock_text(5.0, 3700.0), "   0:05 / 1:01:40");
+        assert_eq!(clock_text(3599.0, 3700.0).len(), clock_text(5.0, 3700.0).len());
+        assert_eq!(clock_text(75.0, 0.0), "1:15 / 0:00", "unknown duration: the position is not cut");
+    }
 
     /// Colunas de largura fixa: o início de cada célula casa entre as linhas e
     /// nenhuma linha termina com espaço.
