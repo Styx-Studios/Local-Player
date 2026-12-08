@@ -24,6 +24,9 @@ decisions that govern the app.
 - **Embedded subtitles** — text is supported (SRT/VTT/ASS from MKV and tx3g from MP4). Bitmap
   tracks (PGS/VobSub) are listed by `--probe` and ignored by the player; `wvtt` in MP4 (samples
   in boxes) is not interpreted yet.
+- **Subtitle choice** — a subtitle loaded by hand is not remembered, and once a file next to the video
+  is loaded the embedded tracks are not offered (`C` only cycles embedded tracks when there is no
+  external file). SRT/WebVTT inline style (`<i>`, `<b>`, `<font color>`) is removed, not drawn.
 - **1:1 window and dynamic chrome** — the resize measures the chrome on opening and recomputes in
   up to 3 passes (the initial window is narrow and the bars wrap, the chrome changes after the
   resize). If the chrome changes LATER (the subtitle status line, a new item in the list), the

@@ -41,13 +41,46 @@ assembly, so very large files (4K HEVC, for example) depend on hardware decoding
   to SDR with ITU-R BT.2390 (the peak comes from the file's MaxCLL or mastering metadata).
 - **Audio files:** MP3, FLAC, Opus, Vorbis, WAV, AIFF, M4A (AAC, ALAC).
 - **Audio inside video:** AAC, MP3, Opus, AC-3, E-AC-3, FLAC, Vorbis, PCM.
-- **Subtitles:** external `.srt`, `.vtt`, `.ass` and `.ssa`, found next to the video automatically
-  (`film.srt`, `film.pt-br.srt`, …); text tracks inside MKV and MP4 (`tx3g`), picked by language.
+- **Subtitles:** external `.srt`, `.vtt`, `.ass` and `.ssa`, and text tracks inside MKV and MP4; see
+  [Subtitles and audio tracks](#subtitles-and-audio-tracks).
+- **Several audio tracks** (dual audio in MKV and MP4): switch while it plays.
 - **Playlist** kept between sessions; open files or a whole folder, or drop them on the window.
 
 What is missing or partial (bitmap subtitles such as PGS, gapless playback, variable frame rate, the
 BT.2020 color gamut, advanced ASS effects, older codecs like MPEG-4 Part 2 or VC-1) is tracked in the
 [roadmap](ROADMAP.md). It plays local files only: no network streams, discs or online services.
+
+## Subtitles and audio tracks
+
+**Subtitle next to the video.** Put the subtitle file in the video's folder with the same name: `Film.mkv`
+picks up `Film.srt` by itself. A language tag between the name and the extension works too (`Film.por.srt`,
+`Film.pt-BR.srt`, `Film.en.forced.ass`). With several, the order is: the file with no tag, then the one in the
+app's language, then any other; a `forced` (signs only) file comes after a full one; `.srt` before `.vtt`
+before `.ass`/`.ssa`. A file next to the video wins over the tracks inside it.
+
+**Choosing a subtitle by hand.** Drop a subtitle file on the window while the video plays, or use
+*Load subtitle file…* in the command palette (`Ctrl+K`). It replaces the subtitle showing, for this video;
+the choice is not remembered for the next time.
+
+**Subtitles inside the file.** Text tracks of MKV (SRT, WebVTT, ASS/SSA) and MP4 (`tx3g`/`mov_text`) are read
+when there is no file next to the video. The track in the app's language plays first; `C` goes to the next one.
+`S` turns subtitles off and on, `Z`/`X` move them 0.5 s earlier or later.
+
+**What of ASS is honoured.** The text, line breaks (`\N`), the script's styles (font size, bold, italic,
+colours, outline, alignment, margins) and the `\an`, `\b`, `\i`, `\fs`, `\c` and `\r` overrides. Not honoured:
+`\pos`/`\move` positioning, fades, karaoke, animation (`\t`), rotation and scaling, drawings, embedded fonts and
+collision between lines; those tags are removed, never printed. In SRT and WebVTT, tags such as `<i>`, `<b>`
+and `<font>` (and `{\an8}` left by converters) are removed: the text shows in one plain style.
+
+**Not supported:** image subtitles (PGS from Blu-ray, VobSub from DVD) and WebVTT inside MP4 (`wvtt`); they are
+listed by `--probe` and skipped.
+
+**Audio tracks.** When a file has more than one audio track, a button with the playing track's language
+(`JPN`, `POR`, or `1/2` when the file does not say) appears next to the subtitle button; it, the `A` key and
+*Next audio track* in the palette switch to the next track without stopping. The track's language, title and
+codec show in the status line and in the button's tooltip. The language you pick is remembered: the next file
+starts on a track in that language when it has one; otherwise on the track the file marks as default, else
+the first.
 
 ## Download
 
@@ -134,6 +167,7 @@ to finish; use `cmd /c "local-player-rs --bench film.mkv"` in scripts.
 | `F`, `Esc` | full screen / leave full screen |
 | `R` / `Shift+R` | rotate 90° clockwise / counterclockwise |
 | `M` | mute |
+| `A` | next audio track (files with more than one) |
 | `S` / `C` | subtitles on/off / next embedded subtitle track |
 | `Z` / `X` | subtitle delay −0.5 s / +0.5 s |
 | `D` | statistics overlay |
