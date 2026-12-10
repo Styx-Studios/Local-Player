@@ -107,17 +107,23 @@ jobs:
       - name: Packaging dependencies
         run: |
           ok=0
-          for try in 1 2 3 4 5; do
-            sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && ok=1 && break
-            echo "apt: attempt $try failed - retrying in 20s (runner mirror blip)"
-            sleep 20
+          for try in 1 2 3; do
+            sudo timeout --kill-after=10 60 apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && ok=1 && break
+            echo "apt: attempt $try failed - the next one skips the regional mirror of the runner"
+            # apt-mirrors.txt lists the regional mirror first and archive.ubuntu.com next; a missing file changes nothing
+            sudo sed -i '/ec2\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt || true
+            sleep 10
           done
           [ "$ok" = 1 ]
           ok=0
-          for try in 1 2 3 4 5; do
-            sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y pkg-config libasound2-dev libxcb1-dev libxrandr-dev libxi-dev libxcursor-dev libxkbcommon-dev zsync && ok=1 && break
-            echo "apt: attempt $try failed - retrying in 20s (runner mirror blip)"
-            sleep 20
+          for try in 1 2 3; do
+            sudo timeout --kill-after=10 180 apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y pkg-config libasound2-dev libxcb1-dev libxrandr-dev libxi-dev libxcursor-dev libxkbcommon-dev zsync && ok=1 && break
+            echo "apt: attempt $try failed - the next one skips the regional mirror of the runner"
+            # apt-mirrors.txt lists the regional mirror first and archive.ubuntu.com next; a missing file changes nothing
+            sudo sed -i '/ec2\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt || true
+            # a killed install can leave packages half configured; a failure here shows in the next attempt
+            sudo timeout --kill-after=10 60 dpkg --configure -a || true
+            sleep 10
           done
           [ "$ok" = 1 ]
           curl --retry 3 --retry-all-errors -sSfL https://github.com/goreleaser/nfpm/releases/download/v2.48.0/nfpm_2.48.0_amd64.deb -o /tmp/nfpm.deb
