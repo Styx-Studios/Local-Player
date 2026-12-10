@@ -9,6 +9,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::Duration;
 
 use crate::dialog::{StartupPrompt, StartupPromptResponse};
+use crate::protocol::CANCELLED;
 use crate::release::Release;
 use crate::{App, Http, Paths, Platform, Stop, check_for_update, self_update};
 
@@ -52,6 +53,9 @@ pub struct Updater {
     started: bool,
     check: Option<Receiver<Checked>>,
     install: Option<(Receiver<Result<(), String>>, Release)>,
+    /// Stops the running installation: closing the card (its X, CANCEL or Esc) cancels the
+    /// download, or the restart it would schedule, instead of only hiding it.
+    stop: Arc<Stop>,
     prompt: Option<StartupPrompt>,
     restart: bool,
     /// An update is installed and waits for the app to exit; nothing starts a second one.
@@ -76,6 +80,7 @@ impl Updater {
             started: false,
             check: None,
             install: None,
+            stop: Arc::default(),
             prompt: None,
             restart: false,
             installed: false,
@@ -205,6 +210,8 @@ impl Updater {
             if let Some(outcome) = outcome {
                 let release = self.install.take().map(|(_, release)| release);
                 match outcome {
+                    // The user closed the card: the update stops there, with nothing to report.
+                    Err(e) if e == CANCELLED => log::info!("{} update cancelled", self.app.name),
                     Ok(()) => {
                         self.installed = true;
                         self.restart = true;
@@ -263,7 +270,12 @@ impl Updater {
                 Action::OpenUrl(url)
             }
             StartupPromptResponse::Later => {
-                // An installation carries on and reports through `tick`.
+                // Closing the card while an update runs cancels it: the download stops and no
+                // restart is scheduled (see `cancel_unless_scheduled`). One already scheduled
+                // carries on and reports through `tick`.
+                if self.install.is_some() {
+                    self.stop.cancel();
+                }
                 self.prompt = None;
                 Action::None
             }
@@ -279,6 +291,10 @@ impl Updater {
     }
 
     fn start_install(&mut self, ctx: &egui::Context) {
+        // Each update gets its own stop: a cancelled one must not cancel the next.
+        if self.install.is_none() {
+            self.stop = Arc::default();
+        }
         let Some(prompt) = &mut self.prompt else { return };
         if self.installed {
             prompt.status_message = Some(format!("The update is installed. Close {} to finish; it restarts by itself.", self.app.name));
@@ -294,9 +310,9 @@ impl Updater {
         prompt.status_message = None;
         let (tx, rx) = channel();
         let (app, version, ctx, release) = (self.app, self.version.clone(), ctx.clone(), prompt.release.clone());
-        let worker_release = release.clone();
+        let (worker_release, stop) = (release.clone(), Arc::clone(&self.stop));
         let spawned = std::thread::Builder::new().name("self-update".into()).spawn(move || {
-            let run = || install(app, &installed, worker_release, &version);
+            let run = || install(app, &installed, worker_release, &version, &stop);
             let outcome =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| Err("the update failed unexpectedly".into()));
             let _ = tx.send(outcome);
@@ -312,7 +328,8 @@ impl Updater {
     }
 }
 
-fn install(app: &'static App, installed: &self_update::Install, mut release: Release, version: &str) -> Result<(), String> {
+fn install(app: &'static App, installed: &self_update::Install, mut release: Release, version: &str, stop: &Stop) -> Result<(), String> {
+    stop.check()?;
     let http = Http::new(&format!("{}/Update", app.name)).map_err(|e| format!("could not initialize HTTP: {e}"))?;
     if release.assets.is_empty()
         && let Some(full) = check_for_update(app, &http, version).map_err(|e| format!("could not fetch release assets: {e}"))?
@@ -321,7 +338,13 @@ fn install(app: &'static App, installed: &self_update::Install, mut release: Rel
     }
     let paths = Paths::for_app(app).map_err(|e| format!("could not find paths: {e}"))?;
     let platform = Platform::current().ok_or("unsupported platform for self update")?;
-    self_update::update(app, installed, &release, platform, &http, &paths, &Stop::default(), &mut |_| {}, &|| Ok(()), Some(version))
+    self_update::update(app, installed, &release, platform, &http, &paths, stop, &mut |_| {}, &|| cancel_unless_scheduled(stop), Some(version))
+}
+
+/// The last moment the user can still call the update off: after the download, before the
+/// restart is scheduled. A cancelled update stops here; one scheduled already can't be undone.
+fn cancel_unless_scheduled(stop: &Stop) -> Result<(), String> {
+    stop.check()
 }
 
 #[cfg(test)]
@@ -542,6 +565,67 @@ mod tests {
         assert_eq!(frame(&mut u, &ctx, false), Action::None, "unsaved work holds the close back");
         assert_eq!(frame(&mut u, &ctx, true), Action::Close);
         assert_eq!(frame(&mut u, &ctx, true), Action::None);
+    }
+
+    /// A frame in which the user presses Esc, which closes the card like its X and CANCEL.
+    fn frame_with_escape(u: &mut Updater, ctx: &egui::Context) -> Action {
+        let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let input = egui::RawInput { events: vec![escape], ..Default::default() };
+        let mut action = Action::None;
+        ctx.run_ui(input, |ui| action = u.show_if(ui.ctx(), true)).textures_delta.clear();
+        action
+    }
+
+    /// An update the user started, still downloading, with its card open.
+    fn installing(u: &mut Updater) -> std::sync::mpsc::Sender<Result<(), String>> {
+        u.offer(newer());
+        if let Some(prompt) = &mut u.prompt {
+            prompt.is_installing = true;
+        }
+        let (tx, rx) = channel();
+        u.install = Some((rx, newer()));
+        tx
+    }
+
+    #[test]
+    fn closing_the_card_while_an_update_downloads_cancels_it() {
+        let ctx = egui::Context::default();
+        let mut u = updater(Ok(None));
+        let tx = installing(&mut u);
+        assert_eq!(frame_with_escape(&mut u, &ctx), Action::None);
+        assert!(!u.prompt_open());
+        assert_eq!(u.stop.check(), Err(CANCELLED.to_string()), "closing the card must stop the update, not only hide it");
+        // The worker reaches the point where it would schedule the restart, and stops there.
+        assert!(tx.send(cancel_unless_scheduled(&u.stop)).is_ok());
+        u.tick(&ctx);
+        assert!(u.install.is_none());
+        assert!(!u.prompt_open(), "a cancelled update does not bring the card back");
+        assert_eq!(frame(&mut u, &ctx, true), Action::None, "a cancelled update never closes the app");
+        assert_eq!(frame(&mut u, &ctx, true), Action::None);
+    }
+
+    #[test]
+    fn closing_the_card_before_any_update_cancels_nothing() {
+        let ctx = egui::Context::default();
+        let mut u = updater(Ok(None));
+        u.offer(newer());
+        assert_eq!(frame_with_escape(&mut u, &ctx), Action::None);
+        assert_eq!(u.stop.check(), Ok(()));
+    }
+
+    #[test]
+    fn a_new_update_after_a_cancelled_one_is_not_born_cancelled() {
+        let ctx = egui::Context::default();
+        let mut u = updater(Ok(None));
+        let tx = installing(&mut u);
+        frame_with_escape(&mut u, &ctx);
+        assert!(tx.send(Err(CANCELLED.into())).is_ok());
+        u.tick(&ctx);
+        u.offer(newer());
+        // `start_install` gives each update its own stop; in a test it ends at "can't update this
+        // copy" (a development build), after the reset.
+        u.start_install(&ctx);
+        assert_eq!(u.stop.check(), Ok(()));
     }
 
     #[test]

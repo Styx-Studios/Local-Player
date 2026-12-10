@@ -15,7 +15,8 @@ pub enum StartupPromptResponse {
     UpdateAndRestart,
     /// User chose to download manually via browser.
     Download,
-    /// User dismissed the dialog for now.
+    /// User dismissed the dialog for now (LATER, the X or Esc). While an update installs it
+    /// cancels that update (CANCEL, the X or Esc).
     Later,
 }
 
@@ -139,10 +140,12 @@ impl StartupPrompt {
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if self.is_installing {
-                                    let dismiss_btn = egui::Button::new(RichText::new("DISMISS").size(10.5).monospace().color(text_muted))
+                                    // Cancels the update, like the X: hiding the card while the
+                                    // update went on would close the app later, unasked.
+                                    let cancel_btn = egui::Button::new(RichText::new("CANCEL").size(10.5).monospace().color(text_muted))
                                         .corner_radius(egui::CornerRadius::ZERO)
                                         .min_size(Vec2::new(72.0, 26.0));
-                                    if ui.add(dismiss_btn).clicked() {
+                                    if ui.add(cancel_btn).clicked() {
                                         response = StartupPromptResponse::Later;
                                     }
                                 } else {
@@ -436,7 +439,7 @@ impl CheckResultDialog {
     }
 }
 
-/// Backgrounds of an unfilled button (LATER, DISMISS) when hovered and when pressed: a step from
+/// Backgrounds of an unfilled button (LATER, CANCEL) when hovered and when pressed: a step from
 /// the card, so its text keeps the contrast it has at rest.
 fn button_states(is_dark: bool) -> (Color32, Color32) {
     if is_dark {
@@ -988,7 +991,7 @@ mod tests {
     }
 
     #[test]
-    fn installing_prompt_paints_status_and_dismiss() {
+    fn installing_prompt_paints_status_and_cancel() {
         let ctx = dark_context();
         let mut prompt = prompt_for(true);
         prompt.is_installing = true;
@@ -1000,7 +1003,7 @@ mod tests {
         assert_eq!(response, StartupPromptResponse::Pending);
         assert!(prompt.open);
         let painted = painted_text(&output);
-        for expected in ["PhotoCraft", "Downloading and installing update…", "Couldn't reach GitHub", "DISMISS", "What's new"] {
+        for expected in ["PhotoCraft", "Downloading and installing update…", "Couldn't reach GitHub", "CANCEL", "What's new"] {
             assert!(painted.contains(expected), "missing {expected:?} in painted text {painted:?}");
         }
         for absent in ["LATER", "DOWNLOAD", "UPDATE AND RESTART"] {
