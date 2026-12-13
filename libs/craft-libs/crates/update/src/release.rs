@@ -189,7 +189,7 @@ fn download_suffix_ok(rest: &str) -> bool {
     }
     let mut parts = rest.split('/');
     let (Some(tag), Some(name), None) = (parts.next(), parts.next(), parts.next()) else { return false };
-    !tag.is_empty() && tag != "." && tag != ".." && tag.len() <= 64 && !tag.contains('\\') && valid_file_name(name)
+    !tag.is_empty() && tag != "." && tag != ".." && tag.len() <= 64 && !tag.contains('\\') && valid_asset_name(name)
 }
 
 /// Any `.` or `..` path segment that could climb out of the repository.
@@ -245,7 +245,7 @@ fn release_from_value(v: &serde_json::Value, repo: &str) -> Result<Release, Stri
         .map(|list| {
             list.iter()
                 .filter_map(|a| {
-                    let name = a["name"].as_str().filter(|n| valid_file_name(n))?.to_string();
+                    let name = a["name"].as_str().filter(|n| valid_asset_name(n))?.to_string();
                     let url = a["browser_download_url"].as_str().filter(|u| download_url_of(u, repo))?.to_string();
                     let sha256 = a["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).filter(|h| is_hex64(h)).map(str::to_ascii_lowercase);
                     Some(Asset { name, size: a["size"].as_u64().unwrap_or(0), url, sha256 })
@@ -286,6 +286,14 @@ pub fn release_from_sums(repo: &str, tag: &str, sums: &[(String, String)]) -> Re
     }
 }
 
+/// Where a renamed repository's `releases/latest` sends: the same page under one of `repo`'s
+/// names (GitHub answers `301` to the new name's `releases/latest`), to be asked once more.
+/// `None` for anything else, `asked` itself included.
+pub fn latest_hop(location: &str, repo: &str, asked: &str) -> Option<String> {
+    let known = repo_aliases(repo).into_iter().any(|r| location == format!("https://github.com/{r}/releases/latest"));
+    (known && location != asked).then(|| location.to_string())
+}
+
 /// The tag in a `https://github.com/<repo>/releases/tag/<tag>` redirect target.
 pub fn tag_from_redirect(location: &str, repo: &str) -> Option<String> {
     let rest = repo_aliases(repo).into_iter().find_map(|r| location.strip_prefix(&format!("https://github.com/{r}/releases/tag/")))?;
@@ -297,11 +305,13 @@ pub fn tag_from_redirect(location: &str, repo: &str) -> Option<String> {
 /// release downloads are flat, so only the last part names the asset, and a path that climbs
 /// (`..`) or starts at the root is skipped.
 pub fn parse_sha256sums(text: &str) -> Vec<(String, String)> {
-    text.lines()
+    // A file saved by an editor on Windows may start with a byte order mark.
+    text.trim_start_matches('\u{feff}')
+        .lines()
         .filter_map(|line| {
             let (hash, rest) = line.trim().split_once(char::is_whitespace)?;
             let name = sums_asset_name(rest.trim_start().trim_start_matches('*'))?;
-            (is_hex64(hash) && valid_file_name(name)).then(|| (hash.to_ascii_lowercase(), name.to_string()))
+            (is_hex64(hash) && valid_asset_name(name)).then(|| (hash.to_ascii_lowercase(), name.to_string()))
         })
         .collect()
 }
@@ -315,6 +325,13 @@ fn sums_asset_name(path: &str) -> Option<&str> {
         parts.remove(0);
     }
     parts.iter().all(|dir| valid_file_name(dir)).then_some(name)
+}
+
+/// A release file's name: a [`valid_file_name`] made only of ASCII letters, digits and `._+-`
+/// (what the suite's release jobs publish). It is used in download URLs, as a file name, and by
+/// root's install script, so nothing in it may need quoting or decoding.
+pub fn valid_asset_name(name: &str) -> bool {
+    valid_file_name(name) && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
 }
 
 /// A bare file name we'd be willing to save: no paths, no control characters.
@@ -499,6 +516,25 @@ mod tests {
     }
 
     #[test]
+    fn checksums_with_a_byte_order_mark_are_read() {
+        let sums = parse_sha256sums(&format!("\u{feff}{HASH}  app-1.0.0-windows-x64.msi\r\n{HASH}  app.deb\n"));
+        assert_eq!(sums, [(HASH.to_string(), "app-1.0.0-windows-x64.msi".to_string()), (HASH.to_string(), "app.deb".to_string())]);
+    }
+
+    #[test]
+    fn asset_names_are_plain_ascii() {
+        for good in ["localagenda-0.12.10-linux-x86_64.AppImage", "localagenda_0.1+b2.deb", "a.b-c_d+e"] {
+            assert!(valid_asset_name(good), "{good:?}");
+        }
+        for bad in ["a b.msi", "a'b.deb", "a$b", "café.zip", "a;b", "a%2fb", "a=b", "..", ".hidden", "a/b", ""] {
+            assert!(!valid_asset_name(bad), "{bad:?}");
+        }
+        let sums = parse_sha256sums(&format!("{HASH}  ok.msi\n{HASH}  not ok.msi\n{HASH}  $(x).deb\n"));
+        assert_eq!(sums, [(HASH.to_string(), "ok.msi".to_string())]);
+        assert!(!download_url_of(&format!("https://github.com/{REPO}/releases/download/v1/a%20b.msi"), REPO));
+    }
+
+    #[test]
     fn file_names_cannot_escape() {
         for bad in ["", "..", "a/b", "a\\b", ".hidden", "c:x", "x\u{0}"] {
             assert!(!valid_file_name(bad), "{bad:?}");
@@ -585,6 +621,27 @@ mod tests {
             assert_eq!(tag_from_redirect("https://github.com/Styx-Studios/Local-Writer/releases/tag/v1.0.0", queried).as_deref(), Some("v1.0.0"));
             assert_eq!(tag_from_redirect("https://github.com/Anon5T4R/local-office/releases/tag/v1.0.0", queried).as_deref(), Some("v1.0.0"));
             assert_eq!(tag_from_redirect("https://github.com/Anon5T4R/Local-Other/releases/tag/v1.0.0", queried), None);
+        }
+        // What GitHub really answers under the old name: a 301 to the new name's `releases/latest`,
+        // which is asked once more; nothing else is a hop.
+        assert_eq!(
+            latest_hop(
+                "https://github.com/Styx-Studios/Local-Writer/releases/latest",
+                OLD,
+                "https://github.com/Anon5T4R/local-office/releases/latest"
+            )
+            .as_deref(),
+            Some("https://github.com/Styx-Studios/Local-Writer/releases/latest")
+        );
+        let asked = "https://github.com/Styx-Studios/Local-Writer/releases/latest";
+        assert_eq!(latest_hop(asked, NEW, asked), None, "the same page is no hop");
+        for elsewhere in [
+            "https://github.com/Anon5T4R/Local-Other/releases/latest",
+            "https://evil.example/Styx-Studios/Local-Writer/releases/latest",
+            "http://github.com/Styx-Studios/Local-Writer/releases/latest",
+            "https://github.com/Styx-Studios/Local-Writer/releases/latest?x=1",
+        ] {
+            assert_eq!(latest_hop(elsewhere, OLD, "https://github.com/Anon5T4R/local-office/releases/latest"), None, "{elsewhere}");
         }
         // Queried under the old name, the sums release lists old-name URLs, which are accepted.
         let sums = [(HASH.to_string(), "localwriter-1.0.0-windows-x64.msi".to_string())];

@@ -115,15 +115,41 @@ pub fn spawn_detached(mut cmd: Command) -> Result<(), String> {
     Ok(())
 }
 
-/// Waits up to `timeout` for the process `pid` to exit, and says whether it has. A process that
-/// can't be opened, because it's gone or never was, counts as exited.
+/// What [`wait_for_exit`] found out about a process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// It has exited (or never was).
+    Exited,
+    /// It was still running when the wait ended.
+    Running,
+    /// It couldn't be watched (access denied, or another error): whether it runs is unknown, so
+    /// nothing that needs it gone may go ahead.
+    Unknown(String),
+}
+
+/// Waits up to `timeout` for the process `pid` to exit, and says whether it has.
 #[cfg(windows)]
-pub fn wait_for_exit(pid: u32, timeout: Duration) -> bool {
+pub fn wait_for_exit(pid: u32, timeout: Duration) -> Exit {
     use winsafe::{HPROCESS, co};
-    let Ok(process) = HPROCESS::OpenProcess(co::PROCESS::SYNCHRONIZE, false, pid) else { return true };
+    let process = match HPROCESS::OpenProcess(co::PROCESS::SYNCHRONIZE, false, pid) {
+        Ok(process) => process,
+        Err(e) => return open_failure(e),
+    };
     // u32::MAX would mean INFINITE.
     let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
-    process.WaitForSingleObject(Some(ms)).is_ok_and(|w| w == co::WAIT::OBJECT_0)
+    match process.WaitForSingleObject(Some(ms)) {
+        Ok(co::WAIT::OBJECT_0) => Exit::Exited,
+        Ok(co::WAIT::TIMEOUT) => Exit::Running,
+        Ok(other) => Exit::Unknown(format!("the wait ended with {other:?}")),
+        Err(e) => Exit::Unknown(e.to_string()),
+    }
+}
+
+/// What a failed `OpenProcess` says. Only `ERROR_INVALID_PARAMETER` means there is no such
+/// process; access denied, or any other error, means it may still run.
+#[cfg(windows)]
+fn open_failure(error: winsafe::co::ERROR) -> Exit {
+    if error == winsafe::co::ERROR::INVALID_PARAMETER { Exit::Exited } else { Exit::Unknown(error.to_string()) }
 }
 
 /// Whether this process is running inside a Flatpak container sandbox.
@@ -327,14 +353,34 @@ pub fn is_running(path: &Path) -> bool {
 }
 
 fn windows_system_program(relative: &str) -> Result<PathBuf, String> {
-    let root = std::env::var_os("SystemRoot")
-        .filter(|root| !root.is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| "Windows didn't provide its system folder".to_string())?;
-    if !root.is_absolute() {
-        return Err("Windows provided a non-absolute system folder".into());
-    }
-    Ok(root.join(relative))
+    Ok(windows_folder().join(relative))
+}
+
+/// Windows' own folder (`C:\Windows`), where its programs (`System32\msiexec.exe` and the rest)
+/// are started from: never a name looked up on the `PATH`.
+#[cfg(windows)]
+pub fn windows_folder() -> PathBuf {
+    let system = winsafe::GetSystemDirectory().ok().map(PathBuf::from);
+    windows_folder_from(system, std::env::var_os("SystemRoot"))
+}
+
+/// Windows' own folder on other systems: the fallback, for code that is only built there.
+#[cfg(not(windows))]
+pub fn windows_folder() -> PathBuf {
+    windows_folder_from(None, None)
+}
+
+/// [`windows_folder`] from what the kernel says (`GetSystemDirectoryW`, the `System32` folder,
+/// which no variable can change) and the `SystemRoot` variable. The kernel's answer comes first;
+/// `SystemRoot` only when it is an absolute path (a relative one would be read from the current
+/// folder); `C:\Windows` when neither will do.
+fn windows_folder_from(system32: Option<PathBuf>, system_root: Option<std::ffi::OsString>) -> PathBuf {
+    let absolute = |p: &PathBuf| p.is_absolute();
+    system32
+        .filter(absolute)
+        .and_then(|dir| dir.parent().map(Path::to_path_buf))
+        .or_else(|| system_root.map(PathBuf::from).filter(absolute))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
 }
 
 /// Quote the path's metacharacters for pgrep's extended regular expression.
@@ -414,9 +460,19 @@ mod run_tests {
     #[test]
     fn waiting_for_a_process_ends_when_it_exits() {
         let mut child = Command::new("ping").args(["-n", "3", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
-        assert!(!wait_for_exit(child.id(), Duration::from_millis(200)), "it's still running");
-        assert!(wait_for_exit(child.id(), Duration::from_secs(30)), "it has exited");
+        assert_eq!(wait_for_exit(child.id(), Duration::from_millis(200)), Exit::Running, "it's still running");
+        assert_eq!(wait_for_exit(child.id(), Duration::from_secs(30)), Exit::Exited, "it has exited");
         child.wait().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_process_that_cannot_be_opened_is_gone_only_when_windows_says_so() {
+        use winsafe::co::ERROR;
+        assert_eq!(open_failure(ERROR::INVALID_PARAMETER), Exit::Exited);
+        for denied in [ERROR::ACCESS_DENIED, ERROR::NOT_ENOUGH_MEMORY] {
+            assert!(matches!(open_failure(denied), Exit::Unknown(_)), "{denied:?} doesn't mean the process is gone");
+        }
     }
 
     #[test]
@@ -468,8 +524,24 @@ mod explorer_tests {
     #[test]
     fn system_helpers_use_absolute_system_paths() {
         let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
-        assert_eq!(windows_system_program("explorer.exe").unwrap(), root.join("explorer.exe"));
-        assert_eq!(windows_system_program(r"System32\tasklist.exe").unwrap(), root.join(r"System32\tasklist.exe"));
+        assert!(windows_folder().is_absolute());
+        assert_eq!(windows_folder().to_string_lossy().to_lowercase(), root.to_string_lossy().to_lowercase());
+        assert_eq!(windows_system_program("explorer.exe").unwrap(), windows_folder().join("explorer.exe"));
+        assert_eq!(windows_system_program(r"System32\tasklist.exe").unwrap(), windows_folder().join(r"System32\tasklist.exe"));
+    }
+
+    /// The kernel's answer first; `SystemRoot` only as an absolute path; else `C:\Windows`.
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_folder_never_comes_from_a_relative_or_overridden_variable() {
+        let kernel = Some(PathBuf::from(r"D:\Win\system32"));
+        assert_eq!(windows_folder_from(kernel.clone(), Some(r"C:\Elsewhere".into())), PathBuf::from(r"D:\Win"));
+        assert_eq!(windows_folder_from(kernel, None), PathBuf::from(r"D:\Win"));
+        assert_eq!(windows_folder_from(None, Some(r"E:\Windows".into())), PathBuf::from(r"E:\Windows"));
+        for relative in ["Windows", r"..\x", ""] {
+            assert_eq!(windows_folder_from(None, Some(relative.into())), PathBuf::from(r"C:\Windows"), "{relative:?}");
+        }
+        assert_eq!(windows_folder_from(None, None), PathBuf::from(r"C:\Windows"));
     }
 
     #[test]

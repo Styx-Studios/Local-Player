@@ -138,17 +138,12 @@ fn parse_contexts(output: &str) -> Result<MsiScope, ProbeError> {
 /// account and the machine. Runs PowerShell with a 10 second limit.
 #[cfg(windows)]
 pub fn probe(product_code: &str) -> Result<MsiScope, ProbeError> {
-    use std::path::PathBuf;
     use std::time::Duration;
 
     if !valid_product_code(product_code) {
         return Err(ProbeError::Unknown);
     }
-    let root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .filter(|root| root.is_absolute())
-        .ok_or_else(|| ProbeError::Unavailable("SystemRoot is not set to an absolute path".into()))?;
-    let powershell = root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let powershell = crate::process::windows_folder().join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     // Only a validated GUID is interpolated. ProductsEx reads registration for the current
     // account and the machine, never another account and never Win32_Product (which repairs).
     let script = format!("$code='{product_code}';\n{}", include_str!("msi_context.ps1"));

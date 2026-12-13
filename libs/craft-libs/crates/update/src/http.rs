@@ -274,11 +274,8 @@ impl Http {
     /// Where `url` redirects to, without following it.
     pub fn redirect_target(&self, url: &str) -> Result<Option<String>, String> {
         let resp = self.request(|a| a.no_redirect.head(url).call()).map_err(|e| format!("couldn't reach {} ({e})", host(url)))?;
-        match resp.status().as_u16() {
-            300..=399 => Ok(resp.headers().get("location").and_then(|v| v.to_str().ok()).map(str::to_string)),
-            404 => Ok(None),
-            s => Err(format!("{} answered HTTP {s}", host(url))),
-        }
+        let location = resp.headers().get("location").and_then(|v| v.to_str().ok()).map(str::to_string);
+        redirect_answer(resp.status().as_u16(), location, host(url))
     }
 
     /// Downloads `url` to `dest`, checking it against the supplied SHA-256 checksum (and always
@@ -416,7 +413,7 @@ impl Http {
         {
             return Err(AttemptError::Fatal(format!("unexpected Content-Encoding '{enc}' on binary artifact download")));
         }
-        let limit = if total > 0 { total } else { MAX_DOWNLOAD };
+        let limit = body_limit(total).map_err(AttemptError::Fatal)?;
         let appends = status == 206 && start == have;
         if appends && have > limit {
             return Err(AttemptError::Fatal(format!("the download exceeds the permitted size of {limit} bytes")));
@@ -468,8 +465,31 @@ impl Http {
 const MAX_FRUITLESS_ATTEMPTS: u32 = 8;
 /// The longest one request may spend receiving; the next request resumes.
 const ATTEMPT_BODY_TIME: Duration = Duration::from_secs(5 * 60);
-/// Backstop when the server doesn't say how big the file is.
-const MAX_DOWNLOAD: u64 = 16 << 30;
+/// The largest file downloaded: the size a release lists (or the server announces) above it is
+/// refused, and an unannounced body stops there. The suite's largest asset is a few hundred MB.
+const MAX_DOWNLOAD: u64 = 2 << 30;
+
+/// How many bytes a download of announced size `total` (0: unknown) may read.
+fn body_limit(total: u64) -> Result<u64, String> {
+    match total {
+        0 => Ok(MAX_DOWNLOAD),
+        t if t > MAX_DOWNLOAD => Err(format!("the file is larger than the {MAX_DOWNLOAD} bytes an update may be")),
+        t => Ok(t),
+    }
+}
+
+/// What a `HEAD` without following redirects says: a redirect's `Location` (one without it is an
+/// error, not "nothing there"), `None` for a 404, an error otherwise.
+fn redirect_answer(status: u16, location: Option<String>, host: &str) -> Result<Option<String>, String> {
+    match status {
+        300..=399 => match location.filter(|l| !l.is_empty()) {
+            Some(location) => Ok(Some(location)),
+            None => Err(format!("{host} redirected without saying where")),
+        },
+        404 => Ok(None),
+        s => Err(format!("{host} answered HTTP {s}")),
+    }
+}
 
 /// What a download reports as it goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -693,6 +713,23 @@ fn read_bytes_capped(resp: &mut ureq::http::Response<ureq::Body>, max: usize) ->
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn a_download_is_capped_at_a_realistic_size() {
+        assert_eq!(super::body_limit(1234), Ok(1234));
+        assert_eq!(super::body_limit(0), Ok(2 << 30), "an unannounced size stops at 2 GiB");
+        let error = super::body_limit(3 << 30).unwrap_err();
+        assert!(error.contains("larger than"), "{error}");
+    }
+
+    #[test]
+    fn a_redirect_without_a_location_is_an_error() {
+        assert_eq!(super::redirect_answer(302, Some("https://github.com/x".into()), "github.com"), Ok(Some("https://github.com/x".into())));
+        assert_eq!(super::redirect_answer(404, None, "github.com"), Ok(None));
+        assert!(super::redirect_answer(302, None, "github.com").is_err());
+        assert!(super::redirect_answer(301, Some(String::new()), "github.com").is_err());
+        assert!(super::redirect_answer(200, None, "github.com").is_err());
+    }
+
     use super::*;
 
     const DAYS_30: Duration = Duration::from_secs(30 * 86_400);

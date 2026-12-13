@@ -51,7 +51,8 @@ pub struct Updater {
     /// The check running (or queued behind it) was asked for by the user.
     requested: bool,
     started: bool,
-    check: Option<Receiver<Checked>>,
+    /// The check's answer, and whether the system already holds the release it offers.
+    check: Option<Receiver<(Checked, bool)>>,
     install: Option<(Receiver<Result<(), String>>, Release)>,
     /// Stops the running installation: closing the card (its X, CANCEL or Esc) cancels the
     /// download, or the restart it would schedule, instead of only hiding it.
@@ -60,6 +61,43 @@ pub struct Updater {
     restart: bool,
     /// An update is installed and waits for the app to exit; nothing starts a second one.
     installed: bool,
+    /// Where the restart helper leaves a failed update's error; `None`: the app's own folders.
+    paths: Option<Paths>,
+    /// The error the last update left (read at start), until the prompt shows it.
+    failure: Option<String>,
+    /// When the pending update ([`self_update::pending_until`]) was last looked at.
+    pending_checked: Option<std::time::Instant>,
+    /// The window lock ([`self_update::hold_window_lock`]), held while this window lives: the
+    /// restart helper tells an open window from a background process of the same program by it.
+    window_lock: Option<std::fs::File>,
+    lock_tried: bool,
+    /// The waiting update's time, as last read: when its file goes, whether its time was up.
+    pending_deadline: Option<i64>,
+    /// The waiting update was scheduled by another window of the app: this one only shows it.
+    observing: bool,
+}
+
+/// What the card says while an installed update waits for the app to close. On Windows nothing is
+/// installed yet: the helper runs the installer once the app has closed.
+fn waiting_text(app: &str) -> String {
+    if cfg!(windows) {
+        format!("The update will be installed when you close {app}; it reopens by itself. Call it off to keep this version.")
+    } else {
+        format!("The update is installed. Close {app} to finish; it restarts by itself.")
+    }
+}
+
+/// A recorded error as the card shows it: its first line, cut to about 300 characters (the full
+/// text is in the log).
+fn card_line(error: &str) -> String {
+    let line = error.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    sentence(&crate::release::truncate(line, 300))
+}
+
+/// An error as the card shows it: a sentence, its first letter a capital.
+fn sentence(error: &str) -> String {
+    let mut chars = error.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
 impl Updater {
@@ -84,7 +122,43 @@ impl Updater {
             prompt: None,
             restart: false,
             installed: false,
+            paths: None,
+            failure: None,
+            pending_checked: None,
+            window_lock: None,
+            lock_tried: false,
+            pending_deadline: None,
+            observing: false,
         }
+    }
+
+    /// Reads a failed update's error from `paths` instead of the app's own folders (tests).
+    pub fn with_paths(mut self, paths: Paths) -> Self {
+        self.paths = Some(paths);
+        self
+    }
+
+    /// Why the last update didn't finish, when it didn't: read once, by the check at start. The
+    /// startup prompt shows it when it offers the update again; an app may show it otherwise.
+    pub fn last_failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+
+    /// The app's folders for the helper's files; a test without its own never touches the real ones.
+    fn own_paths(&self) -> Option<Paths> {
+        match &self.paths {
+            Some(paths) => Some(paths.clone()),
+            None if self.source.is_none() => Paths::for_app(self.app).ok(),
+            None => None,
+        }
+    }
+
+    /// The error the restart helper left, taken so it's told once.
+    fn take_failure(&self) -> Option<String> {
+        let paths = self.own_paths()?;
+        let failure = self_update::take_failure(&paths)?;
+        log::warn!("{}: the last update didn't finish: {failure}", self.app.name);
+        Some(failure)
     }
 
     /// Replaces the network with `source` (tests).
@@ -102,6 +176,12 @@ impl Updater {
     /// The check at start, once. Later calls do nothing.
     pub fn check_at_start(&mut self, ctx: &egui::Context) {
         if !std::mem::replace(&mut self.started, true) {
+            // First: an orphaned waiting update is called off before the rest reads it.
+            self.hold_window_lock();
+            self.failure = self.take_failure();
+            if let Some(paths) = self.own_paths() {
+                self_update::clean_helper(&paths);
+            }
             self.begin(ctx, false);
         }
     }
@@ -149,6 +229,7 @@ impl Updater {
         }
         let (tx, rx) = channel();
         let (source, app, version, ctx) = (self.source.clone(), self.app, self.version.clone(), ctx.clone());
+        let real = source.is_none();
         let spawned = std::thread::Builder::new().name("update-check".into()).spawn(move || {
             let ask = || match source {
                 Some(ask) => ask(),
@@ -156,22 +237,40 @@ impl Updater {
             };
             let answer =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(ask)).unwrap_or_else(|_| Err("the update check failed unexpectedly".into()));
-            let _ = tx.send(answer);
+            // Asked here, off the UI thread: the package manager answers it.
+            let held = real && matches!(&answer, Ok(Some(release)) if self_update::held_by_system(app, release));
+            let _ = tx.send((answer, held));
             ctx.request_repaint();
         });
         match spawned {
             Ok(_) => self.check = Some(rx),
-            Err(e) => self.finish_check(Err(format!("couldn't start the update check ({e})"))),
+            Err(e) => self.finish_check(Err(format!("couldn't start the update check ({e})")), false),
         }
     }
 
-    fn finish_check(&mut self, answer: Checked) {
+    /// `held`: the system already holds the release offered (Linux packages), which then only
+    /// needs a restart.
+    fn finish_check(&mut self, answer: Checked, held: bool) {
         let requested = std::mem::take(&mut self.requested);
         match answer {
             Ok(Some(release)) => {
                 self.status = Status::Idle;
-                if self.prompt.is_none() && self.install.is_none() && !self.installed {
-                    self.prompt = Some(StartupPrompt::new(self.app, release, self.version.clone()));
+                log::info!("{}: {} is available (running {})", self.app.name, release.version_label(), self.version);
+                if self.prompt.is_none() && self.install.is_none() && !self.installed && self.waiting_elsewhere() {
+                    // Another copy of the app scheduled this update: it installs once that copy closes.
+                    let mut prompt = StartupPrompt::new(self.app, release, self.version.clone());
+                    prompt.status_message =
+                        Some(format!("An update is waiting for {0} to close. Calling it off here calls it off for every {0} window.", self.app.name));
+                    prompt.waiting = true;
+                    self.installed = true;
+                    self.observing = true;
+                    self.prompt = Some(prompt);
+                } else if self.prompt.is_none() && self.install.is_none() && !self.installed {
+                    let mut prompt = StartupPrompt::new(self.app, release, self.version.clone());
+                    // Offered again because the last try failed: say why, once.
+                    prompt.status_message = self.failure.take().map(|e| format!("The last update didn't finish: {}", card_line(&e)));
+                    prompt.restart_only = held;
+                    self.prompt = Some(prompt);
                 }
             }
             Ok(None) => self.status = if requested { Status::UpToDate } else { Status::Idle },
@@ -185,16 +284,18 @@ impl Updater {
     /// Picks up a finished check or installation. Call once per frame, before [`Self::show`]. It
     /// keeps the UI awake while either is running.
     pub fn tick(&mut self, ctx: &egui::Context) {
+        self.hold_window_lock();
+        self.watch_pending(ctx);
         if let Some(rx) = &self.check {
             match rx.try_recv() {
-                Ok(answer) => {
+                Ok((answer, held)) => {
                     self.check = None;
-                    self.finish_check(answer);
+                    self.finish_check(answer, held);
                 }
                 Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
                 Err(TryRecvError::Disconnected) => {
                     self.check = None;
-                    self.finish_check(Err("the update check stopped unexpectedly".into()));
+                    self.finish_check(Err("the update check stopped unexpectedly".into()), false);
                 }
             }
         }
@@ -213,12 +314,13 @@ impl Updater {
                     // The user closed the card: the update stops there, with nothing to report.
                     Err(e) if e == CANCELLED => log::info!("{} update cancelled", self.app.name),
                     Ok(()) => {
+                        log::info!("{}: the update is scheduled; it finishes when the app closes", self.app.name);
                         self.installed = true;
                         self.restart = true;
                         if let Some(prompt) = &mut self.prompt {
                             prompt.is_installing = false;
-                            prompt.status_message =
-                                Some(format!("The update is installed. Close {} to finish; it restarts by itself.", self.app.name));
+                            prompt.status_message = Some(waiting_text(self.app.name));
+                            prompt.waiting = true;
                         }
                     }
                     Err(e) => {
@@ -234,7 +336,7 @@ impl Updater {
                             // A copy it cannot tell apart can only be updated by its own installer:
                             // the prompt keeps the reason and stops offering the restart.
                             prompt.download_only |= crate::msi_copy::is_ambiguity(&e);
-                            prompt.status_message = Some(e);
+                            prompt.status_message = Some(sentence(&e));
                         }
                     }
                 }
@@ -277,7 +379,114 @@ impl Updater {
                     self.stop.cancel();
                 }
                 self.prompt = None;
+                self.call_off_waiting();
                 Action::None
+            }
+        }
+    }
+
+    /// Whether an update scheduled by another copy of the app waits for it to close.
+    fn waiting_elsewhere(&self) -> bool {
+        self.own_paths().is_some_and(|paths| self_update::pending_until(&paths).is_some())
+    }
+
+    /// Takes the window lock once, on the first frame.
+    fn hold_window_lock(&mut self) {
+        if std::mem::replace(&mut self.lock_tried, true) {
+            return;
+        }
+        if let Some(paths) = self.own_paths() {
+            // An update waiting while no window holds the lock waits for nothing (its app crashed
+            // or was killed, or its helper is gone): it's called off before this window counts.
+            if self_update::pending_until(&paths).is_some() && self_update::window_open(&paths) == Some(false) {
+                log::info!("{}: a waiting update with no window open was called off", self.app.name);
+                self_update::cancel_pending(&paths);
+            }
+            self.window_lock = self_update::hold_window_lock(&paths);
+        }
+    }
+
+    /// Calls off the update that waits for the app to close, as the strip's CALL OFF does: for an
+    /// app's own command or menu item (the keyboard's way to it). False when none waits.
+    pub fn call_off(&mut self) -> bool {
+        // Elsewhere a called-off update stays installed: what's left to call off is the waiting file.
+        let waits = match self.own_paths() {
+            Some(paths) => self_update::pending_until(&paths).is_some(),
+            None => self.restart || self.observing,
+        };
+        if !self.installed || self.install.is_some() || !waits {
+            return false;
+        }
+        self.prompt = None;
+        self.call_off_waiting();
+        true
+    }
+
+    /// Closing the card while an installed update waits for the app to close calls it off: the
+    /// helper starts nothing. On Windows the update wasn't installed yet, so it can be tried again.
+    fn call_off_waiting(&mut self) {
+        if !self.installed {
+            return;
+        }
+        if let Some(paths) = self.own_paths() {
+            self_update::cancel_pending(&paths);
+        }
+        log::info!("{}: the waiting update was called off", self.app.name);
+        self.restart = false;
+        // Elsewhere the update is already in place: only the restart is called off.
+        if cfg!(windows) {
+            self.installed = false;
+        }
+    }
+
+    /// While an installed update waits for the app to close: once it's gone (called off, or its
+    /// time is up without the app closing), a Windows update can be tried again.
+    fn watch_pending(&mut self, ctx: &egui::Context) {
+        // Elsewhere an update this window installed is in place: only another window's is watched.
+        if !self.installed || !(cfg!(windows) || self.observing) {
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+        if self.pending_checked.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        self.pending_checked = Some(std::time::Instant::now());
+        let Some(paths) = self.own_paths() else { return };
+        let deadline = self_update::pending_deadline(&paths).or(self.pending_deadline);
+        self.pending_deadline = self_update::pending_deadline(&paths);
+        if self_update::pending_until(&paths).is_some() {
+            return;
+        }
+        self.installed = false;
+        self.restart = false;
+        self.pending_deadline = None;
+        let observed = std::mem::take(&mut self.observing);
+        let timed_out = deadline.is_some_and(|d| d <= crate::now());
+        // Why it went: its time was up, or the helper recorded why, or nothing to say (it was
+        // installed, or called off).
+        let reason = if timed_out {
+            // The app decides: past its time, the helper is told to stop (within a second).
+            self_update::cancel_pending(&paths);
+            Some(format!("The update didn't run: {} wasn't closed in time. You can try again.", self.app.name))
+        } else {
+            self.take_failure().map(|e| card_line(&e))
+        };
+        log::info!("{}: the waiting update is gone ({})", self.app.name, reason.as_deref().unwrap_or("installed or called off"));
+        match reason {
+            Some(reason) => {
+                if let Some(prompt) = &mut self.prompt {
+                    prompt.status_message = Some(reason);
+                    prompt.waiting = false;
+                }
+            }
+            None => {
+                self.prompt = None;
+                // Another window's update went ahead: a Linux package may hold it now, which a
+                // new check offers as a restart. (On Windows it would only install with this
+                // window closed: it was called off.)
+                if observed && !cfg!(windows) {
+                    self.begin(ctx, false);
+                }
             }
         }
     }
@@ -297,7 +506,7 @@ impl Updater {
         }
         let Some(prompt) = &mut self.prompt else { return };
         if self.installed {
-            prompt.status_message = Some(format!("The update is installed. Close {} to finish; it restarts by itself.", self.app.name));
+            prompt.status_message = Some(waiting_text(self.app.name));
             return;
         }
         let Some(installed) = self_update::current(self.app) else {
@@ -384,9 +593,10 @@ mod tests {
             let mut u = Updater::new(app, "99.0.0").with_pins_path(no_pins());
             assert_eq!(u.version, "0.0.1", "{} ignored its pretend version", app.id);
             let version = u.version.clone();
-            let repo = app.repo;
             u = u.with_source(Arc::new(move || {
-                crate::offered_release(r#"[{"tag_name":"v1.0.0","name":"Test release","draft":false,"prerelease":false}]"#, repo, &version)
+                let release =
+                    Release { tag: "v1.0.0".into(), version: crate::version::parse("v1.0.0"), name: "Test release".into(), ..Release::default() };
+                Ok(crate::check::offered(release, &version))
             }));
             let ctx = egui::Context::default();
             u.check_at_start(&ctx);
@@ -421,6 +631,240 @@ mod tests {
                 .unwrap();
             assert!(status.success(), "{} pretend-version regression failed", app.id);
         }
+    }
+
+    /// The restart helper couldn't install (the app stayed open, or the installer failed): the
+    /// next start offers the update again and says why the last one didn't finish, once.
+    #[test]
+    fn the_next_start_says_why_the_last_update_did_not_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        self_update::record_failure(&paths, "Local Writer was still running after 30 minutes, so the update wasn't installed");
+        let ctx = egui::Context::default();
+        let mut u = updater(Ok(Some(newer()))).with_paths(paths.clone());
+        u.check_at_start(&ctx);
+        settle(&mut u, &ctx);
+        let message = u.prompt.as_ref().and_then(|p| p.status_message.clone()).unwrap_or_default();
+        assert!(message.starts_with("The last update didn't finish: "), "{message:?}");
+        assert!(message.contains("still running after 30 minutes"), "{message:?}");
+
+        let mut again = updater(Ok(Some(newer()))).with_paths(paths);
+        again.check_at_start(&ctx);
+        settle(&mut again, &ctx);
+        assert_eq!(again.prompt.as_ref().and_then(|p| p.status_message.clone()), None, "told once");
+    }
+
+    /// A long or many-line error doesn't flood the card: one line, about 300 characters.
+    #[test]
+    fn the_card_shows_one_short_line_of_the_last_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let long = format!("the Windows Installer stopped with error 1603. {}\nIts log is at C:\\x.log", "x".repeat(900));
+        self_update::record_failure(&paths, &long);
+        let ctx = egui::Context::default();
+        let mut u = updater(Ok(Some(newer()))).with_paths(paths);
+        u.check_at_start(&ctx);
+        settle(&mut u, &ctx);
+        let message = u.prompt.as_ref().and_then(|p| p.status_message.clone()).unwrap_or_default();
+        assert!(message.contains("error 1603"), "{message:?}");
+        assert!(!message.contains('\n') && message.chars().count() <= 340, "{} chars: {message:?}", message.chars().count());
+    }
+
+    /// The system package already holds the offered version: the card offers only the restart.
+    #[test]
+    fn a_release_the_system_holds_is_offered_as_a_restart() {
+        let mut u = updater(Ok(None));
+        u.finish_check(Ok(Some(newer())), true);
+        assert!(u.prompt.as_ref().is_some_and(|p| p.restart_only), "not offered as a restart");
+        let mut u = updater(Ok(None));
+        u.finish_check(Ok(Some(newer())), false);
+        assert!(u.prompt.as_ref().is_some_and(|p| !p.restart_only), "a download offered as a restart");
+    }
+
+    #[test]
+    fn errors_on_the_card_read_as_sentences() {
+        assert_eq!(sentence("the downloaded package changed after it was verified"), "The downloaded package changed after it was verified");
+        assert_eq!(sentence("Local Sound was opened again"), "Local Sound was opened again");
+        assert_eq!(sentence(""), "");
+        assert_eq!(card_line("couldn't reach github.com\nmore"), "Couldn't reach github.com");
+    }
+
+    /// On Windows nothing is installed until the app closes, and the card says so.
+    #[test]
+    fn the_card_says_what_happens_when_the_app_closes() {
+        let text = waiting_text("Local Writer");
+        if cfg!(windows) {
+            assert!(text.contains("will be installed when you close Local Writer"), "{text}");
+            assert!(text.contains("Call it off to keep this version."), "{text}");
+            assert!(!text.contains("card"), "{text}");
+            assert!(!text.contains("is installed"), "{text}");
+        } else {
+            assert!(text.contains("is installed"), "{text}");
+        }
+    }
+
+    /// An installed update waits for the app to close. Closing the card calls it off; once its
+    /// time is up, a Windows update can be tried again.
+    #[test]
+    fn a_waiting_update_can_be_called_off_and_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let ctx = egui::Context::default();
+        let mut u = updater(Ok(Some(newer()))).with_paths(paths.clone());
+        let waiting = |u: &mut Updater| {
+            self_update::write_pending(&paths, crate::now() + 600).unwrap();
+            u.installed = true;
+            u.restart = true;
+            u.prompt = Some(StartupPrompt::new(&PHOTOCRAFT, newer(), "0.1.0"));
+            u.pending_checked = None;
+        };
+        // The window holds its lock (first frame) before it schedules an update.
+        u.tick(&ctx);
+        waiting(&mut u);
+        u.tick(&ctx);
+        assert!(u.installed, "still waiting");
+
+        // Closing the card calls it off: the helper's file is gone, so it starts nothing.
+        u.prompt = None;
+        u.call_off();
+        assert_eq!(self_update::pending_until(&paths), None);
+        assert!(!u.restart);
+        assert_eq!(u.installed, !cfg!(windows), "a Windows update can be tried again");
+
+        // The time ran out without the app closing.
+        waiting(&mut u);
+        self_update::write_pending(&paths, crate::now() - 1).unwrap();
+        u.tick(&ctx);
+        if cfg!(windows) {
+            assert!(!u.installed && !u.restart);
+            let message = u.prompt.as_ref().and_then(|p| p.status_message.clone()).unwrap_or_default();
+            assert!(message.contains("wasn't closed"), "{message:?}");
+        }
+    }
+
+    /// The waiting update went away before its time: the card says why (the helper's recorded
+    /// error), or nothing at all (called off, or installed by the copy that scheduled it).
+    #[test]
+    fn a_pending_update_that_went_away_says_why_or_nothing() {
+        if !cfg!(windows) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let ctx = egui::Context::default();
+        let mut u = updater(Ok(Some(newer()))).with_paths(paths.clone());
+        let waiting = |u: &mut Updater| {
+            self_update::write_pending(&paths, crate::now() + 600).unwrap();
+            u.installed = true;
+            let mut prompt = StartupPrompt::new(&PHOTOCRAFT, newer(), "0.1.0");
+            prompt.waiting = true;
+            u.prompt = Some(prompt);
+            u.pending_checked = None;
+            u.tick(&ctx);
+            u.pending_checked = None;
+        };
+        // Gone with nothing recorded (installed, or called off elsewhere): the strip just goes.
+        waiting(&mut u);
+        self_update::cancel_pending(&paths);
+        u.tick(&ctx);
+        assert!(!u.installed);
+        assert!(u.prompt.is_none(), "{:?}", u.prompt.as_ref().map(|p| p.status_message.clone()));
+
+        // Refused because a window was open: the helper's own words.
+        waiting(&mut u);
+        self_update::record_failure(&paths, "PhotoCraft was opened again before the update could be installed; update again from it");
+        self_update::cancel_pending(&paths);
+        u.tick(&ctx);
+        let message = u.prompt.as_ref().and_then(|p| p.status_message.clone()).unwrap_or_default();
+        assert!(message.contains("was opened again"), "{message:?}");
+        assert!(!message.contains("in time"), "{message:?}");
+    }
+
+    /// Another copy scheduled the update: this one says it waits, and offers nothing to start.
+    #[test]
+    fn a_second_copy_says_the_update_waits_for_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        // The first window, which scheduled it.
+        let _first = self_update::hold_window_lock(&paths).expect("the first window's lock");
+        self_update::write_pending(&paths, crate::now() + 600).unwrap();
+        let ctx = egui::Context::default();
+        let mut u = updater(Ok(Some(newer()))).with_paths(paths);
+        u.check_at_start(&ctx);
+        settle(&mut u, &ctx);
+        let prompt = u.prompt.as_ref().expect("the strip");
+        assert!(prompt.waiting, "offered the update again");
+        assert_eq!(
+            prompt.status_message.as_deref(),
+            Some("An update is waiting for PhotoCraft to close. Calling it off here calls it off for every PhotoCraft window.")
+        );
+        assert!(u.installed, "nothing starts a second update");
+    }
+
+    /// An update said to wait while no window of the app is open waits for nothing: it's called
+    /// off at start, and the update is offered as usual.
+    #[test]
+    fn an_orphaned_waiting_update_is_called_off_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        self_update::write_pending(&paths, crate::now() + 600).unwrap();
+        let ctx = egui::Context::default();
+        let mut u = updater(Ok(Some(newer()))).with_paths(paths.clone());
+        u.check_at_start(&ctx);
+        settle(&mut u, &ctx);
+        assert_eq!(self_update::pending_until(&paths), None, "the orphan still waits");
+        assert!(!u.installed);
+        assert!(u.prompt.as_ref().is_some_and(|p| !p.waiting), "not offered as usual");
+    }
+
+    /// The window that only shows another window's update drops the strip once it's gone.
+    #[test]
+    fn the_second_copy_drops_the_strip_once_the_update_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let first = self_update::hold_window_lock(&paths).expect("the first window's lock");
+        self_update::write_pending(&paths, crate::now() + 600).unwrap();
+        let ctx = egui::Context::default();
+        let mut u = updater(Ok(Some(newer()))).with_paths(paths.clone());
+        u.check_at_start(&ctx);
+        settle(&mut u, &ctx);
+        assert!(u.prompt.as_ref().is_some_and(|p| p.waiting), "no strip");
+        // The first window closed and its helper went ahead.
+        drop(first);
+        let _ = std::fs::remove_file(self_update::pending_file(&paths));
+        u.tick(&ctx);
+        assert!(!u.installed, "still waiting for an update that's gone");
+        assert!(u.prompt.as_ref().is_none_or(|p| !p.waiting), "the strip stayed");
+    }
+
+    /// An app's own command or menu calls the waiting update off, as the strip does.
+    #[test]
+    fn an_app_can_call_the_waiting_update_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let _first = self_update::hold_window_lock(&paths).expect("the first window's lock");
+        self_update::write_pending(&paths, crate::now() + 600).unwrap();
+        let ctx = egui::Context::default();
+        let mut u = updater(Ok(Some(newer()))).with_paths(paths.clone());
+        u.check_at_start(&ctx);
+        settle(&mut u, &ctx);
+        assert!(u.call_off(), "nothing to call off");
+        assert_eq!(self_update::pending_until(&paths), None);
+        assert!(u.prompt.is_none(), "the strip stayed");
+        assert!(!u.call_off(), "called off twice");
+    }
+
+    /// A window holds the window lock while it lives; the restart helper reads it.
+    #[test]
+    fn a_window_holds_the_window_lock_while_it_lives() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let ctx = egui::Context::default();
+        let mut u = updater(Ok(None)).with_paths(paths.clone());
+        u.tick(&ctx);
+        assert_eq!(self_update::window_open(&paths), Some(true));
+        drop(u);
+        assert_eq!(self_update::window_open(&paths), Some(false));
     }
 
     #[test]
@@ -505,7 +949,8 @@ mod tests {
         assert!(tx.send(Err("disk full".into())).is_ok());
         u.tick(&ctx);
         let prompt = u.prompt.as_ref().map(|p| (p.is_installing, p.status_message.clone()));
-        assert_eq!(prompt, Some((false, Some("disk full".into()))));
+        // The card shows the reason as a sentence.
+        assert_eq!(prompt, Some((false, Some("Disk full".into()))));
         assert!(u.install.is_none());
     }
 
