@@ -28,8 +28,8 @@ pub fn source(icon: Icon) -> ImageSource<'static> {
     ImageSource::Bytes { uri: format!("bytes://craft-icons/{}.svg", icon.name()).into(), bytes: Bytes::Shared(bytes) }
 }
 
-/// The icon at `SIZE`, tinted with the text colour of `ui`.
-#[must_use]
+/// The icon at `SIZE`, tinted with the text colour of `ui`. Not `#[must_use]` here: `Image` already is
+/// (clippy's `double_must_use`).
 pub fn image(ui: &Ui, icon: Icon) -> Image<'static> {
     Image::new(source(icon)).fit_to_exact_size(Vec2::splat(SIZE)).tint(ui.visuals().text_color())
 }
