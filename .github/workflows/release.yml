@@ -14,6 +14,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   # A tag builds only when it names the version in Cargo.toml, its commit is on main and the CI of that
   # push to main passed. A manual run from a branch (packaging test, publishes nothing) skips the checks.
@@ -36,6 +40,171 @@ jobs:
           SKIP: ${{ vars.RELEASE_GUARD_SKIP }}
         run: |
           set -euo pipefail
+          # >>> ci rule
+          # The CI rule of a release. release.sh (dev-notes) runs this block itself, from the release.yml of the commit
+          # it is about to tag, and stops when its own reading disagrees: keep it to functions that only need git, gh
+          # and the current directory (the app repository; the caller sets GITHUB_REPOSITORY).
+          # A commit's CI is green when the CI run of its push to main passed. A commit with no run (GitHub creates
+          # none for a push that only touches what ci.yml ignores, on.push.paths-ignore) takes the run of its nearest
+          # first-parent ancestor that has one, at most CI_INHERIT_MAX commits up, when every commit on the way only
+          # touches paths that its own ci.yml ignores. Anything else is not green: a run that is red or still running,
+          # a commit with no parent, a ci.yml this reader does not understand.
+          CI_INHERIT_MAX=5
+          # ci_run <sha>: "status conclusion" of the newest CI run of the push of <sha> to main; "null null" = none.
+          ci_run() {
+            gh run list -R "$GITHUB_REPOSITORY" -b main -c "$1" -w CI -e push --json status,conclusion -q '.[0]|"\(.status) \(.conclusion)"'
+          }
+          # ci_ignore_patterns <sha>: on.push.paths-ignore of ci.yml at <sha>, one pattern per line. Status 1: no such
+          # key (nothing is ignored); 3: not understood. Reads the forms check-workflows.py lets through: `on:` and
+          # `push:` with their keys on the lines below, and the list on one line (["a/**", b]) or one "- item" per line.
+          # It is the stricter of the two readers on purpose (release.sh reads quoted keys and a list whose next item
+          # is less indented; this one does not): where they differ, release.sh stops before the tag, never after.
+          ci_ignore_patterns() {
+            local y
+            y=$(git show "$1:.github/workflows/ci.yml" 2>/dev/null) || return 3
+            LC_ALL=C awk '
+              function bad() { rc = 13; exit }
+              # One item: "x" (no backslash), 'x' ('' is a quote) or plain. A plain one that starts with a YAML
+              # indicator, holds ": " or a quote, or a bracket inside [ ], is not understood.
+              function item(v, fl) {
+                sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v)
+                if (v ~ /^"/) { if (v !~ /^"[^"\\]*"$/) bad(); v = substr(v, 2, length(v) - 2) }
+                else if (v ~ /^\047/) { if (v !~ /^\047([^\047]|\047\047)*\047$/) bad(); v = substr(v, 2, length(v) - 2); gsub(/\047\047/, "\047", v) }
+                else if (v ~ /^[][{}&*!|>%@`,?:-]/ || v ~ /:([ \t]|$)/ || v ~ /["\047]/ || (fl && v ~ /[][{}]/)) bad()
+                if (v == "") bad()
+                out[++n] = v
+              }
+              # The list on one line, "[a, "b, c"]": commas outside quotes split it; one trailing comma is allowed.
+              function flow(v,   i, c, q, cur, len) {
+                len = length(v); q = ""; cur = ""
+                for (i = 1; i <= len + 1; i++) {
+                  c = (i <= len) ? substr(v, i, 1) : ","
+                  if (q != "") { if (c == q) q = ""; cur = cur c; continue }
+                  if ((c == "\"" || c == "\047") && cur ~ /^[ \t]*$/) { q = c; cur = cur c; continue }
+                  if (c == ",") { if (cur ~ /^[ \t]*$/ && i > len && n > 0) break; item(cur, 1); cur = ""; continue }
+                  cur = cur c
+                }
+                if (q != "") bad()
+              }
+              # The line without its comment (# at the start or after a blank, outside quotes) and trailing blanks.
+              function strip(s,   i, c, q, p) {
+                q = ""
+                for (i = 1; i <= length(s); i++) {
+                  c = substr(s, i, 1); p = (i == 1) ? " " : substr(s, i - 1, 1)
+                  if (q != "") { if (c == q) q = "" }
+                  else if ((c == "\"" || c == "\047") && p ~ /[ \t,\[{]/) q = c
+                  else if (c == "#" && p ~ /[ \t]/) { s = substr(s, 1, i - 1); break }
+                }
+                sub(/[ \t]+$/, "", s); return s
+              }
+              NR == 1 { sub(/^\357\273\277/, "") }
+              { sub(/\r$/, ""); t = strip($0) }
+              t == "" { next }
+              { match(t, /^ */); ind = RLENGTH; s = substr(t, ind + 1); if (st > 0 && s ~ /^\t/) bad() }
+              st == 0 {
+                if (ind == 0 && s ~ /^on:/) { v = substr(s, 4); sub(/^[ \t]+/, "", v); if (v != "") { rc = 11; exit }; st = 1; ci = -1 }
+                next
+              }
+              st == 1 {
+                if (ind == 0) { rc = 11; exit }
+                if (ci < 0) ci = ind
+                if (ind < ci) bad()
+                if (ind == ci && s ~ /^push:/) { if (s != "push:") bad(); st = 2; ki = -1 }
+                next
+              }
+              st == 2 {
+                if (ind <= ci) { rc = 11; exit }
+                if (ki < 0) ki = ind
+                if (ind < ki) bad()
+                if (ind == ki && s ~ /^paths-ignore:/) {
+                  v = substr(s, 14); sub(/^[ \t]+/, "", v)
+                  if (v == "") { st = 3; next }
+                  if (v !~ /^\[.*\]$/) bad()
+                  flow(substr(v, 2, length(v) - 2))
+                  rc = 10; exit
+                }
+                next
+              }
+              st == 3 {
+                if (s ~ /^-([ \t]|$)/ && ind >= ki && (li == "" || ind == li)) { li = ind; item(substr(s, 2), 0); next }
+                if (n == 0 || ind > ki) bad()
+                rc = 10; exit
+              }
+              END {
+                if (rc == "") rc = (st == 3 ? (n ? 10 : 13) : st == 0 ? 13 : 11)
+                if (rc == 10 && n == 0) rc = 13
+                if (rc == 10) for (i = 1; i <= n; i++) print out[i]
+                exit rc
+              }' <<<"$y"
+            case $? in 10) return 0 ;; 11) return 1 ;; *) return 3 ;; esac
+          }
+          # ci_glob_re <pattern>: the pattern as an extended regex, in GitHub's meaning (* = anything but /, ** = anything,
+          # **/ also no directory at all, ? and + repeat the character before, [...] one of letters, digits and the
+          # ranges a-z, A-Z, 0-9). Status 1 for anything else (\, {}, (), |, ^, $, other brackets, ? or + with no
+          # plain character before, non-ASCII, a leading / or ./, a trailing /): a pattern not translated for sure.
+          ci_glob_re() {
+            local q=$1 class='\[([a-z]-[a-z]|[A-Z]-[A-Z]|[0-9]-[0-9]|[A-Za-z0-9])+\]' odd='[][\\{}()|^$]' lone='(^|[*/?+])[?+]'
+            [ -n "$q" ] || return 1
+            [[ $q == /* || $q == ./* || $q == */ || $q == *[![:ascii:]]* ]] && return 1
+            while [[ $q =~ $class ]]; do q=${q/"${BASH_REMATCH[0]}"/X}; done
+            [[ $q =~ $odd || $q =~ $lone ]] && return 1
+            sed -E 's/\./\\./g; :a; s#(^|/|\x02)\*\*/#\1\x02#; ta; s#\*\*#\x01#g; s#\*#[^/]*#g; s#\x02#(.*/)?#g; s#\x01#.*#g' <<<"$1"
+          }
+          # ci_only_ignored <parent> <commit>: every path <commit> changes against <parent> is ignored by the ci.yml of
+          # <commit> (the last pattern that matches decides; "!" in front negates). An empty diff counts as ignored; a
+          # change to .github/workflows/ci.yml never does. A
+          # pattern not translated for sure only counts where it keeps the CI: negated, it matches every path; plain, none.
+          ci_only_ignored() {
+            local files pats p f re hit neg i m
+            local -a res=() negs=()
+            files=$(git -c core.quotepath=false diff --no-renames --name-only "$1" "$2") || return 1
+            [ -n "$files" ] || return 0
+            # A commit that changes ci.yml itself never counts: its paths-ignore is what is being changed.
+            if grep -qxF .github/workflows/ci.yml <<<"$files"; then return 1; fi
+            pats=$(ci_ignore_patterns "$2") || return 1
+            while IFS= read -r p; do
+              neg=0
+              if [[ $p == '!'* ]]; then neg=1; p=${p#!}; fi
+              re=$(ci_glob_re "$p") || re='?'
+              res+=("$re"); negs+=("$neg")
+            done <<<"$pats"
+            while IFS= read -r f; do
+              hit=0
+              for i in "${!res[@]}"; do
+                m=2
+                if [ "${res[i]}" != '?' ]; then
+                  re="^(${res[i]})\$"
+                  if [[ $f =~ $re ]]; then m=0; else m=$?; fi
+                fi
+                if [ $m = 2 ]; then
+                  [ "${negs[i]}" = 1 ] || continue
+                  m=0
+                fi
+                [ $m != 0 ] || hit=$((1 - negs[i]))
+              done
+              [ "$hit" = 1 ] || return 1
+            done <<<"$files"
+          }
+          # ci_verdict <sha>: prints why and, when the rule passes for <sha>, ends with the line "ci-rule: ok <sha>"
+          # (release.sh accepts only that line). Status 0 = passes, 1 = does not, 75 = gh could not be read (a code bash
+          # itself never uses: 2 is also a syntax error, 127 a missing command; release.sh retries only on 75).
+          ci_verdict() {
+            local c=$1 p s i
+            for ((i = 0; ; i++)); do
+              s=$(ci_run "$c") || { echo "cannot read the CI runs of $c (gh failed)"; return 75; }
+              if [ "$s" != "null null" ]; then
+                if [ "$s" != "completed success" ]; then echo "the CI of the push of $c to main is '$s', not completed success"; return 1; fi
+                if [ "$c" = "$1" ]; then echo "the CI of the push of $c to main passed"; else echo "$1 has no CI run and only touches what ci.yml ignores since $c, whose CI passed"; fi
+                echo "ci-rule: ok $1"
+                return 0
+              fi
+              if [ "$i" -ge "$CI_INHERIT_MAX" ]; then echo "no CI run for $1 nor for the $CI_INHERIT_MAX commits before it"; return 1; fi
+              p=$(git rev-parse -q --verify "$c^1") || { echo "no CI run for $c, which has no parent"; return 1; }
+              if ! ci_only_ignored "$p" "$c"; then echo "no CI run for $c, and it touches what ci.yml does not ignore (or a ci.yml this rule does not read)"; return 1; fi
+              c=$p
+            done
+          }
+          # <<< ci rule
           if [ "$GITHUB_REF_TYPE" != tag ]; then
             echo "Not a tag ($GITHUB_REF): nothing is published, nothing to check."
             exit 0
@@ -53,16 +222,26 @@ jobs:
             echo "::error::tag $GITHUB_REF_NAME does not match the version in Cargo.toml ($version)"
             exit 1
           fi
+          # The tag on GitHub, peeled to its commit, is still the commit this run checked out (a moved tag is not
+          # this run's to build).
+          if ! at=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$GITHUB_REF_NAME" --jq .sha); then
+            echo "::error::cannot read which commit tag $GITHUB_REF_NAME points to"
+            exit 1
+          fi
+          if [ "$at" != "$GITHUB_SHA" ]; then
+            echo "::error::tag $GITHUB_REF_NAME now points to $at, not to $GITHUB_SHA that this run built: no release"
+            exit 1
+          fi
           # origin/main comes from the checkout (fetch-depth: 0) and is current: the tag is pushed after main.
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "::error::commit $GITHUB_SHA of tag $GITHUB_REF_NAME is not on main"
             exit 1
           fi
-          ci=$(gh run list -R "$GITHUB_REPOSITORY" -b main -c "$GITHUB_SHA" -w CI -e push --json conclusion -q '.[0].conclusion // "none"')
-          if [ "$ci" != success ]; then
-            echo "::error::the CI of the push of $GITHUB_SHA to main is '$ci', not success: no release"
+          if ! why=$(ci_verdict "$GITHUB_SHA"); then
+            echo "::error::$(tr '\n' ' ' <<<"$why")- no release"
             exit 1
           fi
+          echo "$why"
           echo "$GITHUB_REF_NAME: version, branch and CI check out."
 
   windows:
@@ -200,16 +379,73 @@ jobs:
           set -euo pipefail
           cd dist
           find . -type f ! -name 'SHA256SUMS.txt' -execdir sha256sum {} + | sed 's#^\([0-9a-f]*\) [ *]\./#\1  #' | sort -k 2 > SHA256SUMS.txt
-      - name: Publish the release (idempotent)
+      # What GitHub already has for the tag decides, the same in a first run, a re-run and a workflow_dispatch
+      # (after a check that the tag still points to the commit this run built; one run per tag at a time, by the
+      # concurrency group above):
+      #   no release                      -> create it with every file;
+      #   draft                           -> upload every file, replacing the draft's own (a run that died left them,
+      #                                      built by another run: SHA256SUMS.txt has to describe what ships), publish.
+      #                                      A draft is taken as never published: GitHub does not say whether a release
+      #                                      was turned back into a draft by hand, and such a draft is replaced too;
+      #   published, no files             -> upload every file, without --clobber;
+      #   published, with files           -> fail and touch nothing: a published file is never replaced.
+      - name: Publish the release (a published file is never replaced)
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
           files=(dist/windows/* dist/linux/* dist/arch/* dist/SHA256SUMS.txt)
-          if gh release view "$tag" > /dev/null 2>&1; then
-            gh release upload "$tag" "${files[@]}" --clobber
-          else
-            gh release create "$tag" "${files[@]}" \
-              --title "Local Player ${tag}" --generate-notes
+
+          export tag
+          if ! at=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha); then
+            echo "::error::cannot read which commit tag $tag points to: nothing was touched"
+            exit 1
           fi
+          if [ "$at" != "$GITHUB_SHA" ]; then
+            echo "::error::tag $tag now points to $at, not to $GITHUB_SHA that this run built: nothing was touched"
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            if [ ! -s "$f" ]; then echo "::error::build output missing or empty: $f"; exit 1; fi
+          done
+          names=$(printf '%s\n' "${files[@]##*/}" | sort)
+          if [ -n "$(uniq -d <<<"$names")" ]; then echo "::error::two build outputs share a name: $(uniq -d <<<"$names" | tr '\n' ' ')"; exit 1; fi
+          # Every release of this tag, drafts included (the tag endpoint does not see drafts): "draft name,name,...".
+          found=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == env.tag) | "\(.draft) \([.assets[].name] | join(","))"')
+          if [ -z "$found" ]; then
+            gh release create "$tag" "${files[@]}" --verify-tag --title "Local Player ${tag}" --generate-notes
+            exit 0
+          fi
+          if [ "$(wc -l <<<"$found")" -gt 1 ]; then
+            echo "::error::$tag has more than one release (drafts included): delete the extra drafts by hand, then re-run"
+            exit 1
+          fi
+          read -r draft have <<<"$found"
+          have=$(tr ',' '\n' <<<"$have" | sed '/^$/d' | sort)
+          if [ "$draft" = true ]; then
+            stray=$(comm -23 <(printf '%s\n' "$have" | sed '/^$/d') <(printf '%s\n' "$names") | tr '\n' ' ')
+            if [ -n "$stray" ]; then echo "::error::the draft of $tag has files this run does not build ($stray): delete them from the draft by hand, then re-run"; exit 1; fi
+            if [ -n "$have" ]; then
+              echo "$tag: a draft with $(wc -l <<<"$have") file(s) left by an earlier run; never published, so this run's files replace them"
+              gh release upload "$tag" "${files[@]}" --clobber
+            else
+              gh release upload "$tag" "${files[@]}"
+            fi
+            # No --latest: "Latest" stays the API's default, as in the create above.
+            gh release edit "$tag" --draft=false --verify-tag
+            exit 0
+          fi
+          if [ -z "$have" ]; then
+            echo "$tag: published with no files; uploading them"
+            gh release upload "$tag" "${files[@]}"
+            exit 0
+          fi
+          missing=$(comm -13 <(printf '%s\n' "$have") <(printf '%s\n' "$names") | tr '\n' ' ')
+          if [ -z "$missing" ]; then
+            echo "::error::$tag is already published with its files: nothing was touched (a published release is never rebuilt; ship the next version)"
+          else
+            echo "::error::$tag is published with only part of its files (missing: $missing): nothing was touched. The published files stay as they are, and files from this run would not match their SHA256SUMS.txt: ship the next version"
+          fi
+          exit 1
         env:
           GH_TOKEN: ${{ github.token }}
