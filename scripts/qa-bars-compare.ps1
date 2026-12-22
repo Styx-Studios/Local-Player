@@ -1,11 +1,11 @@
 # QA objetivo do pipeline de 10 bits: o mesmo padrao estatico (SMPTE bars)
 # codificado em 8 e 10 bits deve sair praticamente igual na tela. Captura a
 # janela do player para cada arquivo e compara uma faixa central de pixels.
-# Precisa das fixtures em C:\Dev\test-files\LocalMedia\10bit (ffmpeg).
+# Precisa das fixtures em C:\Dev\test-files\local-player\originais\10bit (ffmpeg).
 # ASCII-only (PS 5.1 le script sem BOM como ANSI).
 $ErrorActionPreference = 'Stop'
 $exe = Join-Path $PSScriptRoot '..\target\release\local-player-rs.exe'
-$fixtures = 'C:\Dev\test-files\LocalMedia\10bit'
+$fixtures = 'C:\Dev\test-files\local-player\originais\10bit'
 $outdir = Join-Path $env:TEMP 'lp-qa'
 New-Item -ItemType Directory -Force -Path $outdir | Out-Null
 

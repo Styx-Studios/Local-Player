@@ -8,9 +8,9 @@ $ErrorActionPreference = 'Stop'
 $exe  = Join-Path $PSScriptRoot '..\target\release\local-player-rs.exe'
 # Caminho ASCII: o nome original tem japones e o -ArgumentList nao cita sozinho.
 $clip = Join-Path $PSScriptRoot '..\target\bench\clip.mkv'
-$file = (Get-ChildItem 'C:\Dev\test-files\LocalMedia' -Filter 'Ado*.mkv' | Select-Object -First 1).FullName
+$file = (Get-ChildItem 'C:\Dev\test-files\local-player\originais' -Filter 'Ado*.mkv' | Select-Object -First 1).FullName
 if (-not (Test-Path $exe))  { throw "sem exe: $exe" }
-if (-not $file) { throw 'sem Ado*.mkv em C:\Dev\test-files\LocalMedia' }
+if (-not $file) { throw 'sem Ado*.mkv em C:\Dev\test-files\local-player\originais' }
 New-Item -ItemType Directory -Force -Path (Split-Path $clip) | Out-Null
 if (-not (Test-Path $clip)) { Copy-Item $file $clip }
 

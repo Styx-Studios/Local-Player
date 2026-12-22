@@ -1,11 +1,11 @@
 # QA manual do local-player-rs: overlay D (tecla D) + resize da playlist.
-# Precisa das fixtures HEVC Main 10 em C:\Dev\test-files\LocalMedia\10bit
+# Precisa das fixtures HEVC Main 10 em C:\Dev\test-files\local-player\originais\10bit
 # (geradas por ffmpeg; ver relatorio da v0.6.0).
 # ASCII-only (PS 5.1 le script sem BOM como ANSI).
 $ErrorActionPreference = 'Stop'
 
 $exe = Join-Path $PSScriptRoot '..\target\release\local-player-rs.exe'
-$fixtures = 'C:\Dev\test-files\LocalMedia\10bit'
+$fixtures = 'C:\Dev\test-files\local-player\originais\10bit'
 $media = Join-Path $fixtures 'hdr10-720p-main10.mp4'
 if (-not (Test-Path $media)) { throw "sem fixture $media" }
 $outdir = Join-Path $env:TEMP 'lp-qa'

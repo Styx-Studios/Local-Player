@@ -6,9 +6,9 @@ $ErrorActionPreference = 'Stop'
 
 $exe  = Join-Path $PSScriptRoot '..\target\release\local-player-rs.exe'
 # Nome com caracteres japoneses: localiza pelo padrao em vez de cravar o texto.
-$file = (Get-ChildItem 'C:\Dev\test-files\LocalMedia' -Filter 'Ado*.mkv' | Select-Object -First 1).FullName
+$file = (Get-ChildItem 'C:\Dev\test-files\local-player\originais' -Filter 'Ado*.mkv' | Select-Object -First 1).FullName
 if (-not (Test-Path $exe))  { throw "sem exe: $exe" }
-if (-not $file -or -not (Test-Path $file)) { throw "sem arquivo de teste (Ado*.mkv em C:\Dev\test-files\LocalMedia)" }
+if (-not $file -or -not (Test-Path $file)) { throw "sem arquivo de teste (Ado*.mkv em C:\Dev\test-files\local-player\originais)" }
 
 $outDir = Join-Path $PSScriptRoot '..\target\bench'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
