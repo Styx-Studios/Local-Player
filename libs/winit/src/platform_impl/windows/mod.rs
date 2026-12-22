@@ -194,6 +194,7 @@ mod ime_caret;
 mod keyboard;
 mod keyboard_layout;
 mod monitor;
+mod pointer_move;
 mod raw_input;
 mod window;
 mod window_state;

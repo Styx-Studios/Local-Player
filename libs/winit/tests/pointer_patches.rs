@@ -65,3 +65,64 @@ fn wayland_pixel_wheels_report_moved() {
         "axis events don't take their phase from the scroll source"
     );
 }
+
+// Which `WM_MOUSEMOVE` becomes `CursorMoved` is plain Rust, so its tests run here on every system.
+#[path = "../src/platform_impl/windows/pointer_move.rs"]
+mod pointer_move;
+
+/// The code of `text`: `//` comments dropped and whitespace collapsed, so a guard compares
+/// statements, not layout.
+fn code(text: &str) -> String {
+    text.lines()
+        .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn windows_entering_moves_report_the_position() {
+    // winit drops a `WM_MOUSEMOVE` to the position it already has (spurious moves). When a file
+    // dialog covered a still pointer, `WM_MOUSELEAVE` sent `CursorLeft` (egui-winit forgets the
+    // position) and the move back to the same point was dropped: the app got `CursorEntered`, which
+    // carries no position, and egui dropped the next click (Local Mindmap, "Don't save" after a
+    // failed open). A move that enters the window always reports `CursorMoved`.
+    assert!(pointer_move::reports_moved(true, Some(&(4, 2)), &(4, 2)));
+    let event_loop = source("windows/event_loop.rs");
+    let mouse_move = code(section(&event_loop, "WM_MOUSEMOVE => {", "WM_MOUSELEAVE => {"));
+    assert!(
+        mouse_move.contains(
+            "let kind = get_pointer_move_kind(window, mouse_was_inside_window, x, y); let entered \
+             = matches!(kind, PointerMoveKind::Enter); match kind {"
+        ),
+        "the entry isn't taken from the move's own classification, before the flags change"
+    );
+    assert!(
+        mouse_move.contains(
+            "let mut w = userdata.window_state_lock(); cursor_moved = \
+             super::pointer_move::reports_moved( entered, w.mouse.last_position.as_ref(), \
+             &position, ); w.mouse.last_position = Some(position); } if cursor_moved {"
+        ),
+        "WM_MOUSEMOVE doesn't report `CursorMoved` as `pointer_move::reports_moved` says"
+    );
+    // One `entered` and one assignment of `cursor_moved`: nothing overrides them in between.
+    assert_eq!(mouse_move.matches("entered").count(), 2, "`entered` is set or used elsewhere");
+    assert_eq!(mouse_move.matches("cursor_moved =").count(), 1, "`cursor_moved` is set elsewhere");
+}
+
+#[test]
+fn windows_mouse_leave_forgets_the_position() {
+    // `CursorLeft` makes egui-winit forget the position, so winit forgets it too: the next move,
+    // at whatever point, reports `CursorMoved`. The entry rule above doesn't cover a leave whose
+    // flag change failed (`set_cursor_flags` restores `IN_WINDOW` when `refresh_os_cursor` fails,
+    // and `CursorLeft` is sent anyway): the next move is then no entry.
+    let event_loop = source("windows/event_loop.rs");
+    let leave = code(section(&event_loop, "WM_MOUSELEAVE => {", "WM_MOUSEWHEEL => {"));
+    assert!(
+        leave.contains(
+            "let mut w = userdata.window_state_lock(); w.mouse.last_position = None; \
+             w.mouse.set_cursor_flags("
+        ),
+        "WM_MOUSELEAVE doesn't forget the last position before `CursorLeft`"
+    );
+}

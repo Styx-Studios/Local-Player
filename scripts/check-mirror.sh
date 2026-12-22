@@ -17,7 +17,10 @@
 # Which source: on the app's `main`, the sources' `main`. On any other branch, the sources' branch of
 # the same name when it exists (a change of the source and its rollout to a pilot app go together,
 # before either is merged), else their `main`.
-# craft-libs crates that do not come from the local-libs (craft-ui...) are not checked.
+# Every folder in libs/craft-libs/crates is a crate of the local-libs (checked as above) or one of the apps'
+# own crates inherited from the upstream craft-libs, listed for the whole suite in own_crates below (not
+# checked). Any other folder is an error: a copy whose crate the local-libs removed or renamed (stale, as
+# above) or a copy renamed in the app, which nothing would check otherwise.
 # Usage: scripts/check-mirror.sh   (at the app root, inside a git checkout)
 #   LOCAL_LIBS_URL / LOCAL_AI_URL and LOCAL_LIBS_REF / LOCAL_AI_REF override the source and its ref,
 #   e.g. a local clone, to test a change of the source before it is pushed.
@@ -81,15 +84,46 @@ check() {
     if [ "$t" = "$app_tree" ]; then found=$c; break; fi
   done
   if [ -n "$found" ]; then
-    stale "$app_path: stale mirror (equal to the source at ${found:0:7}); run sync.ps1 $how -Mode push"
+    stale "$app_path: stale mirror (equal to the source at ${found:0:7}); run sync.ps1 $how -Mode push -Dirs <this worktree> in the local-libs"
   else
     echo "::error::$app_path is no version of $src_path in the local-libs (edited in the app?)"
     fail=1
   fi
 }
-for crate in $(git --git-dir="$work/src.git" ls-tree --name-only refs/check/src crates/ | sed 's#^crates/##'); do
+src_crates=$(git --git-dir="$work/src.git" ls-tree --name-only refs/check/src crates/ | sed 's#^crates/##')
+for crate in $src_crates; do
   check "crates/$crate" "libs/craft-libs/crates/$crate" "-Crate $crate"
 done
+# The apps' own craft-libs crates (inherited from the upstream, never in the local-libs). A port that brings a
+# new one adds it here, in the template.
+own_crates="atomic docpath fonts-build jpeg keymap media menu pdf print quit settings ui vectorcraft-format"
+# Exact membership: a folder named "a11y newname" is not the crate a11y (a pattern like *" $x "* would say it is).
+in_list() { # in_list <name> <word...>
+  local x=$1 w; shift
+  for w in "$@"; do [ "$w" = "$x" ] && return 0; done
+  return 1
+}
+# A loose file there is no crate either: nothing would check it (the template keeps none; .gitkeep is fine).
+# (read line by line: a name with spaces is one file; -z keeps names with quotes or non-ASCII as they are)
+while IFS= read -r -d '' entry; do
+  f=${entry#*$'\t'}
+  case ${entry%%$'\t'*} in *" tree "*) continue ;; esac
+  [ "$f" = .gitkeep ] && continue
+  echo "::error::libs/craft-libs/crates/$f is a loose file, not a crate folder: move it into a crate or delete it"
+  fail=1
+done < <(git ls-tree -z "$tree:libs/craft-libs/crates" 2>/dev/null)
+while IFS= read -r -d '' crate; do
+  # shellcheck disable=SC2086 # the lists are words
+  in_list "$crate" $src_crates && continue
+  # shellcheck disable=SC2086
+  in_list "$crate" $own_crates && { echo "own: libs/craft-libs/crates/$crate (the app's, not mirrored)"; continue; }
+  if [ -n "$(git --git-dir="$work/src.git" log -1 --format=%h refs/check/src -- "crates/$crate")" ]; then
+    stale "libs/craft-libs/crates/$crate: the local-libs no longer has crates/$crate (removed or renamed there); delete the copy or follow the rename"
+  else
+    echo "::error::libs/craft-libs/crates/$crate is neither a crate of the local-libs nor one of own_crates (scripts/check-mirror.sh): renamed in the app? Use the source's name, or list it in own_crates in the template"
+    fail=1
+  fi
+done < <(git ls-tree -z -d --name-only "$tree:libs/craft-libs/crates" 2>/dev/null)
 for asset in $(git --git-dir="$work/src.git" ls-tree --name-only refs/check/src assets/ 2>/dev/null | sed 's#^assets/##'); do
   check "assets/$asset" "assets/$asset" "-Asset $asset"
 done
@@ -154,7 +188,7 @@ for lib in egui winit rustls-rustcrypto; do
     fail=1
     continue
   fi
-  check_vendor "$work/src.git" "vendor/$lib" "libs/$lib" "run vendor.ps1 -Lib $lib -Mode push"
+  check_vendor "$work/src.git" "vendor/$lib" "libs/$lib" "run vendor.ps1 -Lib $lib -Mode push -Dirs <this worktree> in the local-libs"
 done
 if has_dir libs/local-ai; then
   clone_source "$ai_url" "$work/ai.git" "${LOCAL_AI_REF:-}"

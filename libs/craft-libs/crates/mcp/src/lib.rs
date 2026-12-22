@@ -14,11 +14,14 @@
 //! - [`automation`]: the `--automation-read-root` / `--automation-write-root` flags and the
 //!   containment check they promise. The same flags in every app mean one MCP client config for
 //!   the whole suite.
+//! - [`control_auth`]: the token every connection to an app's control channel sends first: the
+//!   server's handshake, the per-port token file, and the client that finds and sends it.
 //! - [`remote`]: the bridge from the MCP server to a running app over its loopback JSON control
 //!   channel (`mcp --connect PORT`).
 //!
 //! The app still owns its commands, its document model, its renders and its control channel. This
-//! crate never draws anything and holds no state beyond one server's connection.
+//! crate never draws anything; its state is one server's connection and, for a control channel,
+//! the gate's queue of waiting connections and its counts.
 //!
 //! Provenance: adapted from `storytold/vectorcraft` (`crates/mcp`, `docs/mcp.md`,
 //! `docs/control-protocol.md`) and `storytold/wordcraft` (`--connect`, `run --script`), both
@@ -26,6 +29,7 @@
 #![forbid(unsafe_code)]
 
 pub mod automation;
+pub mod control_auth;
 pub mod jsonrpc;
 pub mod remote;
 pub mod script;
