@@ -34,6 +34,7 @@ mod workarea;
 mod ui_tests;
 
 use std::collections::VecDeque;
+use std::io::Write;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -76,6 +77,24 @@ fn is_media(p: &std::path::Path) -> bool {
 }
 
 fn main() -> eframe::Result<()> {
+    // The control token's variable leaves the environment first thing, in every mode (the update
+    // helper's too), so no process the app starts (the system's opener, the updater's helper, the
+    // file picker, the decoders' libraries) inherits it; its value goes on by hand: to the window's
+    // channel and to `mcp --connect`.
+    let token_variable = match automation::control::channel_name() {
+        Ok(name) => {
+            let value = std::env::var_os(name.env_var());
+            // SAFETY: this is the first statement of `main`: no thread of this program exists yet and
+            // no static of it starts one (the engine's, the decoders' and the audio threads all start
+            // later, from `main` or the window), so no other thread of it reads or writes the
+            // environment.
+            unsafe { std::env::remove_var(name.env_var()) };
+            value
+        }
+        // A constant name: never refused (the channel would then refuse to open, saying why).
+        Err(_) => None,
+    };
+
     // Windows: o helper de update é uma CÓPIA deste programa iniciada com
     // `--finish-update` (craft_update). Roda ANTES de tudo — o helper espera
     // o app sair e instala por conta própria.
@@ -101,7 +120,7 @@ fn main() -> eframe::Result<()> {
 
     // Agent-native: `mcp`, `run` e `commands` saem antes do CLI de diagnóstico e da
     // janela. O `--control PORT` e as raízes de automação saem dos args aqui.
-    if let Some(code) = automation::cli::run(&args) {
+    if let Some(code) = automation::cli::run(&args, token_variable.clone()) {
         std::process::exit(code);
     }
     let launch = match automation::launch::parse(&args) {
@@ -118,12 +137,31 @@ fn main() -> eframe::Result<()> {
             std::process::exit(2);
         }
     };
-    // O canal de controle (agentes, scripts): escuta em loopback antes da janela,
-    // para uma porta ocupada falhar aqui e não no meio do uso.
-    let control = match launch.control.map(automation::control::Control::start) {
+    // Diagnóstico sem janela: --probe / --bench / --help / --version saem aqui.
+    if let Some(code) = cli::run(&launch.args) {
+        std::process::exit(code);
+    }
+
+    // The control channel (agents, scripts). It listens on loopback before the window, so a taken
+    // port or a token that cannot be set up fails here and not in the middle of use; after every
+    // path that leaves by `std::process::exit` (the update helper, the agent-native and diagnostic
+    // command lines, the argument mistakes), which skips destructors and so must come before a
+    // token file exists. The token: `--control-token`, else the variable taken above, else a
+    // generated one written for the port. The `Control` lives in the app's state; its drop on the
+    // way out stops the channel and removes the token file (no `std::process::exit` follows: the
+    // process only leaves by returning from `main`).
+    let control = match launch.control.map(|port| automation::control::Control::start(port, launch.token, token_variable)) {
         None => None,
         Some(Ok(control)) => {
-            eprintln!("local-player-rs: control channel on 127.0.0.1:{}", control.port());
+            // Not `eprintln!` once the channel is open: it panics when the write fails, and a panic
+            // that does not unwind to the app's state would leave the token file behind.
+            let mut err = std::io::stderr();
+            let _ = writeln!(err, "local-player-rs: control channel on 127.0.0.1:{}", control.port());
+            // Where the token is, never the token itself.
+            let _ = match control.token_file() {
+                Some(file) => writeln!(err, "local-player-rs: control token in {}", file.display()),
+                None => writeln!(err, "local-player-rs: control token chosen with --control-token or LOCALPLAYER_CONTROL_TOKEN"),
+            };
             Some(control)
         }
         Some(Err(e)) => {
@@ -131,11 +169,6 @@ fn main() -> eframe::Result<()> {
             std::process::exit(1);
         }
     };
-
-    // Diagnóstico sem janela: --probe / --bench / --help / --version saem aqui.
-    if let Some(code) = cli::run(&launch.args) {
-        std::process::exit(code);
-    }
 
     // Contadores permanentes: motor, decode de vídeo e UI compartilham o mesmo
     // `Arc<Metrics>` (overlay da tecla D e CSV de LOCALPLAYER_STATS).
@@ -225,7 +258,8 @@ fn open_url(url: &str) {
         use windows::core::{HSTRING, PCWSTR};
         let verb = HSTRING::from("open");
         let file = HSTRING::from(url);
-        // > 32 = lançou (mesma convenção do antigo autoupdate com "runas").
+        // ShellExecuteW passes this process's environment on: `main` took the control token out of
+        // it first thing. > 32 = lançou (mesma convenção do antigo autoupdate com "runas").
         let res = unsafe { ShellExecuteW(None, PCWSTR(verb.as_ptr()), PCWSTR(file.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
         if res.0 as usize <= 32 {
             eprintln!("update: falha ao abrir {url} (código {})", res.0 as usize);
@@ -233,7 +267,8 @@ fn open_url(url: &str) {
     }
     #[cfg(not(windows))]
     {
-        if std::process::Command::new("xdg-open").arg(url).spawn().is_err() {
+        // The control token never goes to the opener (`main` already took it out of the environment).
+        if std::process::Command::new("xdg-open").arg(url).env_remove("LOCALPLAYER_CONTROL_TOKEN").spawn().is_err() {
             eprintln!("update: falha ao abrir {url}");
         }
     }

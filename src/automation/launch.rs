@@ -1,8 +1,10 @@
 //! The window's arguments, split from the ones the rest of the command line reads: the media files
 //! and the diagnostic flags (`--probe`, `--bench`) stay in `args` for [`crate::cli`], while
-//! `--control PORT` and the automation roots belong to the control channel.
+//! `--control PORT`, the token its clients must send (`--control-token`) and the automation roots
+//! belong to the control channel.
 
 use craft_mcp::automation::RootFlags;
+use craft_mcp::control_auth::{Token, take_token_flag};
 
 /// What the window was started with.
 #[derive(Debug, Default)]
@@ -11,13 +13,20 @@ pub struct Launch {
     pub args: Vec<String>,
     /// The loopback control channel's port (`--control PORT`).
     pub control: Option<u16>,
+    /// The token the user chose for that channel (`--control-token`); none: the variable, else a
+    /// generated one ([`super::control::Control::start`]).
+    pub token: Option<Token>,
     /// The folders the control channel's commands may read.
     pub roots: RootFlags,
 }
 
-/// Split `--control` and the suite's root flags out of `args`; the rest goes on untouched.
+/// Split `--control`, `--control-token` and the suite's root flags out of `args`; the rest goes on
+/// untouched. The root flags and `--control-token` are the suite's (they may come before or after
+/// `--control`, and as `--flag=VALUE`), so one client configuration works in every Craft app. An
+/// invalid token is an error that never repeats it.
 pub fn parse(args: &[String]) -> Result<Launch, String> {
-    let (roots, rest) = RootFlags::take(args)?;
+    let (token, args) = take_token_flag(args.to_vec())?;
+    let (roots, rest) = RootFlags::take(&args)?;
     let mut kept = Vec::with_capacity(rest.len());
     let mut control = None;
     let mut it = rest.iter();
@@ -31,7 +40,10 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
     if control.is_none() && !roots.is_empty() {
         return Err("--automation-read-root and --automation-write-root confine the control channel: start the app with `--control PORT`".into());
     }
-    Ok(Launch { args: kept, control, roots })
+    if control.is_none() && token.is_some() {
+        return Err("--control-token is the control channel's token: start the app with `--control PORT`".into());
+    }
+    Ok(Launch { args: kept, control, token, roots })
 }
 
 fn port(raw: &str) -> Result<u16, String> {

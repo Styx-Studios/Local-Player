@@ -5,26 +5,43 @@
 //! window through it and an agent sees the same commands the palette has.
 //!
 //! The listener is loopback only (`127.0.0.1`) and exists only while the app is started with
-//! `--control`. A loopback port is **not** authentication: any process of this machine can drive the
-//! window while it is open, as with Local Vector's channel. What the commands may touch is
-//! confined by `--automation-read-root` when it is given.
+//! `--control`. Reaching the port is not enough to drive the window: every connection goes through
+//! the suite's gate (`craft_mcp::control_auth::Gate`), and its first line must be
+//! `{"id": ., "method": "auth", "params": {"token": .}}` with the run's token. A connection that
+//! does not send it is answered `authentication required` (or `busy`, when the gate's places are
+//! taken) and closed before any line it sent runs; at most [`craft_mcp::control_auth::AuthLimits`]
+//! `max_authenticated` (8) connections are served at once. The token is the one given with
+//! `--control-token`, else `LOCALPLAYER_CONTROL_TOKEN`, else a random one written for the real port
+//! to `control-PORT.token` in the user's folder ([`Control::start`]). When no token can be set up
+//! the channel does not open. What the commands may touch is confined by `--automation-read-root`
+//! when it is given.
 //!
-//! Requests are answered by the window's own frame ([`Control::pump`]): the listener threads only
+//! Requests are answered by the window's own frame ([`Control::pump`]): the connection threads only
 //! queue them, so the commands run with the app's state and the window stays responsive.
 
+use std::ffi::OsString;
 use std::io::{BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
+use craft_mcp::control_auth::{AcceptLoop, AuthLimits, ChannelName, Gate, GateEvent, ServerToken, Token};
 use craft_mcp::jsonrpc::{read_line_capped, write_line};
 use serde_json::{Value, json};
 
+/// The control channel's name in the suite's scheme: it names the token folder (`.localplayer`,
+/// `localplayer`) and the variable a chosen token may come from (`LOCALPLAYER_CONTROL_TOKEN`). It
+/// is the product's name: the binary is `local-player-rs`, but a channel name has no hyphen, and
+/// the `-rs` of the repository is not part of the product.
+pub const CHANNEL: &str = "localplayer";
+
+/// [`CHANNEL`] as the suite's [`ChannelName`]. (Not `channel`: that is `mpsc::channel` here.)
+pub fn channel_name() -> Result<ChannelName, String> {
+    ChannelName::new(CHANNEL)
+}
+
 /// Longest accepted request line: parameters carry paths, not documents.
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
-/// How many connections are served at once.
-pub const MAX_CONNECTIONS: usize = 8;
 /// Most requests one frame runs: a client flooding the port must not freeze the window.
 pub const MAX_PER_FRAME: usize = 64;
 
@@ -36,28 +53,65 @@ pub struct Request {
 }
 
 /// The listening control channel of a running app.
+///
+/// It owns the run's [`ServerToken`] and the gate's [`AcceptLoop`]. The app keeps the `Control` in
+/// its state (`PlayerApp::control`), which the main thread drops when the window closes: the loop
+/// stops, the port closes and the token file is removed. Nothing removes the file when the process
+/// is killed, when the session ends under it, or on a panic that does not unwind to the app's state:
+/// the file then stays until the next run on the same port replaces it. The app has no
+/// `std::process::exit` after the channel opens; one added later must drop the `Control` first.
 pub struct Control {
     port: u16,
     requests: Receiver<Request>,
+    // Field order is drop order: the loop stops before the token file goes.
+    _accepting: AcceptLoop,
+    token: ServerToken,
 }
 
 impl Control {
-    /// Listen on `127.0.0.1:port` (0 picks a free one). Fails when the port is taken, so a second
-    /// app started with the same port does not silently steal the requests.
-    pub fn start(port: u16) -> Result<Self, String> {
+    /// Listen on `127.0.0.1:port` with the run's token: `flag` (`--control-token`), else `variable`
+    /// (the value of `LOCALPLAYER_CONTROL_TOKEN`, which `main` took out of the environment first
+    /// thing; invalid is an error naming it), else a generated one written to the user's folder
+    /// (`%USERPROFILE%\.localplayer` on Windows, `$XDG_RUNTIME_DIR/localplayer` or
+    /// `~/.cache/localplayer` elsewhere) for the real port. Fails when the port is taken, so a second
+    /// app started with the same port does not silently steal the requests, and when no token can
+    /// be set up: the channel never opens without one.
+    pub fn start(port: u16, flag: Option<Token>, variable: Option<OsString>) -> Result<Self, String> {
+        let name = channel_name()?;
+        Self::start_with(port, AuthLimits::default(), |listener| ServerToken::establish_with_variable(&name, listener, flag, variable))
+    }
+
+    /// [`Control::start`] with the gate's `limits` and the token set up by `establish` on the bound
+    /// listener (tests: short limits, and `TestTokenDir::establish` on a temporary folder, never the
+    /// user's own).
+    pub fn start_with(port: u16, limits: AuthLimits, establish: impl FnOnce(&TcpListener) -> std::io::Result<ServerToken>) -> Result<Self, String> {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
             .map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e} (choose another port)"))?;
         let port = listener.local_addr().map_err(|e| format!("control listener: {e}"))?.port();
+        // The listener is dropped (the port closed) when this fails: no channel without a token.
+        let token = establish(&listener)
+            .map_err(|e| format!("cannot set up the control token for 127.0.0.1:{port}: {e} (the control channel stays closed)"))?;
+        for stale in token.stale_files() {
+            // A file an earlier run left, which a client may still read; never a token. Not
+            // `eprintln!`: it panics when the write fails, and with the token file written a panic
+            // that does not unwind would leave it behind.
+            let _ = writeln!(std::io::stderr(), "local-player-rs: {stale}");
+        }
+        let gate = Gate::with_limits(token.token().clone(), limits).on_event(reporter());
+        let refusing = gate.clone();
         let (tx, requests) = channel();
-        let connections = Arc::new(AtomicUsize::new(0));
-        std::thread::Builder::new()
-            .name("control-listener".into())
-            .spawn(move || accept_loop(listener, tx, connections))
+        let accepting = gate
+            .spawn(listener, move |reader, writer| serve_client(&refusing, reader, writer, &tx))
             .map_err(|e| format!("cannot start the control listener: {e}"))?;
-        Ok(Self { port, requests })
+        Ok(Self { port, requests, _accepting: accepting, token })
     }
 
-    /// The port the channel listens on (`--control 0` picks one).
+    /// The file the generated token was written to; `None` for a token the user chose.
+    pub fn token_file(&self) -> Option<&Path> {
+        self.token.file()
+    }
+
+    /// The port the channel listens on.
     pub fn port(&self) -> u16 {
         self.port
     }
@@ -81,34 +135,40 @@ impl Control {
     }
 }
 
-fn accept_loop(listener: TcpListener, tx: Sender<Request>, connections: Arc<AtomicUsize>) {
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
-        // fetch_add first, so two threads agreeing on the same count cannot both pass the limit.
-        if connections.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-            connections.fetch_sub(1, Ordering::SeqCst);
-            // No id: the client sent nothing this line answers, and `Remote` reads it as a refusal
-            // that ran nothing.
-            refuse(stream, "too many control connections");
-            continue;
+/// The gate's callback: what the user needs to hear (the listener failing, the machine out of
+/// threads), handed to a thread of its own that writes it to stderr. The callback runs on the
+/// gate's threads, the accepting one included, so it never writes itself: a write to stderr blocks
+/// when stderr is a full pipe, and a blocked accepting thread would hold the window's close in the
+/// loop's stop. It only `try_send`s to a bounded channel, dropping the line when the channel is
+/// full, and never panics. Floods and handshakes are routine and not logged. The writing thread
+/// ends when the gate (and with it the sender) is dropped; without a thread, nothing is logged.
+fn reporter() -> impl Fn(GateEvent) + Send + Sync + 'static {
+    let (report, reports) = std::sync::mpsc::sync_channel::<String>(64);
+    let logging = std::thread::Builder::new().name("control-log".into()).spawn(move || {
+        for line in reports {
+            // A failed write is dropped: a panic here would end the logging for a full pipe.
+            let _ = writeln!(std::io::stderr(), "local-player-rs: control: {line}");
         }
-        let tx = tx.clone();
-        let counter = Arc::clone(&connections);
-        let spawned = std::thread::Builder::new().name("control-client".into()).spawn(move || {
-            serve_client(stream, tx);
-            counter.fetch_sub(1, Ordering::SeqCst);
-        });
-        if spawned.is_err() {
-            connections.fetch_sub(1, Ordering::SeqCst);
+    });
+    // No thread: the receiver is gone and every `try_send` fails, which is the "nothing logged".
+    drop(logging);
+    move |event| {
+        let worth_saying = match &event {
+            GateEvent::AcceptFailed { retry_in, .. } => !retry_in.is_zero(),
+            GateEvent::NoThread { .. } => true,
+            _ => false,
+        };
+        if worth_saying {
+            // Full or closed: the line is dropped rather than waited for.
+            let _ = report.try_send(format!("{event:?}"));
         }
     }
 }
 
-/// Answer one client: one request per line, one reply per line, until it hangs up.
-fn serve_client(stream: TcpStream, tx: Sender<Request>) {
-    let Ok(read) = stream.try_clone() else { return };
-    let mut reader = BufReader::new(read);
-    let mut writer = stream;
+/// Answer one authenticated client: one request per line, one reply per line, until it hangs up
+/// or stays idle past the gate's idle timeout (600 s; the read fails and the connection closes
+/// without a word). `reader` may already hold a request sent in the same write as the token.
+fn serve_client(gate: &Gate, mut reader: BufReader<TcpStream>, mut writer: TcpStream, tx: &Sender<Request>) {
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -117,26 +177,26 @@ fn serve_client(stream: TcpStream, tx: Sender<Request>) {
             _ => return,
         }
         if line.len() > MAX_LINE_BYTES {
-            refuse(writer, "request line too long");
+            gate.refuse_and_close(&mut reader, &mut writer, "request line too long");
             return;
         }
         let request = match std::str::from_utf8(&line).map_err(|_| "the request is not UTF-8".to_string()).and_then(parse) {
             Ok(request) => request,
             Err(why) => {
-                refuse(writer, &why);
+                gate.refuse_and_close(&mut reader, &mut writer, &why);
                 return;
             }
         };
         let (reply_tx, reply_rx) = channel();
         let queued = Request { method: request.method, params: request.params, reply: reply_tx };
         if tx.send(queued).is_err() {
-            refuse(writer, "the app is closing");
+            gate.refuse_and_close(&mut reader, &mut writer, "the app is closing");
             return;
         }
         let outcome = match reply_rx.recv() {
             Ok(outcome) => outcome,
             Err(_) => {
-                refuse(writer, "the app closed the request");
+                gate.refuse_and_close(&mut reader, &mut writer, "the app closed the request");
                 return;
             }
         };
@@ -168,12 +228,6 @@ fn parse(line: &str) -> Result<Parsed, String> {
     let method = object.remove("method").and_then(|m| m.as_str().map(str::to_string)).ok_or("missing string `method`")?;
     let params = object.remove("params").unwrap_or(Value::Null);
     Ok(Parsed { id, method, params })
-}
-
-/// Tell the client why this line ran nothing, without an id (the connection is then closed).
-fn refuse(mut stream: TcpStream, why: &str) {
-    let _ = write_line(&mut stream, &json!({"ok": false, "error": why}).to_string());
-    let _ = stream.flush();
 }
 
 #[cfg(test)]
