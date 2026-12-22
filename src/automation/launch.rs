@@ -76,4 +76,34 @@ mod tests {
         let e = parse(&args(&["--automation-read-root", "in"])).unwrap_err();
         assert!(e.contains("confine the control channel") && e.contains("--control"), "{e}");
     }
+
+    #[test]
+    fn the_control_token_belongs_to_the_control_channel() {
+        let chosen = "a-token-the-user-chose-0123456789";
+        let launch = parse(&args(&["--control-token", chosen, "--control", "7979", "a.mkv"])).expect("a token with control");
+        assert_eq!(launch.token, Some(Token::parse(chosen).expect("a token")));
+        assert_eq!(launch.control, Some(7979));
+        assert_eq!(launch.args, ["a.mkv"]);
+        let inline = parse(&args(&["--control=7979", &format!("--control-token={chosen}")])).expect("inline");
+        assert!(inline.token.is_some());
+        assert!(inline.args.is_empty(), "the token never reaches the diagnostic CLI or the playlist: {:?}", inline.args);
+        assert!(parse(&args(&["--control", "7979"])).expect("no token").token.is_none());
+        let e = parse(&args(&["--control-token", chosen])).unwrap_err();
+        assert!(e.contains("--control PORT") && !e.contains(chosen), "{e}");
+    }
+
+    #[test]
+    fn an_invalid_control_token_is_refused_without_repeating_it() {
+        for bad in [
+            &["--control", "7979", "--control-token", "short"][..],
+            &["--control", "7979", "--control-token"],
+            &["--control", "7979", "--control-token", "--automation-read-root", "in"],
+        ] {
+            let e = parse(&args(bad)).unwrap_err();
+            assert!(e.contains("--control-token"), "{e}");
+            assert!(!e.contains("short"), "{e}");
+        }
+        let twice = ["--control", "7979", "--control-token", "a-token-the-user-chose-0123456789", "--control-token=another-token-0123456789"];
+        assert!(parse(&args(&twice)).unwrap_err().contains("twice"));
+    }
 }

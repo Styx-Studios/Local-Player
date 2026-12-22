@@ -1,33 +1,51 @@
 //! The three agent-native paths of the real binary: the MCP server on stdio, the headless script
-//! (`run --script`, with `"$N"` references) and `mcp --connect PORT` bridged to a running app.
+//! (`run --script`, with `"$N"` references) and `mcp --connect PORT` bridged to a running app
+//! through its authenticated control channel.
+//!
+//! Nothing here reads the user's profile, `LOCALPLAYER_CONTROL_TOKEN` or port 7979: every child
+//! runs with its user folders inside a `TestTokenDir`, which is removed when the test ends, also
+//! when an assertion fails. The window's own path (`--control`) reads no settings, preferences or
+//! media before it opens the channel (`src/main.rs`), so the same isolated `binary()` serves the two
+//! tests that start it, each on a path that ends before the window.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
+use craft_mcp::control_auth::testing::TestTokenDir;
+use craft_mcp::control_auth::{AcceptLoop, AuthLimits, ChannelName, Gate, GateEvent, HandshakeOutcome, Token};
 use serde_json::{Value, json};
 
-/// A folder with two media names, fresh per test (the playlist only looks at the extension).
-fn folder(tag: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("local-player-cli-{tag}-{nanos}"));
-    std::fs::create_dir_all(&dir).expect("temp folder");
+/// A temporary folder with two media names, removed when dropped (also when an assertion fails;
+/// the playlist only looks at the extension).
+fn folder(tag: &str) -> TestTokenDir {
+    let dir = TestTokenDir::new(&format!("local-player-cli-{tag}")).expect("temp folder");
     for name in ["a.mp4", "b.mkv"] {
-        std::fs::write(dir.join(name), b"not really media").expect("a media name");
+        std::fs::write(dir.path().join(name), b"not really media").expect("a media name");
     }
     dir
 }
 
-fn binary() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_local-player-rs"))
+/// The app's own binary, run as a user whose folders are inside `tmp` and without
+/// `LOCALPLAYER_CONTROL_TOKEN`: no test runs it with the user's real profile or variable.
+fn binary(tmp: &TestTokenDir) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_local-player-rs"));
+    tmp.isolate(&mut cmd, &channel());
+    cmd
+}
+
+fn channel() -> ChannelName {
+    ChannelName::new("localplayer").expect("the channel name")
 }
 
 /// The MCP server on stdio: one JSON-RPC line in, one reply line out.
 #[test]
 fn the_stdio_server_lists_the_tools_and_adds_a_folder() {
-    let dir = folder("stdio");
-    let mut child = binary().args(["mcp", "--headless"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("the app starts");
+    let tmp = folder("stdio");
+    let dir = tmp.path();
+    let mut child = binary(&tmp).args(["mcp", "--headless"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("the app starts");
     let mut stdin = child.stdin.take().expect("stdin");
     writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#).expect("write");
     writeln!(stdin, r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#).expect("write");
@@ -48,13 +66,13 @@ fn the_stdio_server_lists_the_tools_and_adds_a_folder() {
     let text = lines[2]["result"]["content"][0]["text"].as_str().unwrap_or_default();
     let state: Value = serde_json::from_str(text).expect("the tool answers JSON");
     assert_eq!(state["state"]["count"], 2, "{state}");
-    std::fs::remove_dir_all(dir).ok();
 }
 
 /// `run --script`: a JSON array of steps, one result per line, `"$N.path"` taken from a step.
 #[test]
 fn a_script_runs_steps_and_shares_results_by_reference() {
-    let dir = folder("script");
+    let tmp = folder("script");
+    let dir = tmp.path();
     let script = dir.join("job.json");
     let steps = json!([
         {"command": "playlist.add_folder", "params": {"path": dir.to_string_lossy()}},
@@ -62,7 +80,7 @@ fn a_script_runs_steps_and_shares_results_by_reference() {
         {"id": "playlist.clear"},
     ]);
     std::fs::write(&script, steps.to_string()).expect("the script");
-    let output = binary().args(["run", "--script", script.to_string_lossy().as_ref()]).output().expect("the app runs");
+    let output = binary(&tmp).args(["run", "--script", script.to_string_lossy().as_ref()]).output().expect("the app runs");
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let lines: Vec<Value> = String::from_utf8_lossy(&output.stdout).lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
     assert_eq!(lines.len(), 3, "one line per step: {}", String::from_utf8_lossy(&output.stdout));
@@ -72,66 +90,254 @@ fn a_script_runs_steps_and_shares_results_by_reference() {
     // A step that fails stops the script, named by its index.
     std::fs::write(&script, json!([{"id": "playlist.add_file", "params": {"path": dir.join("nope.mp4").to_string_lossy()}}]).to_string())
         .expect("the script");
-    let failed = binary().args(["run", "--script", script.to_string_lossy().as_ref()]).output().expect("the app runs");
+    let failed = binary(&tmp).args(["run", "--script", script.to_string_lossy().as_ref()]).output().expect("the app runs");
     assert!(!failed.status.success());
     assert!(
         String::from_utf8_lossy(&failed.stdout).contains("local-player-rs: step 0 (playlist.add_file)"),
         "{}",
         String::from_utf8_lossy(&failed.stdout)
     );
-    std::fs::remove_dir_all(dir).ok();
 }
 
-/// `mcp --connect PORT`: the MCP server bridged to the app behind a loopback control channel.
+/// What the stand-in app saw: how each handshake ended, and the methods asked after one passed.
+#[derive(Debug, Default)]
+struct Seen {
+    handshakes: Vec<HandshakeOutcome>,
+    methods: Vec<String>,
+}
+
+/// A stand-in app behind the suite's gate, as the window uses it: it answers every authenticated
+/// request with the same body, stamped with its own method.
+struct StandIn {
+    port: u16,
+    seen: Arc<Mutex<Seen>>,
+    _accepting: AcceptLoop,
+}
+
+impl StandIn {
+    /// Serve `listener` with `token`, short limits (a test never waits 10 s for a handshake).
+    fn start(listener: TcpListener, token: Token) -> Self {
+        let port = listener.local_addr().expect("local addr").port();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let limits = AuthLimits { timeout: Duration::from_secs(2), refused_grace: Duration::from_millis(50), ..AuthLimits::default() };
+        let events = Arc::clone(&seen);
+        let gate = Gate::with_limits(token, limits).on_event(move |event| {
+            if let GateEvent::Handshake(outcome) = event {
+                events.lock().unwrap_or_else(PoisonError::into_inner).handshakes.push(outcome);
+            }
+        });
+        let methods = Arc::clone(&seen);
+        let accepting = gate
+            .spawn(listener, move |mut reader, mut writer| {
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let Ok(request) = serde_json::from_str::<Value>(line.trim()) else { return };
+                    methods.lock().unwrap_or_else(PoisonError::into_inner).methods.push(request["method"].as_str().unwrap_or_default().to_string());
+                    let reply = json!({"id": request["id"], "ok": true, "result": {"reached": request["method"]}});
+                    if writeln!(writer, "{reply}").and_then(|()| writer.flush()).is_err() {
+                        return;
+                    }
+                }
+            })
+            .expect("the accept loop");
+        Self { port, seen, _accepting: accepting }
+    }
+
+    /// The handshakes and methods seen, once `want` holds or after 2 s.
+    fn seen(&self, want: impl Fn(&Seen) -> bool) -> (Vec<HandshakeOutcome>, Vec<String>) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            {
+                let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+                if want(&seen) || Instant::now() >= deadline {
+                    return (seen.handshakes.clone(), seen.methods.clone());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn loopback() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").expect("a free port")
+}
+
+/// Run `mcp` with `args` as a user whose folders are inside `tmp`, send one `command_run` of
+/// `playback.toggle`, and return its stdout and stderr.
+fn bridge(tmp: &TestTokenDir, args: &[&str]) -> (String, String) {
+    let mut cmd = binary(tmp);
+    cmd.arg("mcp").args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("the app starts");
+    let mut stdin = child.stdin.take().expect("stdin");
+    // The bridge may refuse before it reads anything: a closed pipe is then not this test's error.
+    let _ = writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"command_run","arguments":{{"id":"playback.toggle"}}}}}}"#
+    );
+    let _ = stdin.flush();
+    drop(stdin);
+    let output = child.wait_with_output().expect("the bridge ends");
+    (String::from_utf8_lossy(&output.stdout).into_owned(), String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
+/// `mcp --connect PORT`: the MCP server bridged to the app behind its authenticated loopback
+/// channel. With no token given, the bridge reads the file the app generated for that port in the
+/// user's folder (here the child's own), so the usual case needs nothing by hand.
 #[test]
 fn connect_bridges_the_mcp_server_to_a_running_app() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
-    let port = listener.local_addr().expect("local addr").port();
-    // The stand-in app: answers every request with the same body, stamped with its own method.
-    let app = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().expect("the bridge connects");
-        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-        let mut writer = stream;
-        let mut seen = vec![];
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                return seen;
-            }
-            let request: Value = serde_json::from_str(line.trim()).expect("a request line");
-            seen.push(request["method"].as_str().unwrap_or_default().to_string());
-            let reply = json!({"id": request["id"], "ok": true, "result": {"reached": request["method"]}});
-            writeln!(writer, "{reply}").expect("reply");
-            writer.flush().expect("flush");
-        }
-    });
-    let mut child = binary()
-        .args(["mcp", "--connect", &port.to_string()])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the app starts");
-    let mut stdin = child.stdin.take().expect("stdin");
-    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"command_run","arguments":{{"id":"playback.toggle"}}}}}}"#)
-        .expect("write");
-    stdin.flush().expect("flush");
-    drop(stdin);
-    let mut stdout = String::new();
-    child.stdout.take().expect("stdout").read_to_string(&mut stdout).expect("read");
-    let _ = child.wait();
+    let tmp = TestTokenDir::new("connect").expect("temp folder");
+    let listener = loopback();
+    let token = Token::generate().expect("a token");
+    tmp.child_tokens(&channel()).write_for(&listener, &token).expect("the app's token file");
+    let app = StandIn::start(listener, token);
+    let (stdout, stderr) = bridge(&tmp, &["--connect", &app.port.to_string()]);
     let reply: Value = serde_json::from_str(stdout.lines().next().unwrap_or_default()).expect("a reply");
-    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(reply["result"]["isError"], false, "{reply} {stderr}");
     let text = reply["result"]["content"][0]["text"].as_str().unwrap_or_default();
     assert!(text.contains("command.execute"), "the call reached the app: {text}");
-    let seen = app.join().expect("the stand-in app");
-    assert_eq!(seen, ["command.execute"]);
+    let (handshakes, methods) = app.seen(|s| !s.methods.is_empty());
+    assert_eq!(handshakes, [HandshakeOutcome::Authenticated]);
+    assert_eq!(methods, ["command.execute"]);
 }
 
-/// A host that isn't loopback never gets a connection.
+/// `--control-token` and `--control-token-file` name the token by hand (an app started with
+/// `--control-token`, or whose file is elsewhere).
+#[test]
+fn connect_takes_the_token_from_the_flag_or_a_named_file() {
+    let tmp = TestTokenDir::new("flag").expect("temp folder");
+    let chosen = "a-token-the-user-chose-0123456789";
+    let app = StandIn::start(loopback(), Token::parse(chosen).expect("a token"));
+    let (stdout, stderr) = bridge(&tmp, &["--connect", &app.port.to_string(), "--control-token", chosen]);
+    assert!(stdout.contains(r#""isError":false"#), "{stdout} {stderr}");
+    assert_eq!(app.seen(|s| !s.methods.is_empty()).1, ["command.execute"]);
+
+    let listener = loopback();
+    let token = Token::generate().expect("a token");
+    let file = tmp.tokens().write_for(&listener, &token).expect("a token file elsewhere");
+    let app = StandIn::start(listener, token);
+    let (stdout, stderr) = bridge(&tmp, &["--connect", &app.port.to_string(), "--control-token-file", file.to_string_lossy().as_ref()]);
+    assert!(stdout.contains(r#""isError":false"#), "{stdout} {stderr}");
+    assert_eq!(app.seen(|s| !s.methods.is_empty()).1, ["command.execute"]);
+}
+
+/// A wrong token is refused by the app and nothing the bridge would send runs; the bridge says
+/// so and never repeats the token.
+#[test]
+fn connect_with_a_wrong_token_runs_nothing() {
+    let tmp = TestTokenDir::new("wrong").expect("temp folder");
+    let app = StandIn::start(loopback(), Token::generate().expect("a token"));
+    let wrong = "not-the-token-of-this-app-0123456789";
+    let (stdout, stderr) = bridge(&tmp, &["--connect", &app.port.to_string(), "--control-token", wrong]);
+    assert!(stderr.contains("refused the control token") && stdout.is_empty(), "errors go to stderr, never the JSON-RPC stdout: {stdout} {stderr}");
+    assert!(!stdout.contains(wrong) && !stderr.contains(wrong), "the token is never printed: {stdout} {stderr}");
+    let (handshakes, methods) = app.seen(|s| !s.handshakes.is_empty());
+    assert_eq!(handshakes, [HandshakeOutcome::Refused]);
+    assert_eq!(methods, Vec::<String>::new());
+}
+
+/// With no token anywhere (no flag, no variable, no file for the port) the bridge never connects:
+/// it names where it looked.
+#[test]
+fn connect_without_a_token_never_connects() {
+    let tmp = TestTokenDir::new("none").expect("temp folder");
+    let app = StandIn::start(loopback(), Token::generate().expect("a token"));
+    let (stdout, stderr) = bridge(&tmp, &["--connect", &app.port.to_string()]);
+    assert!(stderr.contains("LOCALPLAYER_CONTROL_TOKEN") && stderr.contains(&format!("control-{}.token", app.port)), "{stdout} {stderr}");
+    assert!(stdout.is_empty(), "nothing but JSON-RPC on stdout: {stdout}");
+    // Had it dialed, the gate would have ended a handshake (at least `Closed`) by now.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(app.seen(|_| true), (vec![], vec![]));
+}
+
+/// The token flags are checked: an invalid token is refused without being repeated, and the flags
+/// belong to `--connect` (a headless server has no channel; without `--connect` a chosen token
+/// would go to the default port, which is every app's).
+#[test]
+fn the_token_flags_are_checked() {
+    let tmp = TestTokenDir::new("flags").expect("temp folder");
+    let short = "short-token";
+    let (stdout, stderr) = bridge(&tmp, &["--connect", "1", "--control-token", short]);
+    assert!(stderr.contains("--control-token") && stderr.contains("at least 16 bytes") && !stderr.contains(short), "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    let chosen = "a-token-the-user-chose-0123456789";
+    let (stdout, stderr) = bridge(&tmp, &["--headless", "--control-token", chosen]);
+    assert!(stderr.contains("--connect") && !stderr.contains(chosen) && stdout.is_empty(), "{stdout} {stderr}");
+    let (stdout, stderr) = bridge(&tmp, &["--control-token", chosen]);
+    assert!(stderr.contains("need --connect PORT") && !stderr.contains(chosen) && stdout.is_empty(), "{stdout} {stderr}");
+}
+
+/// A host that isn't loopback never gets a connection; the error goes to stderr, and stdout (the
+/// MCP client's JSON-RPC channel) stays empty.
 #[test]
 fn connect_refuses_a_host_that_is_not_loopback() {
-    let output = binary().args(["mcp", "--connect", "192.168.1.5:7979"]).stdin(Stdio::null()).output().expect("the app runs");
+    let tmp = TestTokenDir::new("not-loopback").expect("temp folder");
+    let output = binary(&tmp).args(["mcp", "--connect", "192.168.1.5:7979"]).stdin(Stdio::null()).output().expect("the app runs");
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("the control channel is loopback only"), "{}", String::from_utf8_lossy(&output.stdout));
+    let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(stderr.contains("the control channel is loopback only") && stdout.is_empty(), "{stdout} {stderr}");
+}
+
+/// Run the window's binary on a path that must end before any window opens, and kill it if it
+/// is still running after `within` (a regression that reached the window fails here, and the
+/// window does not stay open).
+fn exits_before_the_window(cmd: &mut Command, within: Duration) -> std::process::Output {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("the app starts");
+    let deadline = Instant::now() + within;
+    loop {
+        if child.try_wait().expect("the app's status").is_some() {
+            return child.wait_with_output().expect("the app's output");
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the app was still running after {within:?}: it went on towards the window");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A free port now (the listener is let go).
+fn free_port() -> u16 {
+    loopback().local_addr().expect("local addr").port()
+}
+
+/// An invalid `LOCALPLAYER_CONTROL_TOKEN` with `--control` stops the app before the window: exit 1,
+/// the variable named, its value never repeated.
+#[test]
+fn an_invalid_token_variable_stops_the_control_channel_before_the_window() {
+    let tmp = TestTokenDir::new("bad-variable").expect("temp folder");
+    let bad = "short-value";
+    let port = free_port().to_string();
+    let output = exits_before_the_window(binary(&tmp).env("LOCALPLAYER_CONTROL_TOKEN", bad).args(["--control", &port]), Duration::from_secs(20));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("LOCALPLAYER_CONTROL_TOKEN") && !stderr.contains(bad), "{stderr}");
+    assert!(stderr.contains("control token") && stderr.contains("stays closed"), "{stderr}");
+}
+
+/// On a port the test holds, the app stops at the port (`cannot listen`) before any token is set
+/// up, so an invalid variable is neither named nor printed. That the flag wins over the variable
+/// is the lib's own test (`the_flag_wins_over_the_variable`); this one does not show it.
+#[test]
+fn a_taken_port_stops_the_app_before_the_token_and_the_variable_is_not_printed() {
+    let tmp = TestTokenDir::new("flag-wins").expect("temp folder");
+    let held = loopback();
+    let port = held.local_addr().expect("local addr").port().to_string();
+    let output = exits_before_the_window(
+        binary(&tmp).env("LOCALPLAYER_CONTROL_TOKEN", "short-value").args([
+            "--control",
+            &port,
+            "--control-token",
+            "a-token-the-test-chose-0123456789",
+        ]),
+        Duration::from_secs(20),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("cannot listen on 127.0.0.1") && !stderr.contains("LOCALPLAYER_CONTROL_TOKEN"), "{stderr}");
+    assert!(!stderr.contains("a-token-the-test-chose") && !stderr.contains("short-value"), "{stderr}");
+    drop(held);
 }

@@ -180,3 +180,7 @@ fn commands(args: &[String]) -> Result<(), String> {
     let _ = writeln!(out, "{}", serde_json::to_string_pretty(&list).unwrap_or_default());
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "cli_tests.rs"]
+mod tests;

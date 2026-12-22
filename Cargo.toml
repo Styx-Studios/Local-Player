@@ -124,6 +124,9 @@ craft-a11y = { path = "libs/craft-libs/crates/a11y" }
 # Valida o WGSL do vídeo na CPU: um erro no shader derrubaria o app no
 # arranque, não na hora de pintar. `naga` já está no lock (dependência do wgpu).
 naga = { version = "30", features = ["wgsl-in"] }
+# The control channel's test support (`control_auth::testing`): temporary token folders and an
+# isolated child, so no test reads the user's profile, `LOCALPLAYER_CONTROL_TOKEN` or port 7979.
+craft-mcp = { path = "libs/craft-libs/crates/mcp", features = ["testing"] }
 
 [target.'cfg(windows)'.dependencies]
 # ShellExecuteW (ação "Download" do prompt do updater). Diálogo nativo de
