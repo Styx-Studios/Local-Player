@@ -149,12 +149,17 @@ is refused before connecting). The channel is authenticated with the suite's `cr
 - **Gate events** (`on_event`) run on the gate's threads, the accepting one included: the callback only
   `try_send`s the two worth saying (a failing listener, no thread for a connection) to a bounded channel, and a
   `control-log` thread writes them, so a full stderr pipe never blocks the accept loop (nor the window's close,
-  which waits for it). After the channel opens, `main`'s messages use `let _ = writeln!(stderr)`, never
-  `eprintln!`, which panics on a failed write.
+  which waits for it). The messages of the channel's opening (its port, where the token is, a stale token file)
+  use `let _ = writeln!(stderr)`, so a failed write never panics. The app's other messages while it runs still use
+  `eprintln!`, which panics on one; they count on `panic = "unwind"`: on the main thread the unwinding drops the
+  `Control`, which removes the token file, and on another thread the panic ends that thread alone.
+- **Unknown options** are named without their value (`cli::option_name` cuts at the first `=`), in `mcp`, `run`,
+  `commands` and the diagnostic CLI: the value may be a token behind a mistyped or misplaced flag.
 - **Tests** never touch the real profile, variable or port 7979: `craft_mcp::control_auth::testing::TestTokenDir`
   (dev-dependency feature `testing`) for the server's token, the client's lookup, `mcp`'s decision
   (`TestTokenDir::reach_app`, with a free port as the default one) and the isolated child in
-  `tests/agent_native.rs`, whose `binary()` is always isolated; the gate's limits are short in tests. The window's
+  `tests/agent_native.rs`, whose `binary()` is always isolated (the token's folders, and the settings, resume and
+  log folders through `APPDATA`, `LOCALAPPDATA`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME`); the gate's limits are short in tests. The window's
   own binary is started with `--control` only on the two paths that end before the window (an invalid variable;
   a port the test holds, where the app stops before any token is set up and prints nothing of the variable),
   each under a deadline that kills it if it goes on. Before the channel, the window's path reads no settings,
