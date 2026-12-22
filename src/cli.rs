@@ -46,6 +46,12 @@ impl HwPolicy {
     }
 }
 
+/// What an "unknown option" message may repeat of `arg`: its name, cut at the first `=`. The value
+/// may be a token (`--control-token=…` given to a command that takes none, or a mistyped flag).
+pub(crate) fn option_name(arg: &str) -> &str {
+    arg.split_once('=').map_or(arg, |(name, _)| name)
+}
+
 /// Interpreta os args (sem o nome do programa). `Err` = uso incorreto.
 pub fn parse(args: &[String]) -> Result<Command, String> {
     let mut probe: Option<String> = None;
@@ -88,7 +94,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 }
                 i += 1;
             }
-            other if other.starts_with("--") => return Err(format!("opção desconhecida: {other}")),
+            other if other.starts_with("--") => return Err(format!("opção desconhecida: {}", option_name(other))),
             _ => {}
         }
         i += 1;

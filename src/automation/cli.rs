@@ -18,7 +18,7 @@ use super::catalogue;
 use super::control::channel_name;
 use super::mcp::{Automation, Backend};
 use super::session::Session;
-use crate::cli::output;
+use crate::cli::{option_name, output};
 
 /// How the agent-native command line is used (the window's own help is `--help` of [`crate::cli`]).
 pub const USAGE: &str = "\
@@ -133,7 +133,7 @@ fn backend(
             "--connect" => connect = Some(it.next().ok_or("--connect needs an address")?.clone()),
             other if other.starts_with("--connect=") => connect = Some(other.trim_start_matches("--connect=").to_string()),
             "--headless" => headless = true,
-            other => return Err(format!("unknown mcp option `{other}`")),
+            other => return Err(format!("unknown mcp option `{}`", option_name(other))),
         }
     }
     let roots = flags.roots()?;
@@ -195,7 +195,7 @@ fn batch(args: &[String]) -> Result<(), String> {
                 steps.extend(parsed.into_iter().map(|c| (c.id, c.params)));
                 params_for = None;
             }
-            other => return Err(format!("unknown run option `{other}`")),
+            other => return Err(format!("unknown run option `{}`", option_name(other))),
         }
     }
     let mut out = output();
@@ -219,7 +219,7 @@ fn commands(args: &[String]) -> Result<(), String> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--search" => search = Some(it.next().cloned().ok_or("--search needs text")?),
-            other => return Err(format!("unknown commands option `{other}`")),
+            other => return Err(format!("unknown commands option `{}`", option_name(other))),
         }
     }
     let list = Value::Array(catalogue::search(search.as_deref(), false));
