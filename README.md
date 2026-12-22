@@ -103,7 +103,14 @@ Security notes, all checkable in this repository:
 
 - The container readers and the video decoders (H.264, HEVC, AV1, VP8, VP9) contain no `unsafe`
   code. In the player itself, `unsafe` appears only in calls to the Windows API (console, thread
-  priority, opening a link); the hardware decoding layer uses it to talk to the OS video APIs.
+  priority, opening a link) and in one line at start, which takes the control channel's token
+  variable out of the app's own environment before any of its threads exists; the hardware decoding
+  layer uses it to talk to the OS video APIs.
+- The control channel for scripts and agents (`--control PORT`, off unless asked for) listens on
+  loopback only and runs nothing for a connection that does not first send its token. When the app
+  generated its token (no `--control-token`, no `LOCALPLAYER_CONTROL_TOKEN`),
+  `local-player-rs mcp --connect PORT` reads it from the file the app wrote for that port, so the same
+  user on the same machine passes nothing by hand ([AGENTS.md](AGENTS.md)).
 - TLS for the update check is pure Rust (rustls with RustCrypto); no `ring`, `aws-lc` or OpenSSL.
 - Releases are built by GitHub Actions from a tagged commit with locked dependencies, checked by
   `cargo-deny`.

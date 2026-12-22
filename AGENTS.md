@@ -101,13 +101,73 @@ playlist (`playlist.add_file`/`add_folder`/`clear`) — and reads container meta
 transport, seek, volume, subtitles, viewport, dialogs and quit say `appOnly` and headless refuses them,
 pointing to live mode (`src/automation/session.rs`, the same commands in the window through `src/live.rs`).
 
-Live mode: `local-player-rs --control PORT` opens the JSON channel on `127.0.0.1` and
+Live mode: `local-player-rs --control PORT` (1 to 65535) opens the JSON channel on `127.0.0.1` and
 `local-player-rs mcp --connect PORT` attaches MCP to it (bare port = loopback; a host that is not loopback
-is refused before connecting). `--automation-read-root DIR`/`--automation-write-root DIR`
+is refused before connecting). The channel is authenticated with the suite's `craft_mcp::control_auth`
+(`src/automation/control.rs`; the rules are the README of `libs/craft-libs/crates/mcp`):
+
+- **Handshake.** The first line of every connection must be `{"id":…,"method":"auth","params":{"token":"…"}}`.
+  A wrong or missing token, or no line within 10 s, is answered `authentication required` and closed before any
+  line it sent runs. Two refusals say `busy` instead: a connection still waiting when the gate needs its place
+  (16 waiting at once; the oldest gives way), and a ninth authenticated connection (8 are served at once).
+- **The token.** `--control-token TOKEN` (at least 16 bytes of UTF-8), else `LOCALPLAYER_CONTROL_TOKEN`, else a
+  random one written to `control-PORT.token` for the port the listener really has, in
+  `%USERPROFILE%\.localplayer` on Windows (the profile's ACL: the user, the administrators and `SYSTEM` can read
+  it) or `$XDG_RUNTIME_DIR/localplayer` / `~/.cache/localplayer` elsewhere (0600 in a 0700 folder). The channel
+  name is `localplayer` (`control::CHANNEL`): the product's name, without the binary's hyphen and `-rs`. When no
+  token can be set up (an invalid variable, no user folder, a folder that is a link) the app does not start, as
+  with a taken port; the reason goes to stderr.
+- **The variable never reaches a child.** `main` takes `LOCALPLAYER_CONTROL_TOKEN` out of its own environment as
+  its first statement, in every mode (the update helper's too: `var_os` and `remove_var`, before any thread of
+  the program exists), and hands the value over: to the window's channel
+  (`ServerToken::establish_with_variable`) and to `mcp` (`reach_app_with_variable`). The system's opener
+  (`ShellExecuteW`, `xdg-open`, which also gets `env_remove`), the updater's helper, the file picker and the
+  decoders' native libraries never inherit it. An invalid value is an error only where the suite's lib reads it:
+  with `--control` and no `--control-token`, and in `mcp` without `--connect` or with `--connect` and no token
+  flag; `--headless`, a root flag, `--control-token` and `--control-token-file` never read it. On Linux the
+  process's initial environment stays readable in `/proc/PID/environ` by the same user.
+- **The file's life.** The `Control` (in `PlayerApp::control`) owns the `ServerToken` and the gate's
+  `AcceptLoop`; the main thread drops it when the window closes, which stops the channel and removes the file.
+  Nothing removes it when the process is killed, the session ends under it, or a panic does not unwind to the
+  app's state (the release profile keeps `panic = "unwind"` for the engine's `catch_unwind`): the file then stays
+  until the next run on the same port replaces it (or, with a chosen token, removes it). Every path that leaves
+  by `std::process::exit` (the update helper, `mcp`/`run`/`commands`, `--probe`/`--bench`/`--help`/`--version`,
+  the argument mistakes) is taken before the channel opens, and nothing calls `std::process::exit` after it; an
+  exit path added there must drop the `Control` first.
+- **Idle connections.** An authenticated connection that sends nothing for 600 s is closed by the app without a
+  word; `Remote` (the `mcp` bridge) notices and reconnects, with the token, at its next call.
+- **The client.** `mcp --connect PORT` sends `--control-token TOKEN`, else the token in `--control-token-file FILE`,
+  else `LOCALPLAYER_CONTROL_TOKEN`, else the file the app generated for that port, so an agent of the same user
+  needs no flag when the app's token was generated (a token chosen with the flag or the variable writes no file:
+  the client then needs it too). The token flags need `--connect`. `mcp` without `--connect` drives the app at
+  127.0.0.1:7979 only when this app's generated file for that port is there, sending only that file's token.
+  Otherwise it runs headless, with the reason on stderr (`local-player-rs: headless (…)`): no such file, nothing
+  listening there, or something there that is not this app's channel. It is an error instead when the variable
+  is not a token, the file cannot be read, or the app is busy (or takes the token and closes without a word).
+  Every `mcp` error goes to stderr: stdout is the client's JSON-RPC channel. "start the app with
+  `--control PORT`" is said only when nothing listens at a port given with `--connect`.
+- **Gate events** (`on_event`) run on the gate's threads, the accepting one included: the callback only
+  `try_send`s the two worth saying (a failing listener, no thread for a connection) to a bounded channel, and a
+  `control-log` thread writes them, so a full stderr pipe never blocks the accept loop (nor the window's close,
+  which waits for it). After the channel opens, `main`'s messages use `let _ = writeln!(stderr)`, never
+  `eprintln!`, which panics on a failed write.
+- **Tests** never touch the real profile, variable or port 7979: `craft_mcp::control_auth::testing::TestTokenDir`
+  (dev-dependency feature `testing`) for the server's token, the client's lookup, `mcp`'s decision
+  (`TestTokenDir::reach_app`, with a free port as the default one) and the isolated child in
+  `tests/agent_native.rs`, whose `binary()` is always isolated; the gate's limits are short in tests. The window's
+  own binary is started with `--control` only on the two paths that end before the window (an invalid variable;
+  a port the test holds, where the app stops before any token is set up and prints nothing of the variable),
+  each under a deadline that kills it if it goes on. Before the channel, the window's path reads no settings,
+  preferences or media (those come after it), so the isolated `binary()` is enough there. A channel that opens
+  leads to the window, so the binary's open channel is left to the pass in a window.
+
+`--automation-read-root DIR`/`--automation-write-root DIR`
 (repeatable, `--flag=DIR`) confine the files the commands read and write; a kind without a
 root grants none of that access and, with no flag at all, there is no confinement. With an app running, the
-flags go to the app. `--probe`, `--bench`, `--help` and `--version` stay in the diagnostic CLI.
-All three paths have tests in `tests/agent_native.rs`.
+flags go to the app (`local-player-rs --control PORT --automation-read-root DIR …`). `--probe`, `--bench`,
+`--help` and `--version` stay in the diagnostic CLI. All three paths have tests in `tests/agent_native.rs`. On
+Windows the release binary is a GUI-subsystem binary: the control channel's messages on stderr have no console
+(a token that cannot be set up is not shown in a window).
 
 ## Upstream and the `<root>/storytold` folder
 
