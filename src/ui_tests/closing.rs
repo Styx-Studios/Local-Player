@@ -302,7 +302,53 @@ fn the_position_is_saved_while_the_film_plays() {
     let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(6)) else { return };
     app.last_resume_save = long_ago;
     let mut harness = harness(app);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while saved_position(&folder, FILM).is_none() {
+        assert!(Instant::now() < deadline, "the position was not saved");
+        harness.run_steps(1);
+    }
+    assert_eq!(saved_position(&folder, FILM), Some(77.0));
+}
+
+/// The disk is busy when the time to save comes: the frame doesn't wait for it, and the window that closes meanwhile
+/// leaves its last position, not the one that the thread had.
+#[test]
+fn closing_while_the_thread_saves_keeps_the_last_position() {
+    let folder = scratch("closing-thread");
+    let mut app = playing(&folder, FILM, 77.0);
+    let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(6)) else { return };
+    app.last_resume_save = long_ago;
+    let other = std::fs::File::options().create(true).truncate(false).write(true).open(folder.join("resume.lock")).expect("the lock's file");
+    other.lock().expect("another window is saving");
+    let mut harness = harness(app);
     harness.run_steps(1);
+    assert!(!harness.state().save_failed, "the frame waited for the file, in vain");
+    harness.state_mut().handle_engine_event(Event::PositionHint { position: 82.0, duration: 3600.0 });
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        drop(other);
+    });
+    drop(harness);
+    release.join().expect("the other window");
+    assert_eq!(saved_position(&folder, FILM), Some(82.0));
+}
+
+/// The save of the thread fails: the log says so, once, as it does for one made here.
+#[test]
+fn a_save_of_the_thread_that_failed_is_told() {
+    let folder = scratch("thread-refused");
+    let mut app = playing(&folder, FILM, 77.0);
+    let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(6)) else { return };
+    app.last_resume_save = long_ago;
+    std::fs::create_dir(folder.join("resume.json")).expect("a folder where the file goes");
+    let mut harness = harness(app);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !harness.state().save_failed {
+        assert!(Instant::now() < deadline, "nothing was told");
+        harness.run_steps(1);
+    }
+    std::fs::remove_dir(folder.join("resume.json")).expect("the folder goes");
+    drop(harness);
     assert_eq!(saved_position(&folder, FILM), Some(77.0));
 }
 
@@ -318,7 +364,7 @@ fn what_could_not_be_saved_is_told_and_tried_again() {
     }
     app.status.clear();
     app.remember_current();
-    app.save_positions(crate::files::Care::Quick);
+    app.save_positions();
     assert!(app.status.is_empty() && app.save_failed, "{:?}", app.status);
     app.set_mode(&egui::Context::default(), ThemeMode::Light);
     assert!(app.status.starts_with("the settings could not be saved") && app.status_warn, "{:?}", app.status);

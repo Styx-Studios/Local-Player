@@ -79,12 +79,13 @@ changing anything:** the rules below are the summary, not the whole.
   file of that name in the current folder comes first)
 - What the app remembers: `config.json` (`src/prefs.rs`), `player.json`, `playlist.json` and `resume.json`
   (`src/resume.rs`), all through `store::update`: only what changed in this window, over what the file has now, under
-  `<name>.lock`, through `files::replace` (temporary file in the same folder and rename). What this version doesn't know
-  in a file stays there, and an unreadable one is copied to `<name>.unreadable.json` first. Positions merge file by
-  file; the list of `playlist.json` is one choice, and of two windows that change it the last one's stays. The save of
-  the position every 5 seconds is `Care::Quick`: on the UI thread, with no flush to the disk and no wait for a held
-  file. A failed save stays pending and goes with the next one; a choice says so in the status line, a position in the
-  session log
+  `<name>.lock`, through `files::replace` (temporary file in the same folder, flushed to the disk, and rename: a power cut
+  leaves the old file or the new one). What this version doesn't know in a file stays there, and an unreadable one is
+  copied to `<name>.unreadable.json` first. Positions merge file by file; the list of `playlist.json` is one choice, and
+  of two windows that change it the last one's stays. The save of the position every 5 seconds runs on one thread
+  (`src/writer.rs`), as the flush of a slow disk would be a late frame; a stop, the end of a track, closing and the end
+  of the session save on the UI thread after `Writer::overtake`, so the older position never lands on the newer one. A
+  failed save stays pending and goes with the next one; a choice says so in the status line, a position in the session log
 - A position is remembered only while the engine has the file open (`PlayerApp::opened`): a file that does not open, and
   a window closed after a stop, leave the saved one alone
 - Closing: the updater closes the app without asking, so its card is drawn by `update_step` with

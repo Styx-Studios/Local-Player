@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
-use crate::files::{self, Care};
+use crate::files;
 
 pub type Fields = Map<String, Value>;
 
@@ -51,12 +51,12 @@ const LOCK_WAIT: Duration = Duration::from_millis(500);
 
 /// Changes the file at `path` with `edit`, which gets its fields as they are now and whether the file is new, and
 /// returns what was written. A file that can't be understood is copied to `<name>.unreadable.json` before it is written
-/// over, and one that can't be read is left alone.
-pub fn update(path: &Path, care: Care, edit: impl FnOnce(&mut Fields, bool)) -> Result<Fields> {
+/// over, and one that can't be read, or whose `edit` gives up, is left alone.
+pub fn update(path: &Path, edit: impl FnOnce(&mut Fields, bool) -> Result<()>) -> Result<Fields> {
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
-    let _saving = lock(path, care)?;
+    let _saving = lock(path)?;
     let on_disk = match read(path)? {
         OnDisk::Object(fields) => Some(fields),
         OnDisk::Nothing => None,
@@ -67,22 +67,22 @@ pub fn update(path: &Path, care: Care, edit: impl FnOnce(&mut Fields, bool)) -> 
     };
     let new = on_disk.is_none();
     let mut fields = on_disk.unwrap_or_default();
-    edit(&mut fields, new);
+    edit(&mut fields, new)?;
     let text = serde_json::to_string_pretty(&fields)?;
-    files::replace(path, care, |to| fs::write(to, text))?;
+    files::replace(path, |to| fs::write(to, text))?;
     Ok(fields)
 }
 
 /// One window at a time between reading the file and writing it. The system lets go of the lock with its holder, also
 /// after a crash. `None` where the folder's file system has no locks: better to save without one.
-fn lock(path: &Path, care: Care) -> Result<Option<File>> {
+fn lock(path: &Path) -> Result<Option<File>> {
     let file = File::options().create(true).write(true).truncate(false).open(path.with_extension("lock"))?;
     let started = Instant::now();
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(Some(file)),
             Err(TryLockError::Error(_)) => return Ok(None),
-            Err(TryLockError::WouldBlock) if care == Care::Sure && started.elapsed() < LOCK_WAIT => std::thread::sleep(Duration::from_millis(10)),
+            Err(TryLockError::WouldBlock) if started.elapsed() < LOCK_WAIT => std::thread::sleep(Duration::from_millis(10)),
             Err(TryLockError::WouldBlock) => return Err(Error::new(ErrorKind::TimedOut, files::SETTINGS_BUSY)),
         }
     }
@@ -141,7 +141,7 @@ impl<T: Choices> Store<T> {
             return Ok(());
         }
         let before = self.saved.fields();
-        update(&self.file, Care::Sure, |fields, new| {
+        update(&self.file, |fields, new| {
             for ((name, ours), (_, before)) in now.fields().into_iter().zip(before) {
                 if new || ours != before {
                     if let Some(old) = T::old_name(name) {
@@ -150,6 +150,7 @@ impl<T: Choices> Store<T> {
                     fields.insert(name.into(), ours);
                 }
             }
+            Ok(())
         })?;
         self.saved = now.clone();
         Ok(())

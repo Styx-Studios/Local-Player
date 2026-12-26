@@ -41,6 +41,7 @@ mod system;
 mod theme;
 mod video;
 mod workarea;
+mod writer;
 
 #[cfg(test)]
 mod scratch;
@@ -57,7 +58,6 @@ use std::time::{Duration, Instant};
 use craft_platform::graphics::{FailureText, Launch, OpenGlProbe};
 use craft_update::updater::{Action, Updater};
 use eframe::egui;
-use files::Care;
 use i18n::{tr, tr_fmt};
 use prefs::Prefs;
 use store::Store;
@@ -585,9 +585,9 @@ impl PlayerApp {
         self.resume.remember(path, pos);
     }
 
-    /// Writes the positions that changed. `care`: see [`Care`]; on the frames of the playback it is `Quick`.
-    fn save_positions(&mut self, care: Care) {
-        let saved = self.resume.save(care);
+    /// Writes the positions that changed, now. (The frames of the playback leave it to the thread: `save_soon`.)
+    fn save_positions(&mut self) {
+        let saved = self.resume.save();
         self.log_a_save(saved);
     }
 
@@ -638,7 +638,7 @@ impl PlayerApp {
     /// another window saved since.
     fn save_everything(&mut self) {
         self.remember_current();
-        self.save_positions(Care::Sure);
+        self.save_positions();
         self.save_prefs();
         self.save_playlist();
         self.save_config();
@@ -736,7 +736,7 @@ impl PlayerApp {
 
     fn stop_playback(&mut self) {
         self.remember_current();
-        self.save_positions(Care::Sure);
+        self.save_positions();
         self.engine.stop();
         self.drop_video();
         self.transport = engine::Transport::Stopped;
@@ -819,7 +819,7 @@ impl PlayerApp {
         {
             self.resume.remember(path, 0.0);
         }
-        self.save_positions(Care::Sure);
+        self.save_positions();
         let len = self.playlist.files.len();
         // A playlist inteira falhando não pode virar loop infinito.
         if self.error_streak >= len.max(1) {
@@ -1801,11 +1801,16 @@ impl PlayerApp {
             // mesmo sem interação do usuário.
             ctx.request_repaint_after(Duration::from_millis(250));
         }
-        // Resume: grava no máximo a cada 5 s (write a cada tick = stutter).
+        // Resume: a cada 5 s de playback, numa thread (o flush de um disco lento seria um quadro atrasado aqui).
         if self.transport.is_playing() && self.last_resume_save.elapsed() >= Duration::from_secs(5) {
             self.last_resume_save = Instant::now();
             self.remember_current();
-            self.save_positions(Care::Quick);
+            if let Err(e) = self.resume.save_soon() {
+                self.log_a_save(Err(e));
+            }
+        }
+        if let Some(saved) = self.resume.saved_since() {
+            self.log_a_save(saved);
         }
 
         // Check pedido ("Verificar atualizações"): nada encontrado/erro vira

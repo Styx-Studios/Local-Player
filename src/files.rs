@@ -14,21 +14,9 @@ pub const SETTINGS_BUSY: &str = "another window is writing the settings";
 /// The waits between the tries at a file that another program holds for a moment (an antivirus, an indexer).
 const WAITS: [Duration; 2] = [Duration::from_millis(50), Duration::from_millis(150)];
 
-/// How much a save waits for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Care {
-    /// For the disk to have the bytes, and for whoever has the file open for a moment.
-    Sure,
-    /// For nothing: the file is still written whole or not at all, and the next save does what this one could not. It
-    /// is for what is saved every few seconds on the thread that draws the video, where a flush of a slow disk is a
-    /// frame that comes late. After a power cut the file may be the one of some seconds before, or be lost.
-    Quick,
-}
-
-/// Writes `path` through a temporary file in the same folder, which takes its place only once it is whole (and, with
-/// [`Care::Sure`], on the disk): a failure halfway leaves the file that was there as it was, and no other. `write` gets
-/// the temporary path.
-pub fn replace(path: &Path, care: Care, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+/// Writes `path` through a temporary file in the same folder, which takes its place only once it is whole and on the
+/// disk: a failure halfway, or a power cut, leaves the file that was there as it was. `write` gets the temporary path.
+pub fn replace(path: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     // Through a link, the file it names is written, not the link.
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
@@ -39,8 +27,8 @@ pub fn replace(path: &Path, care: Care, write: impl FnOnce(&Path) -> Result<()>)
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
     let temporary = path.with_file_name(format!(".local-player-{}-{count}.tmp", std::process::id()));
     let written = write(&temporary)
-        .and_then(|()| if care == Care::Sure { File::options().write(true).open(&temporary)?.sync_all() } else { Ok(()) })
-        .and_then(|()| rename(&temporary, &path, if care == Care::Sure { &WAITS } else { &[] }, std::thread::sleep));
+        .and_then(|()| File::options().write(true).open(&temporary)?.sync_all())
+        .and_then(|()| rename(&temporary, &path, &WAITS, std::thread::sleep));
     if written.is_err()
         && let Err(left) = fs::remove_file(&temporary)
         && left.kind() != ErrorKind::NotFound
@@ -81,15 +69,15 @@ mod tests {
     fn a_failure_halfway_leaves_the_file_that_was_there_and_nothing_else() {
         let folder = crate::scratch::folder("replace");
         let file = folder.join("a.txt");
-        replace(&file, Care::Sure, |to| fs::write(to, "first")).unwrap();
-        let failed = replace(&file, Care::Sure, |to| {
+        replace(&file, |to| fs::write(to, "first")).unwrap();
+        let failed = replace(&file, |to| {
             fs::write(to, "sec")?;
             Err(Error::other("the disk is full"))
         });
         assert!(failed.unwrap_err().to_string().contains("the disk is full"));
         assert_eq!(fs::read_to_string(&file).unwrap(), "first");
         assert_eq!(names(&folder), ["a.txt"]);
-        replace(&file, Care::Sure, |to| fs::write(to, "second")).unwrap();
+        replace(&file, |to| fs::write(to, "second")).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "second");
         assert_eq!(names(&folder), ["a.txt"]);
     }
@@ -99,13 +87,10 @@ mod tests {
     fn the_old_file_is_never_written_into() {
         let folder = crate::scratch::folder("whole");
         let (file, second_name) = (folder.join("a.txt"), folder.join("b.txt"));
-        for care in [Care::Sure, Care::Quick] {
-            fs::write(&file, "old").unwrap();
-            fs::hard_link(&file, &second_name).unwrap();
-            replace(&file, care, |to| fs::write(to, "new")).unwrap();
-            assert_eq!((fs::read_to_string(&file).unwrap().as_str(), fs::read_to_string(&second_name).unwrap().as_str()), ("new", "old"));
-            fs::remove_file(&second_name).unwrap();
-        }
+        fs::write(&file, "old").unwrap();
+        fs::hard_link(&file, &second_name).unwrap();
+        replace(&file, |to| fs::write(to, "new")).unwrap();
+        assert_eq!((fs::read_to_string(&file).unwrap().as_str(), fs::read_to_string(&second_name).unwrap().as_str()), ("new", "old"));
     }
 
     #[test]
@@ -117,7 +102,7 @@ mod tests {
         let mut read_only = writable.clone();
         read_only.set_readonly(true);
         fs::set_permissions(&file, read_only).unwrap();
-        let refused = replace(&file, Care::Sure, |to| fs::write(to, "new"));
+        let refused = replace(&file, |to| fs::write(to, "new"));
         fs::set_permissions(&file, writable).unwrap();
         assert_eq!(refused.unwrap_err().kind(), ErrorKind::PermissionDenied);
         assert_eq!(fs::read_to_string(&file).unwrap(), "kept");
@@ -137,12 +122,10 @@ mod tests {
         let hold = || File::options().read(true).share_mode(FILE_SHARE_READ).open(&file).unwrap();
 
         let held = hold();
-        for care in [Care::Sure, Care::Quick] {
-            let started = std::time::Instant::now();
-            let refused = replace(&file, care, |to| fs::write(to, "new")).unwrap_err();
-            assert_eq!((refused.kind(), refused.to_string().as_str()), (ErrorKind::PermissionDenied, NOT_REPLACED));
-            assert_eq!(started.elapsed() >= WAITS.iter().sum(), care == Care::Sure, "{care:?}");
-        }
+        let started = std::time::Instant::now();
+        let refused = replace(&file, |to| fs::write(to, "new")).unwrap_err();
+        assert_eq!((refused.kind(), refused.to_string().as_str()), (ErrorKind::PermissionDenied, NOT_REPLACED));
+        assert!(started.elapsed() >= WAITS.iter().sum());
         drop(held);
         assert_eq!(fs::read_to_string(&file).unwrap(), "old");
         assert_eq!(names(&folder), ["a.txt"]);
@@ -179,7 +162,7 @@ mod tests {
         let (file, link) = (folder.join("a.txt"), folder.join("link.txt"));
         fs::write(&file, "old").unwrap();
         std::os::unix::fs::symlink(&file, &link).unwrap();
-        replace(&link, Care::Sure, |to| fs::write(to, "new")).unwrap();
+        replace(&link, |to| fs::write(to, "new")).unwrap();
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(fs::read_to_string(&file).unwrap(), "new");
     }
