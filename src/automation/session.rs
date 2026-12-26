@@ -242,9 +242,7 @@ mod tests {
 
     /// A fresh folder with two media names and one unrelated file; returns it.
     fn folder(tag: &str) -> PathBuf {
-        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("local-player-{tag}-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::folder(tag);
         for name in ["a.mp4", "B.MKV", "notes.txt"] {
             std::fs::write(dir.join(name), b"not really media").unwrap();
         }
@@ -273,7 +271,6 @@ mod tests {
         let cleared = exec(&mut s, "playlist.clear", json!({})).unwrap();
         assert_eq!(cleared["cleared"], 2);
         assert_eq!(cleared["state"]["count"], 0);
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -285,7 +282,6 @@ mod tests {
         assert!(!e.is_empty(), "the engine's refusal comes back as the command's error");
         assert!(exec(&mut s, "media.probe", json!({"path": dir.join("notes.txt")})).is_err());
         assert!(exec(&mut s, "media.probe", json!({"path": dir.join("nope.mkv")})).unwrap_err().contains("nope.mkv"));
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -299,8 +295,6 @@ mod tests {
         let e = exec(&mut s, "playlist.add_folder", json!({"path": outside.to_string_lossy()})).unwrap_err();
         assert!(e.contains("outside the read root"), "{e}");
         assert_eq!(exec(&mut s, "playlist.add_file", json!({"path": inside.join("a.mp4")})).unwrap()["state"]["count"], 1);
-        std::fs::remove_dir_all(inside).ok();
-        std::fs::remove_dir_all(outside).ok();
     }
 
     #[test]

@@ -575,8 +575,7 @@ mod tests {
             frame[0] = 255;
             file.extend_from_slice(&frame);
         }
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let path = std::env::temp_dir().join(format!("lp-rs-video-{tag}-{}-{nanos}.y4m", std::process::id()));
+        let path = crate::scratch::folder(tag).join("video.y4m");
         assert!(std::fs::write(&path, &file).is_ok(), "gravar Y4M de teste");
         path.to_string_lossy().to_string()
     }
@@ -619,7 +618,6 @@ mod tests {
                 Err(e) => panic!("sem frame do worker: {e}"),
             }
         }
-        let _ = std::fs::remove_file(&name);
         assert_eq!(frames, 3, "três frames do Y4M");
     }
 
@@ -655,18 +653,15 @@ mod tests {
                 Err(_) => break,
             }
         }
-        let _ = std::fs::remove_file(&name);
         assert!(total > early, "o relógio avançando precisa liberar frames (antes {early}, depois {total})");
     }
 
     /// Container inválido vira erro, não panic.
     #[test]
     fn arquivo_corrompido_vira_erro() {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let path = std::env::temp_dir().join(format!("lp-rs-video-bad-{}-{nanos}.mp4", std::process::id()));
+        let path = crate::scratch::folder("bad").join("video.mp4");
         assert!(std::fs::write(&path, b"isto nao e um mp4").is_ok());
         let result = open_media(&path.to_string_lossy());
-        let _ = std::fs::remove_file(&path);
         assert!(result.is_err(), "arquivo inválido precisa falhar");
     }
 }

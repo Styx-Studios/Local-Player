@@ -323,10 +323,15 @@ impl Default for Metrics {
 }
 
 impl Metrics {
-    /// Cria os contadores e, se `LOCALPLAYER_STATS` estiver setado, o CSV.
+    /// Os contadores, sem CSV.
     pub fn new() -> Self {
+        Self::recording(None)
+    }
+
+    /// Os contadores e o CSV em `path` (o de `LOCALPLAYER_STATS`, que só o `main` pede: `system::stats_file`).
+    pub fn recording(path: Option<std::path::PathBuf>) -> Self {
         let now = Instant::now();
-        let log = open_log(now);
+        let log = path.and_then(|path| open_log(&path, now));
         Self {
             started: now,
             decode_count: AtomicU64::new(0),
@@ -551,16 +556,9 @@ fn percentile_ms(sorted: &[u32], q: f64) -> f64 {
     f64::from(sorted[idx.min(sorted.len() - 1)]) / 1e3
 }
 
-/// Abre o CSV de `LOCALPLAYER_STATS` (`1` = arquivo no temp).
-fn open_log(now: Instant) -> Option<Log> {
-    let raw = std::env::var("LOCALPLAYER_STATS").ok()?;
-    let raw = raw.trim();
-    if raw.is_empty() || raw == "0" {
-        return None;
-    }
-    let path =
-        if raw == "1" { std::env::temp_dir().join(format!("localplayer-stats-{}.csv", std::process::id())) } else { std::path::PathBuf::from(raw) };
-    match File::create(&path) {
+/// Abre o CSV por segundo.
+fn open_log(path: &std::path::Path, now: Instant) -> Option<Log> {
+    match File::create(path) {
         Ok(f) => {
             let mut file = BufWriter::new(f);
             let _ = writeln!(file, "{}", Snapshot::CSV_HEADER);

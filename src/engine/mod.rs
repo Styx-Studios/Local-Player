@@ -32,6 +32,8 @@ mod audio_tracks;
 mod decoder;
 mod diag;
 mod error;
+// The real sound output is not in the test program.
+#[cfg_attr(test, path = "output_double.rs")]
 mod output;
 mod resample;
 mod ring;
@@ -89,21 +91,6 @@ pub fn configure_decode_threads() {
     filmcraft_codecs::set_decoder_threads(n);
     let mode = if n == 0 { "auto (todos os nucleos)".to_string() } else { format!("limite de {n} thread(s)") };
     eprintln!("decode: pool e codecs {mode}");
-}
-
-/// hwdec como primeira opção: registra o decoder de hardware do sistema na
-/// frente dos pure-Rust do hub (Windows: Media Foundation + DXVA; Linux:
-/// VA-API e NVDEC). Chamado no arranque, antes de qualquer mídia abrir —
-/// inclusive `--probe`/`--bench`.
-///
-/// Streams que o decoder de hardware recusa (codec/perfil/bit depth/tamanho,
-/// sem GPU/driver, switch off) e falhas no meio do stream caem no decoder SW
-/// sem o chamador saber (`HybridDecoder`); nada fica indecodificável. macOS:
-/// sem efeito até a fase da plataforma (o SW é a fundação).
-pub fn register_hwdec() -> filmcraft_hwdec::Availability {
-    let availability = filmcraft_hwdec::register();
-    eprintln!("hwdec: {availability:?}");
-    availability
 }
 
 /// Comandos da UI para o motor.

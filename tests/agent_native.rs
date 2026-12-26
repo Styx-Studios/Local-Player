@@ -28,16 +28,18 @@ fn folder(tag: &str) -> TestTokenDir {
     dir
 }
 
-/// The app's own binary, run as a user whose folders are inside `tmp` and without
-/// `LOCALPLAYER_CONTROL_TOKEN`: no test runs it with the user's real profile or variable. The
-/// settings, resume and log folders (`src/prefs.rs`, `src/session_log.rs`) are inside `tmp` too, for
-/// a regression that lets a `--control` test go on towards the window.
+/// The app's own binary, run as a user whose folders are all inside `tmp` (the token's, the settings', the logs',
+/// the updater's), with updates off and without the variables of whoever runs the tests: no test runs it with the
+/// user's real profile. That holds for a regression that lets a `--control` test go on towards the window too.
 fn binary(tmp: &TestTokenDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_local-player-rs"));
     tmp.isolate(&mut cmd, &channel());
-    for (variable, folder) in [("APPDATA", "roaming"), ("LOCALAPPDATA", "local"), ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data")] {
-        cmd.env(variable, tmp.path().join(folder));
+    let user = tmp.path().join("user");
+    std::fs::create_dir_all(&user).expect("the folders of the test's user");
+    for variable in ["APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "CRAFT_UPDATE_TEST_DIR"] {
+        cmd.env(variable, &user);
     }
+    cmd.env_remove("LOCALPLAYER_STATS");
     cmd
 }
 

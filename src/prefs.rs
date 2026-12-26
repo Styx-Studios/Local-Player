@@ -5,7 +5,7 @@
 //! Ler é tolerante: arquivo ausente ou ilegível dá o padrão, e os valores gravados pelas versões até a 0.6.x
 //! (`"lang": "Pt"`, ids de tema velhos) caem no equivalente — nunca impedem o app de abrir.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -79,26 +79,14 @@ impl Prefs {
     }
 }
 
-/// A pasta de config do app.
-pub fn config_dir(app_id: &str) -> PathBuf {
-    if let Ok(roaming) = std::env::var("APPDATA") {
-        return PathBuf::from(roaming).join(app_id);
-    }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        return PathBuf::from(xdg).join(app_id);
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".config").join(app_id)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use craft_icons::ThemeMode;
+    use std::path::PathBuf;
 
     fn scratch(name: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        std::env::temp_dir().join(format!("local-player-rs-prefs-{name}-{nanos}")).join("config.json")
+        crate::scratch::folder(name).join("config.json")
     }
 
     #[test]
@@ -122,7 +110,6 @@ mod tests {
     #[test]
     fn the_old_file_keeps_its_choices() {
         let path = scratch("old");
-        std::fs::create_dir_all(path.parent().expect("pasta")).expect("pasta");
         std::fs::write(&path, r#"{"theme":"dark","lang":"Pt"}"#).expect("grava");
         assert_eq!(Prefs::load_from(&path), Prefs::new("pt-br", ThemeMode::Dark));
         std::fs::write(&path, r#"{"theme":"PunkPrincess","lang":"Klingon"}"#).expect("grava");
@@ -142,7 +129,6 @@ mod tests {
     #[test]
     fn an_old_file_without_the_update_check_opens_checking() {
         let path = scratch("old-update-check");
-        std::fs::create_dir_all(path.parent().expect("pasta")).expect("pasta");
         std::fs::write(&path, r#"{"language":"es","theme":"dark"}"#).expect("grava");
         assert!(Prefs::load_from(&path).check_updates_at_startup);
     }

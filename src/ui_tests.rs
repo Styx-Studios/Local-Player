@@ -1,8 +1,8 @@
 //! Testes de UI sem janela (egui_kittest) da casca da suíte: o botão de tema, a engrenagem, a lupa, as
-//! Configurações e a paleta. Nenhum teste toca o config.json, a playlist nem o resume reais, e nenhum fala com a rede.
+//! Configurações e a paleta. Nenhum teste alcança as pastas, a rede nem o som de quem o roda (`system.rs`).
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::Arc;
 
 use craft_icons::ThemeMode;
 use egui::accesskit::{Role, Toggled};
@@ -16,43 +16,13 @@ use crate::{PlayerApp, i18n, metrics, theme};
 /// baixo já não foi desenhada para caber; a barra de cima é conferida também em 340.
 const NARROW: f32 = 480.0;
 
-/// Um app por vez: cada `PlayerApp` sobe a thread do motor de áudio (WASAPI/COM no Windows), e vários ao mesmo
-/// tempo num runner sem placa de som derrubam o processo de teste (STATUS_ACCESS_VIOLATION no CI). Os outros
-/// testes do app seguem em paralelo.
-fn serial() -> MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Aponta TODA gravação do app (config, playlist, resume, prefs, log de sessão) para uma pasta temporária do
-/// processo de teste: o `Drop` do app grava resume e volume, e isso nunca pode cair nos arquivos do João.
-fn isolate() -> &'static Path {
-    static HOME: OnceLock<PathBuf> = OnceLock::new();
-    HOME.get_or_init(|| {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!("local-player-ui-{}-{nanos}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        for var in ["APPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "LOCALAPPDATA"] {
-            // FIXME: Audit that the environment access only happens in single-threaded code.
-            unsafe { std::env::set_var(var, &dir) };
-        }
-        dir
-    })
-}
-
-/// Pasta temporária própria do teste (o config.json de teste vai para lá).
+/// Pasta temporária própria do teste (`scratch.rs`): tudo o que o app grava num teste vai para uma delas.
 fn scratch(name: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    isolate().join(format!("{name}-{nanos}"))
+    crate::scratch::folder(name)
 }
 
 fn app(name: &str, prefs: Prefs) -> PlayerApp {
-    isolate();
-    let mut app = PlayerApp::new(prefs, Vec::new(), None, Arc::new(metrics::Metrics::new()), None, None);
-    app.config_file = scratch(name).join("config.json");
-    // Sem a playlist que o João tem salva.
-    app.playlist.files.clear();
-    app
+    PlayerApp::new(scratch(name), prefs, Vec::new(), None, Arc::new(metrics::Metrics::new()), None, None)
 }
 
 /// Um app com três faixas na playlist (a segunda selecionada, sem o motor tocar nada): os comandos de faixa
@@ -145,7 +115,6 @@ fn shot(harness: &mut Harness<'_, PlayerApp>, name: &str) {
 /// O botão de tema da barra gira Automático -> Claro -> Escuro -> Automático e grava a escolha.
 #[test]
 fn the_theme_button_cycles_the_three_modes() {
-    let _serial = serial();
     let mut harness = harness(app("theme", Prefs::new("en", ThemeMode::System)));
     assert_eq!(harness.state().prefs.mode(), ThemeMode::System);
     click_bar(&mut harness, THEME);
@@ -162,9 +131,7 @@ fn the_theme_button_cycles_the_three_modes() {
 /// Uma preferência de tema gravada por versões antigas (id que a casca não conhece) abre no Automático.
 #[test]
 fn an_old_theme_id_falls_back_to_automatic() {
-    let _serial = serial();
     let dir = scratch("old-theme");
-    std::fs::create_dir_all(&dir).expect("temp dir");
     let file = dir.join("config.json");
     std::fs::write(&file, r#"{"theme":"PunkPrincess","lang":"En"}"#).expect("write config");
     let prefs = Prefs::load_from(&file);
@@ -175,7 +142,6 @@ fn an_old_theme_id_falls_back_to_automatic() {
 /// A engrenagem abre as Configurações; lá o idioma troca e o tema vira pelas três opções.
 #[test]
 fn the_gear_opens_settings_with_language_and_theme() {
-    let _serial = serial();
     let mut harness = harness(app("gear", Prefs::new("en", ThemeMode::Dark)));
     click_bar(&mut harness, GEAR);
     assert!(harness.state().settings_open);
@@ -204,7 +170,6 @@ fn the_gear_opens_settings_with_language_and_theme() {
 /// desliga e grava a verificação do arranque (o check manual continua no mesmo diálogo).
 #[test]
 fn unchecking_the_startup_update_check_turns_it_off() {
-    let _serial = serial();
     let mut harness = harness(app("startup-check", Prefs::new("en", ThemeMode::Dark)));
     click_bar(&mut harness, GEAR);
     {
@@ -235,7 +200,6 @@ fn the_startup_update_check_follows_the_preference() {
 /// A lupa e o Ctrl+K abrem a paleta; Enter roda o comando escolhido.
 #[test]
 fn the_search_icon_and_ctrl_k_open_the_palette_and_run_a_command() {
-    let _serial = serial();
     let mut harness = harness(app("palette", Prefs::new("en", ThemeMode::Light)));
     assert!(!harness.state().palette.is_open());
     click_bar(&mut harness, SEARCH);
@@ -251,7 +215,6 @@ fn the_search_icon_and_ctrl_k_open_the_palette_and_run_a_command() {
 /// Comandos do player pela paleta: volume e mudo mexem no estado como o slider e a tecla M.
 #[test]
 fn palette_commands_change_volume_and_mute() {
-    let _serial = serial();
     let mut harness = harness(app_with_tracks("volume", Prefs::new("en", ThemeMode::Dark)));
     harness.state_mut().volume = 50.0;
     run_palette(&mut harness, "volume down");
@@ -269,7 +232,6 @@ fn palette_commands_change_volume_and_mute() {
 /// Sem faixa e sem vídeo, só os comandos que não dependem deles ficam ligados; com faixa, os de faixa ligam.
 #[test]
 fn track_and_video_commands_follow_the_player_state() {
-    let _serial = serial();
     let empty = app("empty", Prefs::new("en", ThemeMode::System));
     let off = |app: &PlayerApp, id: &str| app.commands().into_iter().find(|c| c.id == id).map(|c| !c.enabled).unwrap_or_else(|| panic!("{id}"));
     for id in ["playback.toggle", "playback.stop", "playback.previous", "playback.next", "playback.back", "playback.forward"] {
@@ -319,7 +281,6 @@ fn engine_confirms(harness: &mut Harness<'_, PlayerApp>, active: usize) {
 /// picked is remembered for the next file.
 #[test]
 fn the_audio_track_button_key_and_palette_switch_tracks() {
-    let _serial = serial();
     let mut single = harness(app_with_tracks("audio-one", Prefs::new("en", ThemeMode::Dark)));
     single.run_steps(2);
     assert!(single.query_by_label_contains("Audio track (A)").is_none(), "one track: nothing to choose, no button");
@@ -357,7 +318,6 @@ fn the_audio_track_button_key_and_palette_switch_tracks() {
 /// on the clock.
 #[test]
 fn the_audio_track_button_fits_the_narrow_bar() {
-    let _serial = serial();
     let mut app = app_with_tracks("audio-narrow", Prefs::new("pt-br", ThemeMode::Light));
     with_two_audio_tracks(&mut app);
     let mut harness = harness_sized(app, NARROW, 640.0);
@@ -375,7 +335,6 @@ fn the_audio_track_button_fits_the_narrow_bar() {
 /// "Exit" na paleta pede o encerramento (o quadro responde com Close).
 #[test]
 fn exit_in_the_palette_asks_to_quit() {
-    let _serial = serial();
     let mut harness = harness(app("exit", Prefs::new("en", ThemeMode::Dark)));
     run_palette(&mut harness, "exit");
     assert!(harness.state().quit);
@@ -384,7 +343,6 @@ fn exit_in_the_palette_asks_to_quit() {
 /// A paleta fechada não rouba as teclas do player: M muda o mudo e a seta seeka, sem abrir nada.
 #[test]
 fn player_keys_still_work_with_the_palette_closed() {
-    let _serial = serial();
     let mut harness = harness(app_with_tracks("keys", Prefs::new("en", ThemeMode::Light)));
     harness.run_steps(2);
     press(&mut harness, egui::Key::M, egui::Modifiers::NONE);
@@ -397,7 +355,6 @@ fn player_keys_still_work_with_the_palette_closed() {
 /// Com as Configurações ou a paleta abertas, as teclas do player ficam quietas (Esc, setas e M são delas).
 #[test]
 fn player_keys_stay_quiet_while_an_overlay_is_open() {
-    let _serial = serial();
     let mut harness = harness(app_with_tracks("quiet", Prefs::new("en", ThemeMode::Light)));
     harness.run_steps(2);
     click_bar(&mut harness, SEARCH);
@@ -419,7 +376,6 @@ fn player_keys_stay_quiet_while_an_overlay_is_open() {
 /// Esc com as Configurações abertas em tela cheia fecha só a janela: a tela cheia continua.
 #[test]
 fn escape_closes_settings_without_leaving_fullscreen() {
-    let _serial = serial();
     let mut harness = harness(app_with_tracks("fullscreen", Prefs::new("en", ThemeMode::Dark)));
     harness.state_mut().fullscreen = true;
     run_palette(&mut harness, "settings");
@@ -432,7 +388,6 @@ fn escape_closes_settings_without_leaving_fullscreen() {
 /// Os botões da barra continuam inteiros e fora do título na largura estreita e nas médias.
 #[test]
 fn the_top_bar_does_not_overlap_at_any_width() {
-    let _serial = serial();
     for width in [340.0_f32, 400.0, 480.0, 620.0, 800.0] {
         let mut harness = harness_sized(app_with_tracks("bar", Prefs::new("pt-br", ThemeMode::Light)), width, 640.0);
         harness.run_steps(2);
@@ -450,7 +405,6 @@ fn the_top_bar_does_not_overlap_at_any_width() {
 /// As larguras das capturas de revisão (estreita e média), com faixas na playlist, nos dois temas.
 #[test]
 fn review_shots() {
-    let _serial = serial();
     for (width, label) in [(NARROW, "480"), (1100.0, "1100")] {
         for (mode, name) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
             let mut harness = harness_sized(app_with_tracks("shots", Prefs::new("en", mode)), width, 640.0);
@@ -515,7 +469,6 @@ fn assert_inside(harness: &Harness<'_, PlayerApp>, what: &str, width: f32, heigh
 /// Cada diálogo e janela do app cabe na janela mínima: nenhum nó passa da borda, com a playlist cheia.
 #[test]
 fn every_dialog_fits_the_narrow_window() {
-    let _serial = serial();
     type Open = fn(&mut PlayerApp);
     let dialogs: [(&str, Open); 3] = [
         ("settings", |app| app.settings_open = true),
@@ -544,7 +497,6 @@ fn every_dialog_fits_the_narrow_window() {
 /// Todo campo de texto e combobox se anuncia por um nome (leitor de tela), não só pelo texto de dica.
 #[test]
 fn every_field_has_a_name() {
-    let _serial = serial();
     let mut app = app_with_tracks("names", Prefs::new("en", ThemeMode::Dark));
     app.settings_open = true;
     let harness = harness_sized(app, 700.0, 640.0);
@@ -562,7 +514,6 @@ fn every_field_has_a_name() {
 /// A paleta, com faixas na playlist, fica dentro da janela estreita e da média.
 #[test]
 fn the_palette_fits_narrow_and_medium_windows() {
-    let _serial = serial();
     for width in [MINIMUM, 500.0] {
         let mut harness = harness_sized(app_with_tracks("palette-narrow", Prefs::new("pt-br", ThemeMode::Dark)), width, 640.0);
         harness.run_steps(2);
@@ -581,7 +532,6 @@ fn the_palette_fits_narrow_and_medium_windows() {
 /// A tela principal com conteúdo (nome de arquivo e status compridos, playlist cheia) cabe na janela inicial.
 #[test]
 fn the_main_screen_with_long_names_fits_the_initial_window() {
-    let _serial = serial();
     let long = "Episódio 03 - Um título absurdamente longo para uma faixa de uma temporada que ninguém terminou de ver.mkv";
     let mut app = app_with_tracks("long", Prefs::new("pt-br", ThemeMode::Light));
     app.playlist.files.push(format!("C:/media/{long}"));
@@ -597,7 +547,6 @@ fn the_main_screen_with_long_names_fits_the_initial_window() {
 /// paleta e o cartão de atualização).
 #[test]
 fn tab_reaches_every_control() {
-    let _serial = serial();
     type Setup = fn(&mut PlayerApp);
     let setups: [(&str, bool, Setup); 7] = [
         ("empty", false, |_| {}),

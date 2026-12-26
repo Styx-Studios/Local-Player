@@ -9,6 +9,7 @@
 //! importa (o banco é descartável).
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -55,16 +56,12 @@ impl Default for Prefs {
 /// Cap do resume (LRU aproximado — o banco é derivado, não crítico).
 const MAX_ENTRIES: usize = 200;
 
-fn dir() -> std::path::PathBuf {
-    crate::prefs::config_dir("local-player-rs")
+fn read_json<T: serde::de::DeserializeOwned>(folder: &Path, name: &str) -> Option<T> {
+    std::fs::read_to_string(folder.join(name)).ok().and_then(|s| serde_json::from_str(&s).ok())
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
-    std::fs::read_to_string(dir().join(name)).ok().and_then(|s| serde_json::from_str(&s).ok())
-}
-
-fn write_json<T: Serialize>(name: &str, value: &T) {
-    let path = dir().join(name);
+fn write_json<T: Serialize>(folder: &Path, name: &str, value: &T) {
+    let path = folder.join(name);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -73,33 +70,33 @@ fn write_json<T: Serialize>(name: &str, value: &T) {
     }
 }
 
-pub fn load_playlist() -> Playlist {
-    let mut pl: Playlist = read_json("playlist.json").unwrap_or_default();
+pub fn load_playlist(folder: &Path) -> Playlist {
+    let mut pl: Playlist = read_json(folder, "playlist.json").unwrap_or_default();
     // json editado à mão: altura inválida volta para "automática".
     pl.panel_height = pl.panel_height.filter(|h| h.is_finite() && *h > 0.0);
     pl
 }
 
-pub fn save_playlist(pl: &Playlist) {
-    write_json("playlist.json", pl);
+pub fn save_playlist(folder: &Path, pl: &Playlist) {
+    write_json(folder, "playlist.json", pl);
 }
 
-pub fn load() -> Resume {
-    read_json("resume.json").unwrap_or_default()
+pub fn load(folder: &Path) -> Resume {
+    read_json(folder, "resume.json").unwrap_or_default()
 }
 
-pub fn save(r: &Resume) {
-    write_json("resume.json", r);
+pub fn save(folder: &Path, r: &Resume) {
+    write_json(folder, "resume.json", r);
 }
 
-pub fn load_prefs() -> Prefs {
-    let mut prefs: Prefs = read_json("player.json").unwrap_or_default();
+pub fn load_prefs(folder: &Path) -> Prefs {
+    let mut prefs: Prefs = read_json(folder, "player.json").unwrap_or_default();
     prefs.volume = prefs.volume.clamp(0.0, 100.0);
     prefs
 }
 
-pub fn save_prefs(p: &Prefs) {
-    write_json("player.json", p);
+pub fn save_prefs(folder: &Path, p: &Prefs) {
+    write_json(folder, "player.json", p);
 }
 
 /// Grava a posição de `media` com cap de entradas. Só MEMÓRIA — persistir é

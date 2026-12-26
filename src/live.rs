@@ -77,13 +77,13 @@ impl PlayerApp {
             "playlist.add_file" => {
                 let path = text("path")?;
                 let out = self.with_playlist(|w, roots| session::add_file(w, roots, path))?;
-                resume::save_playlist(&self.playlist);
+                resume::save_playlist(&self.folder, &self.playlist);
                 Ok(out)
             }
             "playlist.add_folder" => {
                 let path = text("path")?;
                 let out = self.with_playlist(|w, roots| session::add_folder(w, roots, path))?;
-                resume::save_playlist(&self.playlist);
+                resume::save_playlist(&self.folder, &self.playlist);
                 Ok(out)
             }
             "media.probe" => session::probe(self.roots.as_ref(), text("path")?),

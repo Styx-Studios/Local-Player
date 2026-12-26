@@ -260,7 +260,7 @@ impl PlayerApp {
 
     /// "+ Adicionar arquivo": o seletor nativo (a resposta chega num frame posterior; cancelar = silêncio).
     pub(crate) fn add_file(&self, ctx: &egui::Context) {
-        self.pickers.ask_file(ctx, &[("Mídia", MEDIA_EXTS)]);
+        self.pickers.ask_file(ctx, "Mídia", MEDIA_EXTS);
     }
 
     /// "+ Adicionar pasta": o seletor nativo de pasta.
@@ -281,7 +281,7 @@ impl PlayerApp {
         self.position = 0.0;
         self.duration = 0.0;
         self.drop_video();
-        crate::resume::save_playlist(&self.playlist);
+        crate::resume::save_playlist(&self.folder, &self.playlist);
     }
 
     /// Aplica o volume do slider ao motor.

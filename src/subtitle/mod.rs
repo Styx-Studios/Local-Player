@@ -387,13 +387,11 @@ mod tests {
 
     #[test]
     fn find_for_le_a_pasta_do_video() {
-        let dir = std::env::temp_dir().join(format!("local-player-rs-sidecar-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = crate::scratch::folder("sidecar");
         std::fs::write(dir.join("ep.mkv"), b"").expect("video");
         std::fs::write(dir.join("ep.por.srt"), b"").expect("sub");
         assert_eq!(find_for(&dir.join("ep.mkv"), "por"), Some(dir.join("ep.por.srt")));
         assert_eq!(find_for(&dir.join("other.mkv"), "por"), None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A extensão vence; sem extensão conhecida o conteúdo decide.
@@ -412,8 +410,7 @@ mod tests {
     /// o que ignorou e erra só quando não sobra cue.
     #[test]
     fn load_escolhe_o_parser_e_avisa() {
-        let dir = std::env::temp_dir().join(format!("local-player-rs-subs-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = crate::scratch::folder("subs");
         let ass = dir.join("filme.ass");
         std::fs::write(
             &ass,
@@ -436,7 +433,5 @@ mod tests {
         let empty = dir.join("vazio.srt");
         std::fs::write(&empty, "sem nada aqui\n").expect("write vazio");
         assert!(Subtitles::load(&empty).is_err());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

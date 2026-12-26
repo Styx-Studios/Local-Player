@@ -78,17 +78,10 @@ pub struct SessionLog {
     state: Mutex<State>,
 }
 
-impl Default for SessionLog {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl SessionLog {
-    /// Resolve a pasta de logs e prepara o estado (o arquivo nasce no primeiro
+    /// Prepara o estado para a pasta `dir` (nenhuma = sem log) (o arquivo nasce no primeiro
     /// evento — uma execução sem playback não deixa arquivo vazio).
-    pub fn new() -> Self {
-        let dir = log_dir();
+    pub fn new(dir: Option<PathBuf>) -> Self {
         if let Some(d) = &dir
             && let Err(e) = std::fs::create_dir_all(d)
         {
@@ -371,18 +364,6 @@ fn write_raw(st: &mut State, text: &str) {
     }
 }
 
-/// Pasta de logs da plataforma (só do próprio app, nada compartilhado).
-fn log_dir() -> Option<PathBuf> {
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        return Some(PathBuf::from(appdata).join("local-player-rs").join("logs"));
-    }
-    if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
-        return Some(PathBuf::from(data).join("local-player-rs").join("logs"));
-    }
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join(".local").join("share").join("local-player-rs").join("logs"))
-}
-
 /// Mantém os `keep` arquivos `player-*.log` mais novos (nomes ordenam por data).
 fn rotate(dir: &std::path::Path, keep: usize) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -472,12 +453,7 @@ mod tests {
 
     #[test]
     fn rotacao_mantem_os_mais_novos() {
-        let dir = std::env::temp_dir().join(format!(
-            "lp-rs-log-rot-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
-        ));
-        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let dir = crate::scratch::folder("log-rot");
         for day in 1..=12 {
             let path = dir.join(format!("player-202601{day:02}-000000-1.log"));
             assert!(std::fs::write(&path, b"x").is_ok());
@@ -492,17 +468,12 @@ mod tests {
         assert!(left.contains(&"outro.txt".to_string()));
         assert!(!left.contains(&"player-20260101-000000-1.log".to_string()), "o mais velho sai");
         assert!(left.contains(&"player-20260112-000000-1.log".to_string()), "o mais novo fica");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn sessao_escreve_cabecalho_e_eventos() {
-        let dir = std::env::temp_dir().join(format!(
-            "lp-rs-log-sess-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
-        ));
-        let log = SessionLog { state: Mutex::new(State::new(Some(dir.clone()))) };
+        let dir = crate::scratch::folder("log-sess");
+        let log = SessionLog::new(Some(dir.clone()));
         let info = TrackInfo {
             container: "matroska".into(),
             video_codec: Some("h264".into()),
@@ -527,7 +498,6 @@ mod tests {
             .and_then(|e| e.ok())
             .and_then(|e| std::fs::read_to_string(e.path()).ok())
             .unwrap_or_default();
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(text.contains("session start"), "{text}");
         assert!(text.contains("track file=\"C:\\filme 'x'.mkv\" container=matroska"), "{text}");
         assert!(text.contains("1920x1080 23.976fps yuv420p10le"), "{text}");
@@ -539,12 +509,8 @@ mod tests {
 
     #[test]
     fn hwdec_entra_no_log_uma_vez_por_modo() {
-        let dir = std::env::temp_dir().join(format!(
-            "lp-rs-log-hw-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
-        ));
-        let log = SessionLog { state: Mutex::new(State::new(Some(dir.clone()))) };
+        let dir = crate::scratch::folder("log-hw");
+        let log = SessionLog::new(Some(dir.clone()));
         let info = TrackInfo {
             container: "matroska".into(),
             video_codec: Some("H.264".into()),
@@ -566,7 +532,6 @@ mod tests {
             .and_then(|e| e.ok())
             .and_then(|e| std::fs::read_to_string(e.path()).ok())
             .unwrap_or_default();
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(text.contains("hwdec=on"), "{text}");
         assert_eq!(text.matches("event=hwdec").count(), 2, "{text}");
         assert!(text.contains("mode=hardware backend=Media Foundation frames=30"), "{text}");
