@@ -89,3 +89,4 @@
 	The environment variable WGPU_BACKEND chose these graphics, so nothing else was tried. Remove it and open {app} again.	A variável de ambiente WGPU_BACKEND escolheu estes gráficos, então nada mais foi tentado. Remova-a e abra o {app} de novo.
 	The details are in this file:	Os detalhes estão neste arquivo:
 	The graphics of this computer cannot draw the video: only the sound plays	Os gráficos deste computador não conseguem desenhar o vídeo: só o som toca
+	a file was left out: its name is not valid text	um arquivo ficou de fora: o nome dele não é texto válido

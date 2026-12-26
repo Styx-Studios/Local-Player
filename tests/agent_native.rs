@@ -29,7 +29,7 @@ fn folder(tag: &str) -> TestTokenDir {
 }
 
 /// The app's own binary, run as a user whose folders are all inside `tmp` (the token's, the settings', the logs',
-/// the updater's), with updates off and without the variables of whoever runs the tests: no test runs it with the
+/// the updater's), without the variables of whoever runs the tests: no test runs it with the
 /// user's real profile. That holds for a regression that lets a `--control` test go on towards the window too.
 fn binary(tmp: &TestTokenDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_local-player-rs"));
@@ -253,22 +253,25 @@ fn connect_takes_the_token_from_the_variable() {
 }
 
 /// An option a command line does not know is named without the value after its `=`: it may be a
-/// token, given to a command that takes none or behind a mistyped flag. The four command lines:
-/// `run`, `commands`, `mcp` and the diagnostic one (which leaves before the window too).
+/// token, given to a command that takes none or behind a mistyped flag. The three commands; the line that would open
+/// the window is tested as a function (`src/cli.rs`), since no test starts the program with an option it does not have
+/// and nothing else to stop it.
 #[test]
 fn an_unknown_option_is_named_without_its_value() {
     let tmp = TestTokenDir::new("unknown-option").expect("temp folder");
     let value = "a-token-the-test-chose-0123456789";
     let mut wrong = vec![];
-    for (command, option) in
-        [(Some("run"), "--control-token"), (Some("commands"), "--control-token"), (Some("mcp"), "--control-tokn"), (None, "--control-tokn")]
-    {
+    for (command, option) in [("run", "--control-token"), ("commands", "--control-token"), ("mcp", "--control-tokn")] {
         let mut cmd = binary(&tmp);
-        cmd.args(command).arg(format!("{option}={value}"));
+        cmd.arg(command).arg(format!("{option}={value}"));
         let output = exits_before_the_window(&mut cmd, Duration::from_secs(20));
         let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-        if output.status.success() || stdout.contains(value) || stderr.contains(value) || !(stdout.contains(option) || stderr.contains(option)) {
-            wrong.push(format!("{command:?} {option}: {stdout} {stderr}"));
+        if output.status.code() != Some(2)
+            || stdout.contains(value)
+            || stderr.contains(value)
+            || !(stdout.contains(option) || stderr.contains(option))
+        {
+            wrong.push(format!("{command} {option}: {stdout} {stderr}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -361,8 +364,15 @@ fn free_port() -> u16 {
 fn an_invalid_token_variable_stops_the_control_channel_before_the_window() {
     let tmp = TestTokenDir::new("bad-variable").expect("temp folder");
     let bad = "short-value";
-    let port = free_port().to_string();
-    let output = exits_before_the_window(binary(&tmp).env("LOCALPLAYER_CONTROL_TOKEN", bad).args(["--control", &port]), Duration::from_secs(20));
+    // Another program may take a port between the moment it is known free and the app's start; the app
+    // then stops at the port, and the test tries another one.
+    let output = (0..5)
+        .map(|_| {
+            let port = free_port().to_string();
+            exits_before_the_window(binary(&tmp).env("LOCALPLAYER_CONTROL_TOKEN", bad).args(["--control", &port]), Duration::from_secs(20))
+        })
+        .find(|output| !String::from_utf8_lossy(&output.stderr).contains("cannot listen on"))
+        .expect("a port that stays free");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("LOCALPLAYER_CONTROL_TOKEN") && !stderr.contains(bad), "{stderr}");

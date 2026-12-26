@@ -46,6 +46,7 @@ mod scratch;
 mod ui_tests;
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -111,16 +112,17 @@ fn main() -> ExitCode {
         Err(_) => None,
     };
 
+    // "Abrir com" do Windows manda os caminhos como args (pode ser mais de um).
+    // Never `args`, que derruba o app num nome que não é texto válido.
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+
     // Windows: o helper de update é uma CÓPIA deste programa iniciada com
     // `--finish-update` (craft_update). Roda ANTES de tudo — o helper espera
     // o app sair e instala por conta própria.
     #[cfg(windows)]
-    if let Some(result) = craft_update::self_update::finish(&APP, &std::env::args_os().skip(1).collect::<Vec<_>>()) {
+    if let Some(result) = craft_update::self_update::finish(&APP, &args) {
         return ExitCode::from(u8::from(result.is_err()));
     }
-
-    // "Abrir com" do Windows manda os caminhos como args (pode ser mais de um).
-    let args: Vec<String> = std::env::args().skip(1).collect();
 
     // Teto do cache de frames do fork ANTES de qualquer faixa abrir (o fork lê
     // a configuração na criação do cache).
@@ -139,18 +141,23 @@ fn main() -> ExitCode {
     if let Some(code) = automation::cli::run(&args, token_variable.clone()) {
         return ExitCode::from(code);
     }
+    // `--help` e `--version` respondem mesmo com um erro no resto da linha.
+    if let Some(code) = cli::run_info(&args) {
+        return ExitCode::from(code);
+    }
     let launch = match automation::launch::parse(&args) {
         Ok(launch) => launch,
         Err(e) => return refuse(&e, 2),
     };
-    let roots = match launch.roots.roots() {
+    let roots = match automation::launch::roots(&launch.roots) {
         Ok(roots) => roots,
         Err(e) => return refuse(&e, 2),
     };
-    // Diagnóstico sem janela: --probe / --bench / --help / --version saem aqui.
-    if let Some(code) = cli::run(&launch.args) {
-        return ExitCode::from(code);
-    }
+    // Diagnóstico sem janela: --probe, --bench e o erro de uma opção desconhecida saem aqui.
+    let files = match cli::run(&launch.args, &launch.files) {
+        Ok(files) => files,
+        Err(code) => return ExitCode::from(code),
+    };
 
     // The control channel (agents, scripts). It listens on loopback before the window, so a taken
     // port or a token that cannot be set up fails here and not in the middle of use; after every
@@ -191,7 +198,7 @@ fn main() -> ExitCode {
     }
     let options = with_16_bit_textures(eframe::NativeOptions { viewport, ..Default::default() });
     let launch_window = opening(opengl, &prefs, &folder, control.is_some());
-    launch_window.run_to_exit_code(options, creator(Start { folder, prefs, args: launch.args, metrics, control, roots }))
+    launch_window.run_to_exit_code(options, creator(Start { folder, prefs, args: files, metrics, control, roots }))
 }
 
 /// Says why no window opens, for the exit code `code`.
@@ -239,7 +246,7 @@ struct Start {
     folder: std::path::PathBuf,
     prefs: Prefs,
     /// The files of the command line ("Open with").
-    args: Vec<String>,
+    args: Vec<OsString>,
     metrics: Arc<metrics::Metrics>,
     control: Option<automation::control::Control>,
     roots: Option<craft_mcp::automation::Roots>,
@@ -412,15 +419,21 @@ impl PlayerApp {
         // primeiro.
         let mut playlist = resume::load_playlist(&folder);
         let mut first_arg: Option<String> = None;
+        let mut left_out = false;
         for a in &args {
             if !is_media(std::path::Path::new(a)) {
                 continue;
             }
-            if !playlist.files.contains(a) {
-                playlist.files.push(a.clone());
+            // The playlist, its file and the engine take names as text.
+            let Some(a) = a.to_str() else {
+                left_out = true;
+                continue;
+            };
+            if !playlist.files.iter().any(|f| f == a) {
+                playlist.files.push(a.to_owned());
             }
             if first_arg.is_none() {
-                first_arg = Some(a.clone());
+                first_arg = Some(a.to_owned());
             }
         }
         let idx = first_arg.and_then(|f| playlist.files.iter().position(|x| *x == f));
@@ -498,6 +511,10 @@ impl PlayerApp {
         app.session.tls(&craft_update::tls::status_line());
         if let Some(i) = idx {
             app.select(i);
+        }
+        if left_out {
+            app.status = tr("a file was left out: its name is not valid text").into();
+            app.status_warn = true;
         }
         app
     }

@@ -1,6 +1,6 @@
 //! CLI de diagnóstico do player (parse manual: nenhuma dependência nova).
 //!
-//! - `local-player-rs <arquivo...>` — comportamento normal (janela);
+//! - `local-player-rs [--] <arquivo...>` — comportamento normal (janela);
 //! - `local-player-rs --probe <arquivo>` — metadados do container e sai;
 //! - `local-player-rs --bench <arquivo> [--seconds N]` — decode puro, sem
 //!   janela/áudio/GPU, e sai com o relatório.
@@ -9,15 +9,20 @@
 //! herdado, o CLI se anexa ao console do PowerShell e escreve em `CONOUT$`
 //! (com a code page em UTF-8), senão a saída se perderia.
 
+use std::ffi::OsString;
 use std::io::Write;
+use std::path::Path;
 
+use craft_mcp::control_auth::option_name;
+
+use crate::automation::launch::is_option;
 use crate::engine;
 
 /// O que a linha de comando pediu.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
-    /// Abre a janela (args viram mídia da playlist, como sempre).
-    Run,
+    /// Abre a janela com estes arquivos (viram mídia da playlist, como sempre).
+    Run(Vec<OsString>),
     Help,
     Version,
     Probe(String),
@@ -41,112 +46,131 @@ impl HwPolicy {
         match raw {
             "auto" | "on" => Ok(Self::Auto),
             "off" => Ok(Self::Off),
-            other => Err(format!("--hw inválido: {other} (auto|off)")),
+            _ => Err("--hw precisa de auto ou off".into()),
         }
     }
 }
 
-/// What an "unknown option" message may repeat of `arg`: its name, cut at the first `=`. The value
-/// may be a token (`--control-token=…` given to a command that takes none, or a mistyped flag).
-pub(crate) fn option_name(arg: &str) -> &str {
-    arg.split_once('=').map_or(arg, |(name, _)| name)
+/// `--help` or `--version`, anywhere before `--`: they win over what is wrong elsewhere on the line.
+fn info(args: &[OsString]) -> Option<Command> {
+    let asks = |names: [&str; 2]| args.iter().take_while(|arg| *arg != "--").any(|arg| names.iter().any(|name| arg == name));
+    if asks(["-h", "--help"]) {
+        Some(Command::Help)
+    } else if asks(["-V", "--version"]) {
+        Some(Command::Version)
+    } else {
+        None
+    }
 }
 
-/// Interpreta os args (sem o nome do programa). `Err` = uso incorreto.
-pub fn parse(args: &[String]) -> Result<Command, String> {
+/// The value after an option. What begins with `-` is not one, but the next option: a file with such a name goes after
+/// `--`, which ends the options and leaves it here in `after`.
+fn value<'a>(it: &mut std::slice::Iter<'a, OsString>, after: &mut std::slice::Iter<'a, OsString>, needs: &str) -> Result<&'a str, String> {
+    let next = match it.as_slice().first() {
+        Some(next) if is_option(&next.to_string_lossy()) => None,
+        Some(_) => it.next(),
+        None => after.next(),
+    };
+    let next = next.ok_or(needs)?;
+    next.to_str().ok_or_else(|| format!("{needs}, em texto válido"))
+}
+
+/// Interpreta os args (sem o nome do programa): `args` são os de antes do `--`, `files` os de depois, que são sempre
+/// arquivos. `Err` = uso incorreto.
+///
+/// No error repeats a value: one in the wrong place may be the control token. An option it does not know is told by
+/// its name.
+pub fn parse(args: &[OsString], files: &[OsString]) -> Result<Command, String> {
+    parse_with(args, files, Path::is_file)
+}
+
+fn parse_with(args: &[OsString], files: &[OsString], is_file: impl Fn(&Path) -> bool) -> Result<Command, String> {
+    if let Some(info) = info(args) {
+        return Ok(info);
+    }
     let mut probe: Option<String> = None;
     let mut bench: Option<(String, Option<f64>, HwPolicy)> = None;
-    let mut help = false;
-    let mut version = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => help = true,
-            "-V" | "--version" => version = true,
-            "--probe" => {
-                let path = args.get(i + 1).ok_or("--probe precisa de um arquivo")?;
-                probe = Some(path.clone());
-                i += 1;
-            }
-            "--bench" => {
-                let path = args.get(i + 1).ok_or("--bench precisa de um arquivo")?;
-                bench = Some((path.clone(), None, HwPolicy::Auto));
-                i += 1;
-            }
+    let mut media: Vec<OsString> = Vec::new();
+    let (mut it, mut after) = (args.iter(), files.iter());
+    while let Some(arg) = it.next() {
+        // A name that is not text is a file's: `launch::parse` refused the options among them.
+        let Some(text) = arg.to_str() else {
+            media.push(arg.clone());
+            continue;
+        };
+        match text {
+            "--probe" => probe = Some(value(&mut it, &mut after, "--probe precisa de um arquivo")?.to_owned()),
+            "--bench" => bench = Some((value(&mut it, &mut after, "--bench precisa de um arquivo")?.to_owned(), None, HwPolicy::Auto)),
             "--seconds" => {
-                let raw = args.get(i + 1).ok_or("--seconds precisa de um número")?;
-                let secs: f64 = raw.parse().map_err(|_| format!("--seconds inválido: {raw}"))?;
-                if !secs.is_finite() || secs <= 0.0 {
-                    return Err(format!("--seconds precisa ser > 0 (recebido {raw})"));
-                }
+                let needs = "--seconds precisa de um número maior que 0";
+                let secs = value(&mut it, &mut [].iter(), needs)?.parse().ok().filter(|secs: &f64| secs.is_finite() && *secs > 0.0);
+                let secs = secs.ok_or(needs)?;
                 match bench.as_mut() {
                     Some((_, slot, _)) => *slot = Some(secs),
                     None => return Err("--seconds só vale com --bench".into()),
                 }
-                i += 1;
             }
             "--hw" => {
-                let raw = args.get(i + 1).ok_or("--hw precisa de auto ou off")?;
-                let policy = HwPolicy::parse(raw)?;
+                let policy = HwPolicy::parse(value(&mut it, &mut [].iter(), "--hw precisa de auto ou off")?)?;
                 match bench.as_mut() {
                     Some((_, _, slot)) => *slot = policy,
                     None => return Err("--hw só vale com --bench".into()),
                 }
-                i += 1;
             }
-            other if other.starts_with("--") => return Err(format!("opção desconhecida: {}", option_name(other))),
-            _ => {}
+            // `-name.mkv`, dragged from the current folder: with one dash it may be a file. With two it is an option.
+            other if is_option(other) && (other.starts_with("--") || !is_file(Path::new(other))) => {
+                return Err(format!("opção desconhecida: {}", option_name(other)));
+            }
+            _ => media.push(arg.clone()),
         }
-        i += 1;
     }
-    if help {
-        return Ok(Command::Help);
-    }
-    if version {
-        return Ok(Command::Version);
-    }
+    media.extend(after.cloned());
     match (probe, bench) {
         (Some(_), Some(_)) => Err("use --probe ou --bench, não os dois".into()),
         (Some(path), None) => Ok(Command::Probe(path)),
         (None, Some((path, seconds, hw))) => Ok(Command::Bench { path, seconds, hw }),
-        (None, None) => Ok(Command::Run),
+        (None, None) => Ok(Command::Run(media)),
     }
 }
 
-/// Executa o que o CLI pediu. `None` = sem comando de diagnóstico (segue para
-/// a janela). `Some(código)` = o processo deve sair com esse código.
-pub fn run(args: &[String]) -> Option<u8> {
-    let command = match parse(args) {
+/// The help and the version, for the whole line before anything else of it is looked at. `Some(code)` = the process
+/// leaves with it.
+pub fn run_info(args: &[OsString]) -> Option<u8> {
+    let mut out = output();
+    match info(args)? {
+        Command::Version => {
+            let _ = writeln!(out, "local-player-rs {}", env!("CARGO_PKG_VERSION"));
+        }
+        _ => print_help(&mut out),
+    }
+    Some(0)
+}
+
+/// Executa o que o CLI pediu. `Ok(arquivos)` = sem comando de diagnóstico (segue para
+/// a janela, com eles). `Err(código)` = o processo deve sair com esse código.
+pub fn run(args: &[OsString], files: &[OsString]) -> Result<Vec<OsString>, u8> {
+    let command = match parse(args, files) {
         Ok(c) => c,
         Err(e) => {
             let mut out = output();
             let _ = writeln!(out, "local-player-rs: {e}\n");
             print_help(&mut out);
-            return Some(2);
+            return Err(2);
         }
     };
-    match command {
-        Command::Run => None,
-        Command::Help => {
-            let mut out = output();
-            print_help(&mut out);
-            Some(0)
-        }
-        Command::Version => {
-            let mut out = output();
-            let _ = writeln!(out, "local-player-rs {}", env!("CARGO_PKG_VERSION"));
-            Some(0)
-        }
+    Err(match command {
+        Command::Run(files) => return Ok(files),
+        Command::Help | Command::Version => run_info(args).unwrap_or(0),
         Command::Probe(path) => {
             let mut out = output();
             match engine::probe(&path) {
                 Ok(report) => {
                     let _ = print_probe(&mut out, &report);
-                    Some(0)
+                    0
                 }
                 Err(e) => {
                     let _ = writeln!(out, "probe: {e}");
-                    Some(1)
+                    1
                 }
             }
         }
@@ -158,15 +182,15 @@ pub fn run(args: &[String]) -> Option<u8> {
             match engine::bench(&path, seconds) {
                 Ok(report) => {
                     let _ = print_bench(&mut out, &report);
-                    Some(0)
+                    0
                 }
                 Err(e) => {
                     let _ = writeln!(out, "bench: {e}");
-                    Some(1)
+                    1
                 }
             }
         }
-    }
+    })
 }
 
 fn print_help(out: &mut dyn Write) {
@@ -175,11 +199,14 @@ fn print_help(out: &mut dyn Write) {
         "local-player-rs {} — player local de mídia (Rust puro)\n\
          \n\
          USO:\n\
-         \x20 local-player-rs [arquivo...]                  abre a janela\n\
+         \x20 local-player-rs [--] [arquivo...]             abre a janela; depois de -- tudo é arquivo\n\
          \x20 local-player-rs --probe <arquivo>              metadados do container e sai\n\
          \x20 local-player-rs --bench <arquivo> [--seconds N] [--hw auto|off]\n\
          \x20                                                decode puro (sem UI/áudio/GPU)\n\
          \x20 local-player-rs --version | --help\n\
+         \x20 local-player-rs mcp | run | commands --help    automação (em inglês)\n\
+         \n\
+         Uma opção que o player não conhece é um erro (código de saída 2), e nenhuma janela abre.\n\
          \n\
          DIAGNÓSTICO EM TEMPO REAL:\n\
          \x20 tecla D               overlay de estatísticas no vídeo\n\
@@ -311,14 +338,18 @@ pub(crate) fn output() -> Box<dyn Write> {
 mod tests {
     use super::*;
 
-    fn args(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| (*s).to_string()).collect()
+    fn args(v: &[&str]) -> Vec<OsString> {
+        v.iter().map(OsString::from).collect()
+    }
+
+    fn parse(args: &[OsString]) -> Result<Command, String> {
+        super::parse(args, &[])
     }
 
     #[test]
     fn sem_flags_e_player_normal() {
-        assert_eq!(parse(&args(&["filme.mkv", "outro.mp4"])), Ok(Command::Run));
-        assert_eq!(parse(&[]), Ok(Command::Run));
+        assert_eq!(parse(&args(&["filme.mkv", "outro.mp4"])), Ok(Command::Run(args(&["filme.mkv", "outro.mp4"]))));
+        assert_eq!(parse(&[]), Ok(Command::Run(vec![])));
     }
 
     #[test]
@@ -362,6 +393,50 @@ mod tests {
         assert!(parse(&args(&["--bench", "a.mkv", "--hw", "nope"])).is_err());
         assert!(parse(&args(&["--hw", "off"])).is_err(), "--hw só vale com --bench");
         assert!(parse(&args(&["--nope"])).is_err());
+    }
+
+    /// `--help` and `--version` answer whatever else is on the line, up to `--`.
+    #[test]
+    fn the_help_answers_a_line_that_is_wrong() {
+        assert_eq!(parse(&args(&["--nope", "--help"])), Ok(Command::Help));
+        assert_eq!(info(&args(&["--control", "nope", "-V"])), Some(Command::Version));
+        assert_eq!(info(&args(&["--", "--help"])), None);
+    }
+
+    /// The value of an option, and what comes after an option it does not know, may be the control token.
+    #[test]
+    fn no_error_repeats_a_value() {
+        let token = "a-token-the-user-chose-0123456789";
+        let glued = format!("--control-tokn={token}");
+        for line in
+            [&["--bench", "a.mkv", "--seconds", token][..], &["--bench", "a.mkv", "--hw", token], &[&glued], &["--probe", &glued], &["-x", token]]
+        {
+            let e = parse(&args(line)).unwrap_err();
+            assert!(!e.contains(token), "{line:?}: {e}");
+        }
+        assert_eq!(parse(&args(&[&glued])), Err("opção desconhecida: --control-tokn".into()));
+        assert_eq!(parse(&args(&["-x"])), Err("opção desconhecida: -x".into()));
+    }
+
+    #[test]
+    fn a_file_that_begins_with_a_dash_goes_after_two() {
+        let files = args(&["-a.mkv", "--b.mkv"]);
+        assert_eq!(super::parse(&args(&["c.mkv"]), &files), Ok(Command::Run(args(&["c.mkv", "-a.mkv", "--b.mkv"]))));
+        assert_eq!(super::parse(&args(&["--probe"]), &files), Ok(Command::Probe("-a.mkv".into())));
+        assert_eq!(parse(&args(&["-"])), Ok(Command::Run(args(&["-"]))));
+        // With one dash, a file that is there is a file; with two it is an option, whatever is there.
+        assert_eq!(parse_with(&args(&["-a.mkv"]), &[], |_| true), Ok(Command::Run(args(&["-a.mkv"]))));
+        assert!(parse_with(&args(&["-a.mkv"]), &[], |_| false).is_err());
+        assert!(parse_with(&args(&["--b.mkv"]), &[], |_| true).is_err());
+    }
+
+    /// A file whose name is not valid text is still the window's; the diagnostics, which print the name, refuse it.
+    #[test]
+    fn a_name_that_is_not_text_does_not_stop_the_window() {
+        let name = crate::automation::launch::not_text("film");
+        assert_eq!(parse(std::slice::from_ref(&name)), Ok(Command::Run(vec![name.clone()])));
+        let e = parse(&["--probe".into(), name]).unwrap_err();
+        assert!(e.contains("texto válido") && !e.contains("film"), "{e}");
     }
 
     #[test]
