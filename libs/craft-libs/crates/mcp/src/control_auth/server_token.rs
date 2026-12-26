@@ -13,6 +13,8 @@ use super::{ChannelName, Token, TokenDir, parse_env_value, with_variable};
 /// copy (`Gate::new(server.token().clone())`). Dropping it removes the file it wrote, as does
 /// [`ServerToken::remove_file`]: best effort, and only while the file still holds this token and is
 /// not a link, so a newer instance that took the same port keeps its own.
+/// Drop it before the [`super::AcceptLoop`] (in a struct, declare it above): while the port is still
+/// held no other instance can write that file, not even between the look at it and its removal.
 ///
 /// A destructor only runs where the value is dropped: not in a thread that never ends, nor when
 /// the process is killed or leaves by `std::process::exit`. Then the file stays until the next

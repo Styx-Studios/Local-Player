@@ -1,17 +1,50 @@
 //! For an app's own tests of its control channel (feature `testing`, in the app's
-//! `[dev-dependencies]`): a temporary token folder that goes when dropped, and a child process kept
-//! off the user's profile and variable.
+//! `[dev-dependencies]`): a temporary token folder that goes when dropped, a child process kept off
+//! the user's profile and variable, and an `accept` that does not wait for ever.
 //!
 //! [`TokenDir::for_user`] reads `USERPROFILE`/`HOME`/`XDG_RUNTIME_DIR` and [`Lookup::for_app`] the
 //! machine's `<APP>_CONTROL_TOKEN`: a test that used them would write into the user's real folder
 //! and send the user's real token. Nothing here touches either.
 
+use std::io::ErrorKind;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use super::{ChannelName, ClientTokenFlags, ConnectError, Lookup, ServerToken, Token, TokenDir, TokenSource};
-use crate::remote::Target;
+use crate::remote::{FirstAnswer, Target, reach_app_waiting};
+
+/// The next connection of `listener`, waiting `within` at most: a client that never comes fails the
+/// test ([`ErrorKind::TimedOut`]) instead of holding it, and the whole run, for ever. The connection
+/// and the listener come back blocking.
+pub fn accept_within(listener: &TcpListener, within: Duration) -> std::io::Result<(TcpStream, SocketAddr)> {
+    listener.set_nonblocking(true)?;
+    let accepted = next_connection(listener, within);
+    listener.set_nonblocking(false)?;
+    let (stream, from) = accepted?;
+    // On Windows it takes the listener's mode.
+    stream.set_nonblocking(false)?;
+    Ok((stream, from))
+}
+
+/// The next connection of a `listener` that does not block.
+fn next_connection(listener: &TcpListener, within: Duration) -> std::io::Result<(TcpStream, SocketAddr)> {
+    let started = Instant::now();
+    loop {
+        match listener.accept() {
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                if started.elapsed() >= within {
+                    let at = listener.local_addr()?;
+                    return Err(std::io::Error::new(ErrorKind::TimedOut, format!("no connection to {at} within {within:?}")));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            outcome => return outcome,
+        }
+    }
+}
 
 /// A fresh temporary folder for one test's token files, removed with what is in it when dropped.
 #[derive(Debug)]
@@ -43,7 +76,7 @@ impl TestTokenDir {
 
     /// The server's token for `listener` in [`TestTokenDir::tokens`]: `chosen`, else a generated
     /// one written there.
-    pub fn establish(&self, listener: &std::net::TcpListener, chosen: Option<Token>) -> std::io::Result<ServerToken> {
+    pub fn establish(&self, listener: &TcpListener, chosen: Option<Token>) -> std::io::Result<ServerToken> {
         ServerToken::establish_with(listener, chosen, Some(&self.tokens()))
     }
 
@@ -85,6 +118,21 @@ impl TestTokenDir {
         variable: Option<&str>,
     ) -> Result<Target, ConnectError> {
         crate::remote::reach_app_in(name, connect, tokens, default_addr, self.user_env(variable.map(|v| (name.env_var(), v.to_string()))))
+    }
+
+    /// [`TestTokenDir::reach_app`] with the time the app at `--connect` has for its first answer, as
+    /// [`crate::remote::reach_app_within`] takes it.
+    pub fn reach_app_within(
+        &self,
+        name: &ChannelName,
+        connect: Option<&str>,
+        tokens: ClientTokenFlags,
+        default_addr: &str,
+        variable: Option<&str>,
+        first_answer: Duration,
+    ) -> Result<Target, ConnectError> {
+        let waits = FirstAnswer { named: first_answer, ..FirstAnswer::default() };
+        reach_app_waiting(name, connect, tokens, default_addr, waits, self.user_env(variable.map(|v| (name.env_var(), v.to_string()))))
     }
 
     /// The environment of a user whose folders are inside this one, with the app's variable if

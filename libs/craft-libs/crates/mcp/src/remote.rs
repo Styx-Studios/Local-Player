@@ -4,29 +4,33 @@
 //! (`{"id": ., "method": ., "params": .}`) and one JSON reply per line
 //! (`{"id": ., "ok": true, "result": .}` or `{"id": ., "ok": false, "error": .}`). [`Remote`] speaks
 //! exactly that, reconnecting per call, so an agent that starts before the app catches up once the
-//! app opens its port instead of losing the server for its whole session.
+//! app opens its port instead of losing the server for its whole session. A caller that may stop
+//! waiting uses [`Remote::call_cancellable`].
 //!
 //! [`normalize_addr`] is what `mcp --connect PORT` takes: a bare port becomes loopback, and a host
 //! that isn't loopback is refused. A loopback port is not authentication: an app whose channel
 //! requires a token ([`crate::control_auth`]) is reached with [`Remote::lazy_authenticated`], which
 //! sends the token first on every connection and only to loopback addresses.
 
-use std::io::{BufReader, Write};
+use std::io::BufReader;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use crate::control_auth::{
+    ClientAuth, ConnectError, ControlStream, Dial, TokenSource, authenticated_connection, connect_failure, loopback_candidates,
+};
 
-use crate::control_auth::{ClientAuth, ConnectError, Dial, TokenSource, authenticated_connection, connect_failure, loopback_candidates};
-use crate::jsonrpc::read_line_capped;
-
+mod call;
+#[cfg(test)]
+mod call_tests;
 mod reach;
 
+pub use call::CallError;
+pub(crate) use call::{Patience, wait_for_bytes};
+
 #[cfg(any(test, feature = "testing"))]
-pub(crate) use reach::reach_app_in;
-#[cfg(test)]
-pub(crate) use reach::reach_app_probing;
-pub use reach::{PROBE_HANDSHAKE_TIMEOUT, Target, reach_app, reach_app_with_variable};
+pub(crate) use reach::{FirstAnswer, reach_app_in, reach_app_waiting};
+pub use reach::{PROBE_HANDSHAKE_TIMEOUT, Target, reach_app, reach_app_with_variable, reach_app_within};
 
 /// The control port the apps use when given none.
 pub const DEFAULT_PORT: u16 = 7979;
@@ -45,30 +49,27 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(90);
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The address `--connect` names: `PORT` (loopback), `HOST:PORT`, or `localhost:PORT`. Anything
-/// that isn't a loopback host is refused: this channel is a local one.
+/// that isn't a loopback host is refused: this channel is a local one. The error says what is
+/// expected and never repeats what was typed, which may be a token given to the wrong option.
 pub fn normalize_addr(raw: &str) -> Result<String, String> {
+    const FORM: &str = "--connect needs an address: give PORT or HOST:PORT";
+    const PORT: &str = "--connect needs an address with a port: a port is 1 to 65535";
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("--connect needs an address or a port".into());
     }
+    let port_of = |port: &str| port.parse::<u16>().ok().filter(|port| *port != 0).ok_or(PORT);
     if raw.bytes().all(|b| b.is_ascii_digit()) {
-        let port: u16 = raw.parse().map_err(|_| format!("--connect {raw}: a port is 1 to 65535"))?;
-        if port == 0 {
-            return Err(format!("--connect {raw}: a port is 1 to 65535"));
-        }
-        return Ok(format!("127.0.0.1:{port}"));
+        return Ok(format!("127.0.0.1:{}", port_of(raw)?));
     }
-    let (host, port) = raw.rsplit_once(':').ok_or_else(|| format!("--connect {raw}: give PORT or HOST:PORT"))?;
-    let port: u16 = port.parse().map_err(|_| format!("--connect {raw}: a port is 1 to 65535"))?;
-    if port == 0 {
-        return Err(format!("--connect {raw}: a port is 1 to 65535"));
-    }
+    let (host, port) = raw.rsplit_once(':').ok_or(FORM)?;
+    let port = port_of(port)?;
     let host = host.trim_start_matches('[').trim_end_matches(']');
     match host {
         "127.0.0.1" | "localhost" => Ok(format!("{host}:{port}")),
         "::1" => Ok(format!("[::1]:{port}")),
-        "" => Err(format!("--connect {raw}: give PORT or HOST:PORT")),
-        other => Err(format!("--connect {raw}: the control channel is loopback only, not {other}")),
+        "" => Err(FORM.into()),
+        _ => Err("--connect needs an address on this machine (127.0.0.1, localhost or [::1]): the control channel is loopback only".into()),
     }
 }
 
@@ -76,13 +77,13 @@ pub fn normalize_addr(raw: &str) -> Result<String, String> {
 /// loopback addresses are tried (for a host name, its IPv4 ones); a failed connection moves on to
 /// the next address, and the token is written on one connection only: a refused or failed
 /// handshake ends the attempt.
-fn connect_with_token(addr: &str, auth: &ClientAuth) -> Result<(BufReader<TcpStream>, TcpStream), ConnectError> {
+fn connect_with_token(addr: &str, auth: &ClientAuth, patience: &mut Patience) -> Result<(BufReader<ControlStream>, ControlStream), ConnectError> {
     let port =
         addr.rsplit_once(':').and_then(|(_, port)| port.parse::<u16>().ok()).ok_or_else(|| ConnectError::Address(format!("{addr}: no port")))?;
     let token = auth.source.find_token(port)?;
     let candidates = loopback_candidates(addr).map_err(|e| ConnectError::Address(e.to_string()))?;
     let dial = Dial { connect_timeout: CONNECT_TIMEOUT, handshake_timeout: auth.handshake_timeout, reply_timeout: REPLY_TIMEOUT };
-    authenticated_connection(addr, candidates, &token, dial)
+    authenticated_connection(addr, candidates, &token, dial, patience)
 }
 
 /// A running app, reached through its loopback control port. `Debug` never shows a token.
@@ -91,7 +92,11 @@ pub struct Remote {
     addr: String,
     /// The token sent first on every connection, for an app whose channel requires one.
     auth: Option<ClientAuth>,
-    conn: Option<(BufReader<TcpStream>, TcpStream)>,
+    conn: Option<(BufReader<ControlStream>, ControlStream)>,
+    /// The last call sent was given up, and the app still owes its reply on `conn`.
+    owed: bool,
+    /// A call is running, or was when its caller's callback panicked.
+    mid_call: bool,
     next_id: u64,
 }
 
@@ -107,7 +112,7 @@ impl Remote {
     /// An app that may not be running yet: the first call tries, and every call tries again, so an
     /// MCP client that starts before the app works once the app opens its port.
     pub fn lazy(addr: &str) -> Self {
-        Self { addr: addr.to_string(), auth: None, conn: None, next_id: 1 }
+        Self { addr: addr.to_string(), auth: None, conn: None, owed: false, mid_call: false, next_id: 1 }
     }
 
     /// An app whose control channel requires a token ([`crate::control_auth`]): like
@@ -123,13 +128,21 @@ impl Remote {
     /// [`Remote::lazy_authenticated`], connecting (and authenticating) now. The error says why, in
     /// a way the caller can act on ([`ConnectError::nobody_listening`]).
     pub fn connect_authenticated(addr: &str, source: TokenSource) -> Result<Self, ConnectError> {
-        let mut r = Self::lazy_authenticated(addr, source);
-        r.reconnect()?;
-        Ok(r)
+        Self::connect_authenticated_within(addr, source, HANDSHAKE_TIMEOUT)
     }
 
-    /// How long the app has to answer the token on every connection (default 30 s). No effect on a
-    /// bridge without a token.
+    /// [`Remote::connect_authenticated`], giving the app `first_answer` to answer the token on this
+    /// first connection, in place of 30 s: a port held by a program that takes the connection and
+    /// says nothing is [`ConnectError::TimedOut`] after that long. Later reconnections have the
+    /// usual 30 s ([`Remote::with_handshake_timeout`] changes it).
+    pub fn connect_authenticated_within(addr: &str, source: TokenSource, first_answer: Duration) -> Result<Self, ConnectError> {
+        let mut r = Self::lazy_authenticated(addr, source).with_handshake_timeout(first_answer);
+        r.reconnect()?;
+        Ok(r.with_handshake_timeout(HANDSHAKE_TIMEOUT))
+    }
+
+    /// How long the app has to answer the token on every connection from now on (default 30 s). No
+    /// effect on a bridge without a token.
     pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
         if let Some(auth) = &mut self.auth {
             auth.handshake_timeout = timeout;
@@ -148,9 +161,13 @@ impl Remote {
     }
 
     fn reconnect(&mut self) -> Result<(), ConnectError> {
+        self.reconnect_while(&mut Patience::endless())
+    }
+
+    fn reconnect_while(&mut self, patience: &mut Patience) -> Result<(), ConnectError> {
         self.conn = None;
         if let Some(auth) = &self.auth {
-            let conn = connect_with_token(&self.addr, auth)?;
+            let conn = connect_with_token(&self.addr, auth, patience)?;
             self.conn = Some(conn);
             return Ok(());
         }
@@ -160,10 +177,9 @@ impl Remote {
             match TcpStream::connect_timeout(&sa, CONNECT_TIMEOUT) {
                 Ok(s) => {
                     s.set_nodelay(true).ok();
-                    let read = s.try_clone().map_err(ConnectError::Io)?;
-                    // On the handle the reader reads (Windows: not shared by a `try_clone` pair).
-                    read.set_read_timeout(Some(REPLY_TIMEOUT)).map_err(ConnectError::Io)?;
-                    self.conn = Some((BufReader::new(read), s));
+                    s.set_read_timeout(Some(REPLY_TIMEOUT)).map_err(ConnectError::Io)?;
+                    let s = ControlStream::from(s);
+                    self.conn = Some((BufReader::new(s.clone()), s));
                     return Ok(());
                 }
                 Err(e) => last = Some(e),
@@ -172,7 +188,7 @@ impl Remote {
         Err(last.map_or_else(|| ConnectError::Address(format!("cannot resolve {}", self.addr)), connect_failure))
     }
 
-    fn prepare_connection(&mut self) -> Result<(), ConnectError> {
+    fn prepare_connection(&mut self, patience: &mut Patience) -> Result<(), ConnectError> {
         if let Some((_, stream)) = self.conn.as_ref() {
             stream.set_nonblocking(true).map_err(ConnectError::Io)?;
             let probe = stream.peek(&mut [0]);
@@ -186,69 +202,9 @@ impl Remote {
             }
         }
         if self.conn.is_none() {
-            self.reconnect()?;
+            self.reconnect_while(patience)?;
         }
         Ok(())
-    }
-
-    fn roundtrip(&mut self, line: &str) -> std::io::Result<String> {
-        let Some((reader, writer)) = self.conn.as_mut() else {
-            return Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "not connected to the app"));
-        };
-        writer.write_all(line.as_bytes())?;
-        writer.write_all(b"\n")?;
-        writer.flush()?;
-        let mut buf = Vec::new();
-        if !read_line_capped(reader, &mut buf, MAX_REPLY_BYTES)? {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "control channel closed"));
-        }
-        if buf.len() > MAX_REPLY_BYTES {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("control reply longer than {MAX_REPLY_BYTES} bytes")));
-        }
-        String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-    }
-
-    /// Call one control method. `Ok` carries the `result`, `Err` the error message (with whether the
-    /// operation may have completed, when the connection failed mid-call).
-    pub fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        self.prepare_connection().map_err(|e| {
-            self.conn = None;
-            format!("the app at {} is not reachable: {e}; `{method}`: nothing was sent", self.addr)
-        })?;
-        let id = self.next_id;
-        self.next_id += 1;
-        let line = json!({"id": id, "method": method, "params": params}).to_string();
-        let v: Value = self
-            .roundtrip(&line)
-            .and_then(|reply| {
-                serde_json::from_str(reply.trim())
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("bad reply from app: {e}")))
-            })
-            .map_err(|e| {
-                self.conn = None;
-                format!("the app at {}: `{method}` failed: {e}; operation may have completed; inspect state before retrying", self.addr)
-            })?;
-        if v.get("id").is_none() && v.get("ok").and_then(Value::as_bool) == Some(false) {
-            // The app's refusals carry no id (too many connections, a line it would not read): it
-            // ran nothing and closes the connection, so the next call starts a fresh one.
-            self.conn = None;
-            let why = v.get("error").and_then(Value::as_str).unwrap_or("unknown error");
-            return Err(format!("the app at {} refused `{method}`: {why}; nothing was run", self.addr));
-        }
-        if v.get("id") != Some(&json!(id)) {
-            // Not the answer to this call: the stream is desynchronised (or the endpoint faulty), so
-            // the connection is dropped and the next call starts a fresh one.
-            self.conn = None;
-            return Err(format!(
-                "the app at {}: reply id mismatch (expected {id}); connection dropped; operation may have completed; inspect state before retrying",
-                self.addr
-            ));
-        }
-        if v.get("ok").and_then(Value::as_bool) == Some(true) {
-            Ok(v.get("result").cloned().unwrap_or(Value::Null))
-        } else {
-            Err(v.get("error").and_then(Value::as_str).unwrap_or("unknown error").to_string())
-        }
     }
 }
 
@@ -256,6 +212,8 @@ impl Remote {
 mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
+
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -273,6 +231,21 @@ mod tests {
         for bad in ["0", "99999", "192.168.1.5:7979", "example.com:80", "7979:80", ":7979", ""] {
             assert!(normalize_addr(bad).is_err(), "{bad}");
         }
+    }
+
+    /// What was typed in place of the address may be a token given to the wrong option.
+    #[test]
+    fn a_refused_address_is_never_repeated() {
+        for bad in
+            ["s3cret", "s3cret:7979", "7979:s3cret", "s3cret:s3cret", "[s3cret]:80", "127.0.0.1:s3cret", ":s3cret", "99999", "s3cret.example:80"]
+        {
+            let e = normalize_addr(bad).unwrap_err();
+            assert!(!e.contains("s3cret") && !e.contains("99999"), "{bad}: {e}");
+            assert!(e.starts_with("--connect needs an address"), "{bad}: {e}");
+        }
+        assert!(normalize_addr("7979:80").unwrap_err().contains("loopback only"));
+        assert!(normalize_addr("x").unwrap_err().contains("give PORT or HOST:PORT"));
+        assert!(normalize_addr("127.0.0.1:x").unwrap_err().contains("a port is 1 to 65535"));
     }
 
     /// A one-connection stand-in for the app: one request, one reply.

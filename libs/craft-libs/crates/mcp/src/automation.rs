@@ -13,9 +13,17 @@
 //! [`Roots`] is the check itself, for an app that has no equivalent of its own. An app that does
 //! (Local Vector's engine confines the whole process, not just the automation calls) keeps its own
 //! enforcement and uses [`RootFlags`] only to read the command line the same way.
+//!
+//! With [`RootFlags`] no root at all confines nothing. An app that would rather refuse uses
+//! [`PathGrants`] in its place: without a root every path is refused, and `--automation-any-path`
+//! is the explicit way to confine nothing.
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
+
+mod grants;
+
+pub use grants::{ANY_PATH_FLAG, PathGrants};
 
 /// Read access or write access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +37,8 @@ pub enum Access {
 pub struct Roots {
     read: Vec<Root>,
     write: Vec<Root>,
+    /// A refusal for want of a root names the flag that gives one ([`PathGrants`]).
+    names_flags: bool,
 }
 
 #[derive(Debug)]
@@ -70,7 +80,7 @@ impl Roots {
             }
             Ok(roots)
         };
-        Ok(Some(Self { read: open(read, Access::Read)?, write: open(write, Access::Write)? }))
+        Ok(Some(Self { read: open(read, Access::Read)?, write: open(write, Access::Write)?, names_flags: false }))
     }
 
     /// May the file or folder at `path` be read (or written)? It must lie inside one of the roots
@@ -80,6 +90,15 @@ impl Roots {
             Access::Read => &self.read,
             Access::Write => &self.write,
         };
+        if roots.is_empty() && self.names_flags {
+            let (flag, verb) = match access {
+                Access::Read => ("--automation-read-root", "read"),
+                Access::Write => ("--automation-write-root", "write"),
+            };
+            return Err(format!(
+                "automation filesystem access is not granted: start with {flag} DIR to {verb} inside a folder, or with {ANY_PATH_FLAG} alone for every path: {path}"
+            ));
+        }
         if roots.is_empty() {
             return match access {
                 Access::Read => Err(format!("automation filesystem access is not granted: read authority is absent: {path}")),

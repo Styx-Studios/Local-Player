@@ -18,7 +18,7 @@ use serde_json::json;
 
 use super::events::{Events, GateEvent, HandshakeOutcome, emit};
 use super::gate::{DrainPlace, Gate, Live, Place};
-use super::{AuthLimits, BUSY, BUSY_CONNECTIONS, MAX_AUTH_LINE, Token, check_first_line};
+use super::{AuthLimits, BUSY, BUSY_CONNECTIONS, ControlStream, MAX_AUTH_LINE, Token, check_first_line};
 
 /// How often a connection waiting for its first line looks whether a newer one took its place.
 const EVICTION_CHECK: Duration = Duration::from_millis(10);
@@ -50,7 +50,7 @@ pub enum HandshakeError {
 /// A connection that holds a waiting place; [`Admitted::handshake`] it on its own thread.
 #[derive(Debug)]
 pub struct Admitted {
-    stream: TcpStream,
+    stream: ControlStream,
     place: Place,
     live: Live,
     token: Arc<Token>,
@@ -63,7 +63,7 @@ pub struct Admitted {
 impl Admitted {
     pub(crate) fn new(stream: TcpStream, place: Place, live: Live, gate: &Gate) -> Self {
         Self {
-            stream,
+            stream: stream.into(),
             place,
             live,
             token: Arc::clone(&gate.token),
@@ -101,15 +101,15 @@ impl Admitted {
         let Self { stream: mut writer, place, live: _live, token, authenticated, draining, limits, events } = self;
         let drains = limits.max_handshakes.saturating_sub(limits.max_pending);
         // A refusal is drained only with a place for it; without one it is answered and closed.
-        let refuse = |reader: &mut BufReader<TcpStream>, writer: &mut TcpStream, why: &str| match DrainPlace::take(&draining, drains) {
+        let refuse = |reader: &mut BufReader<ControlStream>, writer: &mut ControlStream, why: &str| match DrainPlace::take(&draining, drains) {
             Some(_held) => refuse_then_close(reader, writer, why, limits.refused_grace),
             None => {
                 refuse_without_drain(writer, why, limits.refused_grace);
                 emit(&events, GateEvent::ClosedWithoutDrain);
             }
         };
-        let read = writer.try_clone().map_err(HandshakeError::Io)?;
-        let mut reader = BufReader::new(read);
+        // The same socket, not a duplicate a program started meanwhile would inherit.
+        let mut reader = BufReader::new(writer.clone());
         let deadline = Instant::now().checked_add(limits.timeout).unwrap_or_else(Instant::now);
         // A peer that proved the token is not waiting any more, even if a newer connection took
         // its place meanwhile.
@@ -145,10 +145,9 @@ impl Admitted {
 /// Read the first line, newline included, within `deadline` and [`MAX_AUTH_LINE`] bytes, giving up
 /// as soon as a newer connection takes `place`.
 ///
-/// The timeout goes on the handle the reader reads (on Windows one set on the other handle of a
-/// `try_clone` pair did not apply), and is shortened before every read, so a peer sending one byte
-/// at a time can't stretch it; each read waits at most [`EVICTION_CHECK`].
-fn read_first_line(reader: &mut BufReader<TcpStream>, deadline: Instant, place: &Place) -> Result<String, HandshakeError> {
+/// The timeout is shortened before every read, so a peer sending one byte at a time can't stretch
+/// it; each read waits at most [`EVICTION_CHECK`].
+fn read_first_line(reader: &mut BufReader<ControlStream>, deadline: Instant, place: &Place) -> Result<String, HandshakeError> {
     let mut line = Vec::new();
     while line.last() != Some(&b'\n') {
         if line.len() >= MAX_AUTH_LINE {
@@ -184,7 +183,7 @@ fn read_first_line(reader: &mut BufReader<TcpStream>, deadline: Instant, place: 
 
 /// The rest of the first line, from what already arrived only: the line if it is complete,
 /// [`HandshakeError::Evicted`] if not.
-fn finish_without_waiting(reader: &mut BufReader<TcpStream>, mut line: Vec<u8>) -> Result<String, HandshakeError> {
+fn finish_without_waiting(reader: &mut BufReader<ControlStream>, mut line: Vec<u8>) -> Result<String, HandshakeError> {
     reader.get_ref().set_nonblocking(true).map_err(HandshakeError::Io)?;
     let mut ended = false;
     while line.last() != Some(&b'\n') && line.len() < MAX_AUTH_LINE && !ended {
@@ -211,7 +210,7 @@ fn finish_without_waiting(reader: &mut BufReader<TcpStream>, mut line: Vec<u8>) 
 
 /// Answer `{"ok":false,"error":why}` (no id) and close at once, without the drain: the peer may
 /// read a reset instead of the line if it sends more.
-fn refuse_without_drain(writer: &mut TcpStream, why: &str, grace: Duration) {
+fn refuse_without_drain(writer: &mut ControlStream, why: &str, grace: Duration) {
     // The connection closes either way; a peer that can't read the reason loses nothing.
     let _ = writer.set_write_timeout(Some(grace.max(Duration::from_millis(1))));
     let _ = writeln!(writer, "{}", json!({"ok": false, "error": why}));
@@ -219,7 +218,7 @@ fn refuse_without_drain(writer: &mut TcpStream, why: &str, grace: Duration) {
 }
 
 /// Answer `{"ok":false,"error":why}` (no id) and close politely.
-pub(crate) fn refuse_then_close(reader: &mut BufReader<TcpStream>, writer: &mut TcpStream, why: &str, grace: Duration) {
+pub(crate) fn refuse_then_close(reader: &mut BufReader<ControlStream>, writer: &mut ControlStream, why: &str, grace: Duration) {
     // The connection closes either way; a peer that can't read the reason loses nothing.
     let _ = writer.set_write_timeout(Some(grace.max(Duration::from_millis(1))));
     let _ = writeln!(writer, "{}", json!({"ok": false, "error": why}));
@@ -229,7 +228,7 @@ pub(crate) fn refuse_then_close(reader: &mut BufReader<TcpStream>, writer: &mut 
 /// Close after a refusal so the peer can still read it: send the FIN, then drain what the peer had
 /// already sent, or sends before it sees the FIN (a request pipelined after the token, the token of
 /// a client that was let go before it wrote it), for up to `grace`, at most 64 KiB.
-fn close_politely(out: &TcpStream, reader: &mut BufReader<TcpStream>, grace: Duration) {
+fn close_politely(out: &TcpStream, reader: &mut BufReader<ControlStream>, grace: Duration) {
     const MAX_DRAIN: usize = 64 << 10;
     if out.shutdown(Shutdown::Write).is_err() {
         return;
@@ -254,15 +253,15 @@ fn close_politely(out: &TcpStream, reader: &mut BufReader<TcpStream>, grace: Dur
 /// write as the token.
 #[derive(Debug)]
 pub struct Authenticated {
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
+    reader: BufReader<ControlStream>,
+    writer: ControlStream,
     place: AuthenticatedPlace,
 }
 
 impl Authenticated {
     /// Run the app's request loop `serve` on the buffered reading half and the writing half,
     /// holding the place among the authenticated connections until it returns.
-    pub fn serve<R>(self, serve: impl FnOnce(BufReader<TcpStream>, TcpStream) -> R) -> R {
+    pub fn serve<R>(self, serve: impl FnOnce(BufReader<ControlStream>, ControlStream) -> R) -> R {
         let Self { reader, writer, place } = self;
         let result = serve(reader, writer);
         drop(place);
@@ -271,7 +270,7 @@ impl Authenticated {
 
     /// The buffered reading half, the writing half, and the place: keep the place as long as the
     /// connection is served (dropping it lets another client in).
-    pub fn into_parts(self) -> (BufReader<TcpStream>, TcpStream, AuthenticatedPlace) {
+    pub fn into_parts(self) -> (BufReader<ControlStream>, ControlStream, AuthenticatedPlace) {
         (self.reader, self.writer, self.place)
     }
 }

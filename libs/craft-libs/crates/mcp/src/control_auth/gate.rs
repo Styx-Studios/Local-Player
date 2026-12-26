@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use super::events::{Events, GateEvent, emit};
 use super::handshake::{Admitted, refuse_then_close};
-use super::{AuthLimits, Token};
+use super::{AuthLimits, ControlStream, Token};
 
 /// The server's half of the handshake, shared by the accepting thread and the connections: the
 /// token, the queue of connections waiting to authenticate, the counts of live handshakes and of
@@ -163,7 +163,7 @@ impl Gate {
     /// without an id (the client reads it as "nothing was run"), then closes politely, draining for
     /// this gate's [`AuthLimits::refused_grace`]. A close that skipped the drain could reset the
     /// connection, and on Windows the reset throws away the refusal.
-    pub fn refuse_and_close(&self, reader: &mut BufReader<TcpStream>, writer: &mut TcpStream, error: &str) {
+    pub fn refuse_and_close(&self, reader: &mut BufReader<ControlStream>, writer: &mut ControlStream, error: &str) {
         refuse_then_close(reader, writer, error, self.limits.refused_grace);
     }
 }

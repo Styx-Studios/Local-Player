@@ -391,3 +391,8 @@ harness = false
 name = "ime_reset_dispatch"
 path = "tests/ime_reset_dispatch.rs"
 harness = false
+
+[[test]]
+name = "windows_session_end"
+path = "tests/windows_session_end.rs"
+harness = false

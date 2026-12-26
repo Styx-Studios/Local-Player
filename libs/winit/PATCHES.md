@@ -40,6 +40,7 @@ input lives in `craft-tablet`).
 | W38 | `13a7f2f9` | macOS: the view answers `inputContext` with none while IME is not allowed, so AppKit shows no Caps Lock indicator over the window's content; the view's own code keeps the context (`text_input_context`) | none; to be proposed | upstream fix | storytold/vectorcraft#5907, storytold/winit PR #30 |
 | W43 | `33b17889` | Wayland: a frame callback pending for over 1 s on a window that had input, focus or a configure since no longer holds back `RedrawRequested` (a lost callback froze the window for good; hidden windows still wait) | none; to be proposed (upstream drops redraws while a callback is pending, `event_loop/mod.rs`) | upstream fix | storytold/gridcraft#1913, storytold/photocraft#5164, #2493; storytold/filmcraft#1584, storytold/lightcraft#718; TeXCraft |
 | W44 | this commit | Windows: every `CursorLeft` is followed by a position. A `WM_MOUSEMOVE` that enters the window always reports `CursorMoved`, also at the position the window last saw (`platform_impl/windows/pointer_move.rs`), and `WM_MOUSELEAVE` forgets that position, so the next move reports one even when the leave could not clear `IN_WINDOW` (`set_cursor_flags` restores it when `refresh_os_cursor` fails). Before, `WM_MOUSELEAVE` sent `CursorLeft` and kept the position, so a pointer back at the same point (a file dialog that covered a still pointer, a synthetic click with no motion) got `CursorEntered` without a position, and egui dropped the next click | none found; to be proposed (master's `PointerEntered` carries the position, 0.30's `CursorEntered` does not; master still filters the move) | upstream release with an equivalent | Local Mindmap: "Don't save" ignored the first click after a failed open; `tests/pointer_patches.rs` |
+| W45 | this commit | Windows: opt-in `WindowEvent::SessionEnding` when the user signs out or the system shuts down (`WindowAttributesExtWindows::with_session_end_events`), delivered inside the window procedure, before the message is answered. See "W45" below | issue #4360, open; PR #4425, open, for master (ends the run loop and the process on `WM_ENDSESSION`, no event) | upstream release that lets an app save before `WM_ENDSESSION` is answered | whole suite: work since the last autosave was lost at sign-out; needs egui S2; `tests/windows_session_end.rs` |
 
 Conflict resolved by hand: `wayland/seat/mod.rs` `remove_seat` keeps all three cleanups — cancel a
 file drag (W15), remove the seat from winit's clipboard (W15), destroy the seat's text input (W2).
@@ -54,6 +55,40 @@ text to `insertText:replacementRange:` once they see a caret. An app must call
 replaced text stays and the new text is typed after it. egui-winit `craft/0.37` calls it. With the
 caret, a held letter in such a window also stops repeating, because AppKit's press-and-hold takes the
 repeats, as in native text fields.
+
+W45 gives a window that asked for it (`with_session_end_events(true)`) one `SessionEnding` for each of:
+
+| Message | `phase` | Answer |
+|---|---|---|
+| `WM_QUERYENDSESSION` | `Query`: about to end, may still be called off | `TRUE` |
+| `WM_ENDSESSION`, `wParam` true | `Ending`: the process can be killed once this is answered | 0 |
+| `WM_ENDSESSION`, `wParam` false | `Cancelled`: the app goes on | 0 |
+
+`close_app`, `critical` and `log_off` are the `ENDSESSION_*` bits of `lParam`. The answers are those of
+`DefWindowProcW`, which still gets both messages for a window that did not ask: the patch never holds
+the session (no `ShutdownBlockReasonCreate`).
+
+- **Why it is synchronous.** Windows may kill the process as soon as the message is answered, so an
+  event left for the next turn of the loop is lost. `EventLoopRunner::send_event` already calls the
+  handler on the spot when it is free; the patch relies on that and changes nothing in the runner.
+  The window's lock is released first: an app that saves reads its window's geometry, which takes it.
+- **What may grow.** `SessionEnding` is `#[non_exhaustive]` with public fields: another `ENDSESSION_*` bit
+  will not break an app, and `SessionEnding::new(phase)` makes one for tests. `SessionEndPhase` is
+  exhaustive on purpose: a new phase must not compile until each app decides whether to save in it.
+- **When it is late.** While the handler is running (it opened a blocking native dialog, whose own
+  message loop dispatches ours) the event goes to the runner's buffer like any other, Windows gets its
+  answer at once, and a `tracing` warning says so. Calling the handler there would re-enter the app.
+- **Files.** `src/event.rs` (`SessionEnding`, `SessionEndPhase`), `src/platform/windows.rs` (the
+  attribute), and in `src/platform_impl/windows/`: `session_end.rs` (the pure decoding, with its table
+  test), `event_loop.rs` (one arm of `public_window_callback_inner`), `mod.rs` and `window_state.rs`
+  (the flag); `examples/window.rs` (its match is exhaustive); `tests/windows_session_end.rs` and its
+  `[[test]]` in `Cargo.toml`.
+- **On a rebase.** Re-add the arm and check that `send_event` still calls a free handler before it
+  returns: the `opted-in` scenario fails if it does not. A new `WindowEvent` variant breaks exhaustive
+  matches: `egui-winit` has two.
+- **Tests.** `cargo test --lib --test windows_session_end`, on Windows (`cargo xtask libs` of
+  local-app-template runs it). It sends the messages to its own hidden window only; a real sign-out has
+  not been tested.
 
 W19 needs a test on Windows before it is proposed upstream. It drops every `VK_PROCESSKEY` key-down,
 so a key that ends a composition acts only if the IME passes the real key on afterwards. With the

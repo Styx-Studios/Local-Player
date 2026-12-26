@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use super::super::{AuthLimits, Gate, MAX_AUTH_TIMEOUT, MAX_REFUSED_GRACE, REFUSED, auth_line};
+use super::super::{AuthLimits, ControlStream, Gate, MAX_AUTH_TIMEOUT, MAX_REFUSED_GRACE, REFUSED, auth_line};
 use super::gate::serve;
 use super::test_token;
 
@@ -77,7 +77,7 @@ fn a_request_sent_with_a_wrong_token_still_lets_the_peer_read_the_refusal() {
 }
 
 /// One handshake on a real loopback pair, with `limits`; the authenticated parts.
-fn handshake_with(limits: AuthLimits) -> (BufReader<TcpStream>, TcpStream) {
+fn handshake_with(limits: AuthLimits) -> (BufReader<ControlStream>, ControlStream) {
     let token = test_token();
     let gate = Gate::with_limits(token.clone(), limits);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

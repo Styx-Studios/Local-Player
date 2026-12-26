@@ -43,12 +43,13 @@ fn dialog_screenshots() {
         connection timed out after 30 seconds (os error 110); check the network or proxy settings";
     const AMBIGUOUS: &str = "Windows lists this app's installation more than once or not at all, so it can't tell which \
         copy to update. Use the app's installer instead.";
-    let states: [(&str, Option<Status>, Option<&str>); 5] = [
+    let states: [(&str, Option<Status>, Option<&str>); 6] = [
         ("checking", Some(Status::Checking), None),
         ("up-to-date", Some(Status::UpToDate), None),
         ("failed", Some(Status::Failed(long_error.into())), None),
         ("startup-prompt", None, None),
         ("startup-ambiguous", None, Some(AMBIGUOUS)),
+        ("installing", None, None),
     ];
     for (name, status, ambiguous) in states {
         for (theme_name, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {
@@ -61,6 +62,7 @@ fn dialog_screenshots() {
             // The plain prompt is a copy that cannot update itself here; the ambiguous one could,
             // and is stopped by the copy it cannot tell apart.
             prompt.is_self_updating = ambiguous.is_some();
+            prompt.is_installing = name == "installing";
             if let Some(reason) = ambiguous {
                 prompt.download_only = true;
                 prompt.status_message = Some(reason.to_string());

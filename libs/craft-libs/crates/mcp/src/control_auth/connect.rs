@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::error::excerpt;
-use super::{ConnectError, REFUSED, Token, auth_line};
+use super::{ConnectError, ControlStream, REFUSED, Token, auth_line};
+use crate::remote::{Patience, wait_for_bytes};
 
 /// The addresses a client may send the token to for `addr` (`HOST:PORT`, as
 /// [`crate::remote::normalize_addr`] gives it), in resolver order. An error when none is left.
@@ -137,18 +138,17 @@ pub(crate) fn authenticated_connection(
     addrs: Vec<SocketAddr>,
     token: &Token,
     dial: Dial,
-) -> Result<(BufReader<TcpStream>, TcpStream), ConnectError> {
+    patience: &mut Patience,
+) -> Result<(BufReader<ControlStream>, ControlStream), ConnectError> {
     let stream = authenticate_first(
         label,
         addrs,
         |sa| TcpStream::connect_timeout(sa, dial.connect_timeout),
-        |stream| client_handshake(stream, token, dial.handshake_timeout),
+        |stream| client_handshake(stream, token, dial.handshake_timeout, patience),
     )?;
-    let reader = BufReader::new(stream.try_clone().map_err(ConnectError::Io)?);
-    // On the handle the reader reads: on Windows a timeout set on the other handle of a
-    // `try_clone` pair does not apply to it.
-    reader.get_ref().set_read_timeout(Some(dial.reply_timeout)).map_err(ConnectError::Io)?;
-    Ok((reader, stream))
+    stream.set_read_timeout(Some(dial.reply_timeout)).map_err(ConnectError::Io)?;
+    let stream = ControlStream::from(stream);
+    Ok((BufReader::new(stream.clone()), stream))
 }
 
 /// Longest answer to the token read, in bytes.
@@ -156,18 +156,24 @@ const MAX_ANSWER: usize = 64 * 1024;
 
 /// Send the `auth` line on a fresh connection and read the app's answer within `timeout` (in all,
 /// not per read). The answer is read a byte at a time, so nothing after it is taken from the
-/// connection.
-pub(crate) fn client_handshake(stream: &mut TcpStream, token: &Token, timeout: Duration) -> Result<(), ConnectError> {
+/// connection. A caller that gives up meanwhile ends it with an [`ConnectError::Io`].
+pub(crate) fn client_handshake(stream: &mut TcpStream, token: &Token, timeout: Duration, patience: &mut Patience) -> Result<(), ConnectError> {
     stream.set_nodelay(true).map_err(ConnectError::Io)?;
     stream.write_all(format!("{}\n", auth_line(0, token)).as_bytes()).and_then(|()| stream.flush()).map_err(dropped)?;
-    let deadline = Instant::now().checked_add(timeout).unwrap_or_else(Instant::now);
+    // Measured from here, not up to an instant: any `timeout` is good, however long.
+    let started = Instant::now();
     let mut answer = Vec::new();
     while answer.last() != Some(&b'\n') && answer.len() < MAX_ANSWER {
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = timeout.saturating_sub(started.elapsed());
         if left.is_zero() {
             return Err(ConnectError::TimedOut(timeout));
         }
-        stream.set_read_timeout(Some(left)).map_err(ConnectError::Io)?;
+        match wait_for_bytes(stream, left, patience) {
+            Ok(()) => {}
+            Err(e) if patience.gave_up => return Err(ConnectError::Io(e)),
+            Err(e) if e.kind() == ErrorKind::TimedOut => return Err(ConnectError::TimedOut(timeout)),
+            Err(e) => return Err(dropped(e)),
+        }
         let mut byte = [0u8];
         match stream.read(&mut byte) {
             Ok(0) => {
@@ -176,8 +182,8 @@ pub(crate) fn client_handshake(stream: &mut TcpStream, token: &Token, timeout: D
                 ));
             }
             Ok(_) => answer.push(byte[0]),
-            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => return Err(ConnectError::TimedOut(timeout)),
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            // The byte seen went away: the top of the loop waits again, in the time that is left.
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
             Err(e) => return Err(dropped(e)),
         }
     }

@@ -1,18 +1,18 @@
 //! Where the token may go: loopback only, a host name only to IPv4, one address per connection.
 
 use std::cell::{Cell, RefCell};
-use std::io::{BufRead, BufReader, ErrorKind};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use super::super::connect::{Dial, authenticate_first, authenticated_connection, filter_candidates};
+use super::super::connect::{Dial, authenticate_first, authenticated_connection, client_handshake, filter_candidates};
 use super::super::{AuthLimits, ConnectError, TokenSource, connect_first, loopback_candidates};
 use super::gate::serve_on;
 use super::test_token;
-use crate::remote::Remote;
+use crate::remote::{Patience, Remote};
 
 fn addr(s: &str) -> SocketAddr {
     s.parse().unwrap()
@@ -124,8 +124,47 @@ fn a_refused_token_on_the_first_address_never_reaches_the_second() {
     });
     let dial = Dial { connect_timeout: Duration::from_secs(1), handshake_timeout: Duration::from_secs(5), reply_timeout: Duration::from_secs(5) };
 
-    let e = authenticated_connection("two", addrs, &test_token(), dial).unwrap_err();
+    let e = authenticated_connection("two", addrs, &test_token(), dial, &mut Patience::endless()).unwrap_err();
 
     assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{e}");
     assert_eq!(second.accept().map(|_| ()).unwrap_err().kind(), ErrorKind::WouldBlock, "the second address got a connection");
+}
+
+/// An app that answers the token a byte at a time, `pause` apart, and then keeps quiet.
+fn dripping(answer: &'static str, pause: Duration) -> std::net::TcpStream {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let mut app = listener.accept().unwrap().0;
+    std::thread::spawn(move || {
+        for byte in answer.as_bytes() {
+            std::thread::sleep(pause);
+            if app.write_all(&[*byte]).is_err() {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    });
+    client
+}
+
+/// The longest time a caller can give is no deadline, not one already past.
+#[test]
+fn an_endless_time_for_the_first_answer_does_not_run_out_at_once() {
+    let mut stream = dripping("{\"ok\":true}\n", Duration::from_millis(1));
+    client_handshake(&mut stream, &test_token(), Duration::MAX, &mut Patience::endless()).unwrap();
+}
+
+/// Asking the caller between the bytes of the answer (some later than the time between two
+/// questions) loses none of it, and does not stretch the time the app has in all.
+#[test]
+fn a_handshake_that_can_be_given_up_keeps_every_byte_and_its_deadline() {
+    let mut never = || false;
+    let mut stream = dripping("{\"ok\":true}\n", Duration::from_millis(110));
+    client_handshake(&mut stream, &test_token(), Duration::from_secs(10), &mut Patience::until(&mut never)).unwrap();
+
+    let mut stream = dripping("{\"ok\":true}\n", Duration::from_millis(110));
+    let (given, started) = (Duration::from_millis(450), Instant::now());
+    let e = client_handshake(&mut stream, &test_token(), given, &mut Patience::until(&mut never)).unwrap_err();
+    assert!(matches!(e, ConnectError::TimedOut(after) if after == given), "{e:?}");
+    assert!((given..Duration::from_millis(1300)).contains(&started.elapsed()), "{:?}", started.elapsed());
 }

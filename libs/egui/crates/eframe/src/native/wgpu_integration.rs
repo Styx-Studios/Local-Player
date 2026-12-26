@@ -553,6 +553,20 @@ impl WinitApp for WgpuWinitApp<'_> {
         }
     }
 
+    fn session_ending(&mut self, ending: &winit::event::SessionEnding) {
+        if let Some(running) = self.running.as_mut() {
+            let window = running
+                .shared
+                .borrow()
+                .viewports
+                .get(&ViewportId::ROOT)
+                .and_then(|viewport| viewport.window.clone());
+            running
+                .integration
+                .session_ending(running.app.as_mut(), window.as_deref(), ending);
+        }
+    }
+
     fn save_and_destroy(&mut self) {
         if let Some(mut running) = self.running.take() {
             running.save_and_destroy();

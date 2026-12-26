@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::Gate;
 use super::events::{GateEvent, emit};
+use super::{ControlStream, Gate};
 
 /// The first wait after a failed accept; it doubles while accepts keep failing.
 const FIRST_RETRY: Duration = Duration::from_millis(50);
@@ -31,7 +31,7 @@ impl Gate {
     /// [`Gate::spawn`], which runs the same loop on a thread of its own and can be stopped.
     pub fn accept_loop<F>(&self, listener: TcpListener, serve: F)
     where
-        F: Fn(BufReader<TcpStream>, TcpStream) + Send + Sync + 'static,
+        F: Fn(BufReader<ControlStream>, ControlStream) + Send + Sync + 'static,
     {
         self.run(listener, Arc::new(serve), &AtomicBool::new(false));
     }
@@ -54,7 +54,7 @@ impl Gate {
     /// stop flag after every accept and at least every 10 ms while it waits.
     pub fn spawn<F>(&self, listener: TcpListener, serve: F) -> std::io::Result<AcceptLoop>
     where
-        F: Fn(BufReader<TcpStream>, TcpStream) + Send + Sync + 'static,
+        F: Fn(BufReader<ControlStream>, ControlStream) + Send + Sync + 'static,
     {
         let addr = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -73,7 +73,7 @@ impl Gate {
 
     fn run<F>(&self, listener: TcpListener, serve: Arc<F>, stop: &AtomicBool)
     where
-        F: Fn(BufReader<TcpStream>, TcpStream) + Send + Sync + 'static,
+        F: Fn(BufReader<ControlStream>, ControlStream) + Send + Sync + 'static,
     {
         let mut retry = FIRST_RETRY;
         for stream in listener.incoming() {

@@ -19,7 +19,7 @@ const WARP: Dx12Adapter = adapter(DeviceType::Cpu, true);
 /// create eframe's device (next to WARP), and a usable GPU next to WARP and a weaker one.
 const PROBES: [&[Dx12Adapter]; 5] = [&[], &[WARP], &[GPU], &[WEAK_GPU, WARP], &[WARP, WEAK_GPU, DISCRETE]];
 
-const OVERRIDES: [Backends; 5] = [Backends::VULKAN, Backends::GL, Backends::DX12, Backends::VULKAN.union(Backends::DX12), Backends::empty()];
+const OVERRIDES: [Backends; 4] = [Backends::VULKAN, Backends::GL, Backends::DX12, Backends::VULKAN.union(Backends::DX12)];
 
 /// The instance backends and DX12 compiler of `options` (`None`: not a `CreateNew` setup).
 fn instance(options: &NativeOptions) -> Option<(Backends, Dx12Compiler)> {
@@ -62,9 +62,7 @@ fn no_dx12_adapter_uses_opengl() {
 
 #[test]
 fn warp_alone_adds_opengl_and_keeps_dx12_as_last_resort() {
-    // With a power preference (eframe's default is `HighPerformance`) wgpu picks any GPU over WARP,
-    // so DirectX 12 is only picked when OpenGL has nothing. `WGPU_POWER_PREF=none` takes the first
-    // adapter listed, and DirectX 12 is listed before OpenGL: WARP then.
+    // The window's order of adapters (`order.rs`) puts any OpenGL GPU before WARP.
     assert_eq!(choose_backends(None, &[WARP], true), Backends::DX12 | Backends::GL);
 }
 
@@ -76,10 +74,18 @@ fn a_usable_hardware_adapter_keeps_dx12_alone() {
 }
 
 #[test]
-fn a_gpu_that_cannot_create_the_device_uses_opengl_alone() {
-    // DX12 | GL would let wgpu pick that GPU over the OpenGL one, and the device would fail.
-    assert_eq!(choose_backends(None, &[WEAK_GPU, WARP], true), Backends::GL);
+fn a_gpu_that_cannot_create_the_device_uses_opengl_and_keeps_warp() {
+    // The window's order of adapters skips that GPU (`order.rs`); without WARP, DirectX 12 has
+    // nothing to offer.
+    assert_eq!(choose_backends(None, &[WEAK_GPU, WARP], true), Backends::DX12 | Backends::GL);
     assert_eq!(choose_backends(None, &[WEAK_GPU], true), Backends::GL);
+}
+
+#[test]
+fn a_machine_with_warp_never_depends_on_opengl_alone() {
+    for adapters in PROBES.into_iter().filter(|found| found.iter().any(|a| a.device_type == DeviceType::Cpu)) {
+        assert!(choose_backends(None, adapters, true).contains(Backends::DX12), "{adapters:?}");
+    }
 }
 
 #[test]
@@ -190,6 +196,61 @@ fn the_current_platform_is_the_one_this_was_built_for() {
     assert_eq!(Platform::CURRENT, WINDOWS_X86);
     #[cfg(not(windows))]
     assert_eq!(Platform::CURRENT, Platform::Other);
+}
+
+// --- `WGPU_BACKEND` with a value that names no backend ---
+
+#[test]
+fn a_value_that_names_no_backend_is_no_choice() {
+    let windows = Backends::DX12 | Backends::GL | Backends::VULKAN;
+    for value in ["xyz", "", " ", ",", "directx12", "xyz,abc", "dx 12"] {
+        assert_eq!(env::named_backends(value, windows), None, "{value:?}");
+    }
+    // A name wgpu knows and this build lacks opens no window either.
+    assert_eq!(env::named_backends("metal", windows), None);
+}
+
+#[test]
+fn a_list_keeps_the_names_it_got_right() {
+    let windows = Backends::DX12 | Backends::GL | Backends::VULKAN;
+    for (value, expected) in [
+        ("dx12", Backends::DX12),
+        ("gl,xyz", Backends::GL),
+        ("xyz, DX12", Backends::DX12),
+        ("metal,vulkan", Backends::VULKAN),
+        ("opengl,d3d12", Backends::DX12 | Backends::GL),
+    ] {
+        assert_eq!(env::named_backends(value, windows), Some(expected), "{value:?}");
+    }
+}
+
+#[test]
+fn an_empty_override_decides_nothing() {
+    // An app that passes wgpu's own `Backends::from_env()` hands over the empty set it makes of
+    // such a value.
+    let empty = Some(Backends::empty());
+    for adapters in PROBES {
+        for dx12_graphics in [true, false] {
+            let expected = choose_backends(None, adapters, dx12_graphics);
+            assert_eq!(choose_backends(empty, adapters, dx12_graphics), expected, "{adapters:?} {dx12_graphics}");
+        }
+        let got = run(WINDOWS, empty, None, adapters);
+        assert_eq!(got.choice.map(|c| c.basis), Some(Basis::Probed(adapters.to_vec())), "the user chose nothing: the probe decides");
+    }
+    for first in [Backends::DX12, Backends::GL, Backends::DX12 | Backends::GL] {
+        assert_eq!(fallback_backends(empty, first), fallback_backends(None, first), "{first:?}");
+    }
+}
+
+#[test]
+fn other_platforms_get_eframes_default_back_from_an_empty_set() {
+    // eframe's own default reads `WGPU_BACKEND` too, and an empty set opens no window anywhere.
+    let mut options = NativeOptions::default();
+    if let WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
+        create.instance_descriptor.backends = Backends::empty();
+    }
+    assert_eq!(configure_for(&mut options, Platform::Other, None, None, |_| Vec::new()), None);
+    assert_eq!(instance(&options).map(|(b, _)| b), Some(Backends::PRIMARY | Backends::GL));
 }
 
 // --- The DirectX 12 shader compiler ---

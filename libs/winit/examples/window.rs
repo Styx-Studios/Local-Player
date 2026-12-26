@@ -477,7 +477,8 @@ impl ApplicationHandler<UserEvent> for Application {
             | WindowEvent::Destroyed
             | WindowEvent::Touch(_)
             | WindowEvent::Moved(_)
-            | WindowEvent::ImeResetCompleted { .. } => (),
+            | WindowEvent::ImeResetCompleted { .. }
+            | WindowEvent::SessionEnding(_) => (),
         }
     }
 

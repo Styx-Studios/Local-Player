@@ -3,6 +3,7 @@
 
 use super::probe::{meets_limits, probe_descriptor};
 use super::*;
+use super::{launch::configure_recorded, record::Record, record_tests::Folder};
 use eframe::wgpu::{InstanceFlags, Limits};
 use std::{
     sync::{
@@ -158,8 +159,29 @@ fn configure_in_a_child() {
     let Ok(case) = std::env::var(CHILD) else { return };
     let mut options = NativeOptions::default();
     let choice = configure(&mut options);
+    // An app that opens with `Launch` gets the same, with the record of it.
+    let folder = Folder::new();
+    let record = Record::start(Some(folder.file()), "child");
+    let mut recorded = NativeOptions::default();
+    let configured = configure_recorded(&mut recorded, &record);
+    assert_eq!(configured.choice, choice);
+    let on_windows = if cfg!(windows) { matches!(case.as_str(), "backend" | "compiler") } else { case == "backend" };
+    assert_eq!(configured.chosen_by_user, on_windows, "{case}");
+    assert_eq!(instance_of(&recorded).map(|(b, _)| b), instance_of(&options).map(|(b, _)| b));
+    let written = std::fs::read_to_string(folder.file()).expect("the record");
+    // The "compiler" case asks for DirectX 12, which only a Windows build has. What each value does on
+    // each system is in `record_tests`; here, that the variables are the ones read.
+    let ignored = case == "unknown name" || (case == "compiler" && !cfg!(windows));
+    assert_eq!(written.contains("WGPU_BACKEND names no backend this build has: ignored\n"), ignored, "{written}");
+    let probed = cfg!(windows) && matches!(case.as_str(), "probe" | "unknown name");
+    assert_eq!(written.contains("Looking for DirectX 12 adapters\n"), probed, "{written}");
+    assert_eq!(written.contains("Found: "), probed, "WARP at least: {written}");
     if !cfg!(windows) {
         assert_eq!(choice, None, "off Windows eframe's default stays");
+        let backends = instance_of(&options).map_or(Backends::empty(), |(b, _)| b);
+        let has_one = !(backends & eframe::wgpu::Instance::enabled_backend_features()).is_empty();
+        assert!(has_one, "an instance with no backend of this build opens no window: {backends:?}");
+        assert_eq!(backends == Backends::GL, case == "backend", "WGPU_BACKEND=gl is eframe's to read here: {backends:?}");
         return;
     }
     let Some(choice) = choice else { panic!("configure did nothing on Windows") };
@@ -178,7 +200,8 @@ fn configure_in_a_child() {
             assert!(matches!(compiler, Dx12Compiler::Fxc), "{compiler:?}");
         }
         "compiler" => assert!(matches!(compiler, Dx12Compiler::Auto), "WGPU_DX12_COMPILER=auto: {compiler:?}"),
-        "probe" => {
+        // `WGPU_BACKEND=xyz` chooses nothing: the same as without it.
+        "probe" | "unknown name" => {
             assert!(matches!(compiler, Dx12Compiler::Fxc), "{compiler:?}");
             let Basis::Probed(found) = &choice.basis else { panic!("no WGPU_BACKEND, and no probe: {choice:?}") };
             assert!(!found.is_empty(), "the real probe found nothing, not even WARP");
@@ -193,8 +216,12 @@ fn configure_in_a_child() {
 /// runs [`configure_in_a_child`] in a child process of this test binary.
 #[test]
 fn configure_reads_the_environment_and_probes() {
-    let cases: [(&str, &[(&str, &str)]); 3] =
-        [("backend", &[("WGPU_BACKEND", "gl")]), ("compiler", &[("WGPU_BACKEND", "dx12"), ("WGPU_DX12_COMPILER", "auto")]), ("probe", &[])];
+    let cases: [(&str, &[(&str, &str)]); 4] = [
+        ("backend", &[("WGPU_BACKEND", "gl")]),
+        ("compiler", &[("WGPU_BACKEND", "dx12"), ("WGPU_DX12_COMPILER", "auto")]),
+        ("probe", &[]),
+        ("unknown name", &[("WGPU_BACKEND", "xyz")]),
+    ];
     for (case, vars) in cases {
         let mut child = std::process::Command::new(std::env::current_exe().expect("this test binary"));
         child.args(["--exact", CHILD_TEST, "--test-threads=1"]).env(CHILD, case);

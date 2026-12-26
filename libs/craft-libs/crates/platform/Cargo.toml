@@ -17,8 +17,20 @@ appearance = ["dep:zbus", "dep:futures-lite", "dep:async-channel", "dep:async-io
 browser = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
 egui = ["dep:egui"]
 # `graphics`: the backends the app's window may use (on Windows: never Vulkan, OpenGL only where
-# DirectX 12 has no usable GPU), and the log of that choice.
-eframe = ["dep:eframe", "dep:log"]
+# DirectX 12 has no usable GPU), the second start when they fail, and what the person is told when
+# nothing opens.
+eframe = ["dep:eframe", "dep:log", "dep:rfd", "dep:winapi-util"]
+
+# What a person sees when nothing opens, without breaking a driver for it.
+[[example]]
+name = "no_graphics"
+required-features = ["eframe"]
+
+# An app that tries its OpenGL driver in a copy of itself: it needs a `main` of its own, as an app has.
+[[test]]
+name = "opengl_probe"
+harness = false
+required-features = ["eframe"]
 
 [dependencies]
 egui = { workspace = true, optional = true }
@@ -28,6 +40,14 @@ egui = { workspace = true, optional = true }
 eframe = { version = "0.37", default-features = false, features = ["wgpu", "wayland", "x11"], optional = true }
 # Already in every app through egui; on only with `eframe`.
 log = { version = "0.4", optional = true }
+
+# The message box of a window that could not open. Windows only, and the `rfd` every app already has
+# for its file dialogs: no feature of it, so an app gains nothing it did not build.
+[target.'cfg(windows)'.dependencies]
+rfd = { version = "0.17", default-features = false, optional = true }
+# Whether stderr goes anywhere (`GetFileType`, behind a safe function). Already in every app, through
+# walkdir and same-file.
+winapi-util = { version = "0.1.11", optional = true }
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))'.dependencies]
 zbus = { version = "5", default-features = false, features = ["async-io"], optional = true }

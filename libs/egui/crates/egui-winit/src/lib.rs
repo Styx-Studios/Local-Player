@@ -2473,6 +2473,7 @@ impl State {
             // Things we completely ignore:
             WindowEvent::ActivationTokenDone { .. }
             | WindowEvent::AxisMotion { .. }
+            | WindowEvent::SessionEnding(_) // For the app, not the ui: see `eframe::App::on_session_end`
             | WindowEvent::DoubleTapGesture { .. } => EventResponse {
                 repaint: false,
                 consumed: false,
@@ -5111,6 +5112,10 @@ pub fn create_winit_window_attributes_with_startup_notify(
         // don't request the undecorated-window drop shadow in fullscreen (#8399)
         let want_undecorated_shadow = !decorations.unwrap_or(true) && !fullscreen.unwrap_or(false);
         window_attributes = window_attributes.with_undecorated_shadow(want_undecorated_shadow);
+
+        // `WindowEvent::SessionEnding`. An integration that ignores it changes nothing: Windows
+        // gets the same answers as without it.
+        window_attributes = window_attributes.with_session_end_events(true);
     }
 
     #[cfg(target_os = "macos")]
@@ -5310,6 +5315,7 @@ pub fn short_window_event_description(event: &winit::event::WindowEvent) -> &'st
         WindowEvent::Resized { .. } => "WindowEvent::Resized",
         WindowEvent::Moved { .. } => "WindowEvent::Moved",
         WindowEvent::CloseRequested => "WindowEvent::CloseRequested",
+        WindowEvent::SessionEnding { .. } => "WindowEvent::SessionEnding",
         WindowEvent::Destroyed => "WindowEvent::Destroyed",
         WindowEvent::DroppedFile { .. } => "WindowEvent::DroppedFile",
         WindowEvent::HoveredFile { .. } => "WindowEvent::HoveredFile",

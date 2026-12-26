@@ -97,6 +97,8 @@ struct WinitAppWrapper<T: WinitApp> {
     /// next event: the `RedrawRequested` of the `WM_PAINT` that follows shows nothing new.
     windows_painted_now: HashMap<WindowId, winit::dpi::PhysicalSize<u32>>,
 
+    session_end_phases: super::session_end::SessionEndPhases,
+
     winit_app: T,
     return_result: Result<(), crate::Error>,
     run_and_return: bool,
@@ -109,9 +111,21 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             windows_redraw_deadlines: HashMap::default(),
             logical_root_deadline: Default::default(),
             windows_painted_now: HashMap::default(),
+            session_end_phases: Default::default(),
             winit_app,
             return_result: Ok(()),
             run_and_return,
+        }
+    }
+
+    /// The end of the user's session, as reported to one of our windows.
+    ///
+    /// Runs inside the system's message, and the process may be killed once it returns: nothing
+    /// here can be left for a later event. No repaint either, that could run any code of the app.
+    fn session_ending(&mut self, window_id: WindowId, ending: &winit::event::SessionEnding) {
+        if self.session_end_phases.is_new(window_id, ending.phase) {
+            log::debug!("The session is ending: {ending:?}");
+            self.winit_app.session_ending(ending);
         }
     }
 
@@ -526,6 +540,11 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
 
         // Nb: Make sure this guard is dropped after this function returns.
         event_loop_context::with_event_loop_context(event_loop, move || {
+            if let winit::event::WindowEvent::SessionEnding(ending) = &event {
+                self.session_ending(window_id, ending);
+                return;
+            }
+
             #[cfg(target_os = "windows")]
             let native_repaint = matches!(
                 event,
@@ -924,6 +943,11 @@ pub enum EframePumpStatus {
     Exit(i32),
 }
 
+#[cfg(all(test, target_os = "windows", feature = "persistence"))]
+#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+#[path = "session_end_tests.rs"]
+mod session_end_tests;
+
 #[cfg(test)]
 #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
 mod tests {
@@ -931,7 +955,9 @@ mod tests {
 
     use egui::ViewportId;
 
-    use super::{Duration, EventResult, Instant, PassMode};
+    use super::{
+        ActiveEventLoop, Duration, EventResult, Instant, PassMode, WinitApp, WinitAppWrapper,
+    };
     use super::{
         WindowRoute, after_skipping_document_redraw, carry_over_repaints,
         paint_due_logical_root_from_native_callback, route_window, take_quit_documents,
@@ -1228,5 +1254,250 @@ mod tests {
         route_window(&mut routes, second, document, &mut replaced);
         route_window(&mut routes, second, document, &mut replaced);
         assert_eq!(replaced, [(first, second)]);
+    }
+
+    /// Records what a session end asks of the renderer; anything else is a failure.
+    #[derive(Default)]
+    struct SessionEndProbe {
+        endings: std::sync::Arc<std::sync::Mutex<Vec<winit::event::SessionEnding>>>,
+        windows: Vec<winit::window::Window>,
+        on_resumed: Option<fn(&mut Self, &ActiveEventLoop)>,
+    }
+
+    impl WinitApp for SessionEndProbe {
+        fn session_ending(&mut self, ending: &winit::event::SessionEnding) {
+            self.endings.lock().unwrap().push(*ending);
+        }
+
+        fn save_and_destroy(&mut self) {
+            panic!("the end of the session is not a close: it must not reach `App::on_exit`");
+        }
+
+        fn egui_ctx(&self) -> Option<&egui::Context> {
+            unreachable!()
+        }
+
+        fn window(&self, _: WindowId) -> Option<std::sync::Arc<winit::window::Window>> {
+            unreachable!()
+        }
+
+        fn window_id_from_viewport_id(&self, _: ViewportId) -> Option<WindowId> {
+            unreachable!()
+        }
+
+        fn save(&mut self) {
+            unreachable!()
+        }
+
+        fn run_ui_and_paint(
+            &mut self,
+            _: &ActiveEventLoop,
+            _: WindowId,
+            _: PassMode,
+        ) -> crate::Result<EventResult> {
+            unreachable!()
+        }
+
+        fn suspended(&mut self, _: &ActiveEventLoop) -> crate::Result<EventResult> {
+            unreachable!()
+        }
+
+        fn resumed(&mut self, event_loop: &ActiveEventLoop) -> crate::Result<EventResult> {
+            let on_resumed = self.on_resumed.expect("a test with an event loop");
+            on_resumed(self, event_loop);
+            Ok(EventResult::Wait)
+        }
+
+        fn device_event(
+            &mut self,
+            _: &ActiveEventLoop,
+            _: winit::event::DeviceId,
+            _: winit::event::DeviceEvent,
+        ) -> crate::Result<EventResult> {
+            Ok(EventResult::Wait)
+        }
+
+        fn window_event(
+            &mut self,
+            _: &ActiveEventLoop,
+            _: WindowId,
+            event: winit::event::WindowEvent,
+        ) -> crate::Result<EventResult> {
+            assert!(
+                !matches!(event, winit::event::WindowEvent::SessionEnding(_)),
+                "the end of the session is not an event for a viewport"
+            );
+            Ok(EventResult::Wait)
+        }
+
+        #[cfg(feature = "accesskit")]
+        fn on_accesskit_event(
+            &mut self,
+            _: egui_winit::accesskit_winit::Event,
+        ) -> crate::Result<EventResult> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_session_end_reaches_the_app_once_per_phase_and_does_not_close_it() {
+        use winit::event::{SessionEndPhase, SessionEnding};
+
+        let mut wrapper = WinitAppWrapper::new(SessionEndProbe::default(), true);
+        let ending = SessionEnding::new;
+        let phases = [SessionEndPhase::Query, SessionEndPhase::Ending];
+        for phase in phases {
+            for window in [1_u64, 2, 3] {
+                wrapper.session_ending(WindowId::from(window), &ending(phase));
+            }
+        }
+        assert_eq!(
+            *wrapper.winit_app.endings.lock().unwrap(),
+            phases.map(ending)
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) const SESSION_END_REACHED_THE_APP: &str = "the session end reached the app";
+
+    /// The whole way from the system's message to [`WinitApp::session_ending`], with windows made
+    /// the way eframe makes them.
+    ///
+    /// No session is ended: another thread of a child process sends the messages, with
+    /// `SendMessageW`, to the two hidden windows that process created, and to nothing else.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_native_session_end_message_is_answered_after_the_app_saved() {
+        passes_in_a_child_process(&[], run_session_end_child);
+    }
+
+    /// Runs the calling test again in a process of its own, where it runs `child`, which must
+    /// print [`SESSION_END_REACHED_THE_APP`]. Returns what the process printed.
+    #[cfg(target_os = "windows")]
+    pub(super) fn passes_in_a_child_process(
+        env: &[(&str, &std::ffi::OsStr)],
+        child: impl FnOnce(),
+    ) -> String {
+        const CHILD: &str = "EFRAME_SESSION_END_TEST_CHILD";
+
+        if std::env::var_os(CHILD).is_some() {
+            child();
+            return String::new();
+        }
+
+        /// Stops the child on every way out, a failed assertion included.
+        struct Running(std::process::Child);
+
+        impl Drop for Running {
+            fn drop(&mut self) {
+                // Both fail only for a process that already ended.
+                self.0.kill().ok();
+                self.0.wait().ok();
+            }
+        }
+
+        let name = std::thread::current().name().map(str::to_owned);
+        let mut child = Running(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name.as_deref().unwrap(), "--exact", "--nocapture"])
+                .env(CHILD, "1")
+                .envs(env.iter().copied())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "the child did not end in time");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut output = String::new();
+        let (stdout, stderr) = (child.0.stdout.take(), child.0.stderr.take());
+        std::io::Read::read_to_string(&mut stdout.unwrap(), &mut output).unwrap();
+        std::io::Read::read_to_string(&mut stderr.unwrap(), &mut output).unwrap();
+        assert!(
+            status.success() && output.contains(SESSION_END_REACHED_THE_APP),
+            "{status}\n{output}"
+        );
+        output
+    }
+
+    #[cfg(target_os = "windows")]
+    fn run_session_end_child() {
+        use winit::platform::windows::EventLoopBuilderExtWindows as _;
+
+        // Should the parent die before it can stop this process.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(20));
+            std::process::abort();
+        });
+        let event_loop = winit::event_loop::EventLoop::with_user_event()
+            .with_any_thread(true)
+            .build()
+            .unwrap();
+        let probe = SessionEndProbe {
+            on_resumed: Some(open_hidden_windows_and_end_the_session),
+            ..Default::default()
+        };
+        event_loop
+            .run_app(&mut WinitAppWrapper::new(probe, true))
+            .unwrap();
+        unreachable!("the sender ends the process");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[expect(unsafe_code)]
+    fn open_hidden_windows_and_end_the_session(
+        probe: &mut SessionEndProbe,
+        event_loop: &ActiveEventLoop,
+    ) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SendMessageW, WM_ENDSESSION, WM_QUERYENDSESSION,
+        };
+        use winit::event::SessionEndPhase::{Ending, Query};
+
+        let builder = egui::ViewportBuilder::default()
+            .with_title("eframe session end test")
+            .with_visible(false)
+            .with_active(false)
+            .with_taskbar(false);
+        let egui_ctx = egui::Context::default();
+        let hwnds = [(); 2].map(|()| {
+            let window = egui_winit::create_window(&egui_ctx, event_loop, &builder).unwrap();
+            assert_eq!(window.is_visible(), Some(false), "it must stay hidden");
+            let hwnd = u64::from(window.id()) as usize;
+            assert_ne!(hwnd, 0);
+            probe.windows.push(window);
+            hwnd
+        });
+        let endings = std::sync::Arc::clone(&probe.endings);
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for (msg, wparam) in [(WM_QUERYENDSESSION, 0), (WM_ENDSESSION, 1)] {
+                for hwnd in hwnds {
+                    // SAFETY: a hidden window of this process, which lives until the process
+                    // exits. These messages carry no pointers.
+                    let answer = unsafe { SendMessageW(hwnd as _, msg, wparam, 0) };
+                    let phases: Vec<_> = endings.lock().unwrap().iter().map(|e| e.phase).collect();
+                    seen.push((answer, phases));
+                }
+            }
+            let ok = seen
+                == [
+                    (1, vec![Query]),
+                    (1, vec![Query]),
+                    (0, vec![Query, Ending]),
+                    (0, vec![Query, Ending]),
+                ];
+            eprintln!("answers, and the phases the app had handled by then: {seen:?}");
+            if ok {
+                println!("{SESSION_END_REACHED_THE_APP}");
+            }
+            std::process::exit(i32::from(!ok));
+        });
     }
 }

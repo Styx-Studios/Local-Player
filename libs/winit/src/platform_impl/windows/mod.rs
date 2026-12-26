@@ -28,6 +28,7 @@ pub struct PlatformSpecificWindowAttributes {
     pub taskbar_icon: Option<Icon>,
     pub no_redirection_bitmap: bool,
     pub drag_and_drop: bool,
+    pub session_end_events: bool,
     pub skip_taskbar: bool,
     pub tool_window: bool,
     pub class_name: String,
@@ -48,6 +49,7 @@ impl Default for PlatformSpecificWindowAttributes {
             taskbar_icon: None,
             no_redirection_bitmap: false,
             drag_and_drop: true,
+            session_end_events: false,
             skip_taskbar: false,
             tool_window: false,
             class_name: "Window Class".to_string(),
@@ -196,5 +198,6 @@ mod keyboard_layout;
 mod monitor;
 mod pointer_move;
 mod raw_input;
+mod session_end;
 mod window;
 mod window_state;

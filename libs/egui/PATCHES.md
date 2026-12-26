@@ -63,6 +63,76 @@ have their own numbers (`S<n>`), so they never collide with the upstream's `E<n>
 | # | Since | Crate | Change | Upstream | Source in the suite |
 |---|---|---|---|---|---|
 | S1 | 2026-11-19 (called E22 in the suite before the upstream took that number) | egui | the window title bar's close X paints the hover/press background (`weak_bg_fill`) like any other button | not proposed | suite shell (dialog X with hover) |
+| S2 | 2026-12-23 | eframe, egui-winit | Windows: `App::on_session_end` when the user signs out or the system shuts down, followed by the save a close does, on disk before Windows gets its answer; needs winit W45. See below | not proposed | whole suite: work since the last autosave, and eframe's own storage, were lost at sign-out |
+
+### S2: the end of the Windows session
+
+A sign-out or a shutdown sends `WM_QUERYENDSESSION` and `WM_ENDSESSION`, never `WM_CLOSE`, and kills the
+process: `App::save` and `App::on_exit` did not run. Now, for each phase of winit's `SessionEnding`
+(`Query`, `Ending`, `Cancelled`), inside the message and so before Windows is answered:
+
+1. eframe calls `App::on_session_end(&mut self, ending: &SessionEnding)`; the default does nothing.
+2. For `Query` and `Ending`, it saves as a normal close does (`persistence` feature: root window
+   geometry, egui memory, `App::save`), for every app, whether or not it implements the method.
+   A minimized window keeps the geometry of its last save while restored, here and at a normal close
+   (`WindowSettings::from_window`): Windows moves it to (-32000, -32000) with no size, and that was
+   what the file got. A hidden window (tray) that is not minimized keeps its real geometry.
+3. It waits for the write. `FileStorage::flush` writes on a thread, which would die with the process
+   and leave a truncated `app.ron`; the new `Storage::finish_flush` (default: nothing) joins it. The
+   join has no time limit, but Windows kills the process after about 5 s, so `FileStorage` writes a
+   temporary file (`app.ron.<pid>.tmp`) and renames it over `app.ron`: at worst the previous state
+   stays. A temporary file left by a killed process goes at a later start, once it is an hour old.
+   Windows refuses the rename while a program has either file open without `FILE_SHARE_DELETE` (scanner,
+   editor, backup): it is tried 7 times in 0.63 s, and a save that failed anyway is done again by the next
+   `flush` (autosave, `Ending`). There is no fallback to writing in place, which could truncate the file:
+   an `app.ron` held at every attempt keeps its previous state.
+   Known limits on Linux and macOS: the rename makes a new file, so an `app.ron` that was a symbolic link
+   becomes a regular one and the permissions are those of the umask; the folder is not synced (fsync), so
+   a power cut right after may bring the previous state back.
+
+`App::on_exit` is not called: the session may still go on. Nothing is repainted. Every window gets the
+messages, hidden ones too (an app in the tray), and `SessionEndPhases` drops the
+repetitions of a phase in a row: one report per phase, as long as Windows takes all the windows through
+one phase before the next. If it took them one by one (`Query`, `Ending`, `Query`, `Ending`), each window's
+would be reported; the save is idempotent, and dropping a real one would lose work.
+Both renderers go through the same `EpiIntegration::session_ending`.
+
+**For the author of an app.** Implement `on_session_end` when there is work that `App::save` does not
+write (a document, a recovery copy):
+
+- Do: write it synchronously and quickly, on this thread, at `Query` and again at `Ending` if it
+  changed. Windows gives about 5 s in all, and the save of step 2 comes after yours.
+- Don't: open a dialog; send `ViewportCommand::CancelClose` or count on any other viewport command
+  (they run in a later frame, which may not come); wait for another thread that may take long or need
+  this one; call COM objects of other threads or processes (Windows refuses, the message being sent
+  from another process).
+- Don't panic, in it or in `App::save`: they run inside the window procedure, and what comes after the
+  panic is not saved. An app with `panic = "abort"` in release (Image and Keys) ends right there; with
+  unwinding, winit holds the panic, answers -1 and raises it again later, without coming back to the save.
+- Don't treat it as a close: keep the recovery copy and the document open. After `Cancelled` the app
+  goes on as if nothing had happened.
+- An installer that needs a file in use sends the same messages with `close_app` set.
+- With a blocking native dialog open (opened from `App::ui` or `App::logic`) the call only comes when
+  the dialog returns, probably too late; winit logs a warning. Autosave is still what covers that.
+
+**Files.** `egui-winit/src/lib.rs`: the opt-in for every window (`with_session_end_events`, in
+`create_winit_window_attributes_with_startup_notify`) and the variant in the two exhaustive matches.
+`eframe/src/epi.rs`: `on_session_end`, `finish_flush`, the re-export of `SessionEnding` and
+`SessionEndPhase`. `egui-winit/src/window_settings.rs`: the minimized window. `eframe/src/native/`: `session_end.rs` (which reports are new), `run.rs` (the event is
+taken before anything else sees it), `winit_integration.rs`, `glow_integration.rs` and
+`wgpu_integration.rs` (`WinitApp::session_ending`), `epi_integration.rs`, `file_storage.rs`.
+
+**On a rebase.** A new renderer needs `WinitApp::session_ending` (it has no default, so it does not
+compile without). A window created without egui-winit's attributes does not report the end of the
+session. The tests are in `cargo test -p eframe --lib`, with `persistence`
+(`cargo xtask libs` of local-app-template runs them, on Windows). This workspace's `[patch]` names a winit
+without W45: to build here, give cargo the vendored one
+(`--config "patch.crates-io.winit.path='<path to libs/winit>'"`).
+
+`run.rs` + `session_end_tests.rs` run each real renderer in a child process, with its hidden window and
+its painter, from the message to the window geometry and the app's data on disk. wgpu uses the software
+adapter of Windows (feature `wgpu`, for its DX12 backend); glow needs an OpenGL driver, and without one
+(the CI) its test prints `NOT TESTED` and passes.
 
 ## Local migration follow-ups (not yet committed)
 

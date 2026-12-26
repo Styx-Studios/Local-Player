@@ -13,7 +13,7 @@ is the same in every app:
 | `jsonrpc` | Newline-delimited JSON-RPC 2.0 framing, the MCP revisions this crate speaks, the bounded line reader. |
 | `server` | `Server<H>` over stdio in front of a `Handler` the app implements (its tools, resources, prompts and the calls that run them). |
 | `script` | `run --script job.json`: a JSON array or JSON Lines of steps, and the `"$N.path"` references between them. |
-| `automation` | The `--automation-read-root` / `--automation-write-root` flags and the containment check they promise. |
+| `automation` | The `--automation-read-root` / `--automation-write-root` flags and the containment check they promise, and `PathGrants`, the same for an app that denies by default. |
 | `control_auth` | The token every connection to an app's control channel sends first: the server's accept loop and handshake (`Gate`), the per-port token file (`ServerToken`, `TokenDir`), the client's lookup (`TokenSource`) and its errors (`ConnectError`), the `--control-token` and `--control-token-file` flags, and (feature `testing`) what an app's tests need to stay off the user's profile. |
 | `remote` | The bridge to a running app over its loopback JSON control channel (`mcp --connect PORT`), with or without the token, and `reach_app`: where `mcp` sends its calls. |
 
@@ -58,10 +58,21 @@ same ideas. Its engine already enforces the automation roots process-wide, so it
 
 - A path inside any of its kind's folders is allowed; `--root` itself counts as inside.
 - A kind left out grants none of its access: read roots grant no writes, write roots grant no reads.
+- With no root at all, `RootFlags` confines nothing. An app that denies by default uses
+  `PathGrants` in its place (`let (grants, rest) = PathGrants::take(&args)?;`, then
+  `grants.roots()?`, which gives the same `Option<Roots>`): with no root every path is refused, the
+  error naming the flag that is missing, and `--automation-any-path` confines nothing. That flag
+  has no value and is an error together with a root. Until an app makes the change, its behaviour,
+  help and errors are the same, and `--automation-any-path` is an option it does not know. An app
+  that makes it lists the flag in its help. `take` does not know the app's own options:
+  `--connect --automation-any-path`, a value forgotten, grants every path. So the app calls it on
+  what is left once its own options with a value were taken out (each refusing a value that starts
+  with `--`).
 - The folders must exist when given; links are followed; a Windows device name (`NUL`) or an
   alternate data stream (`x.svg:evil`) is refused.
 - `mcp --connect PORT` takes a bare port (loopback), `HOST:PORT`, or `localhost:PORT`; a host that
-  isn't loopback is refused.
+  isn't loopback is refused. The error (`remote::normalize_addr`) says what is expected and never
+  repeats what was typed, which may be a token given to the wrong option.
 - `mcp` without `--connect` drives the app at the default port (7979) when this app's file for that
   port is there, and is otherwise headless, saying why (table below). `--control-token` and
   `--control-token-file` need `--connect`. `remote::reach_app` is that decision.
@@ -98,7 +109,9 @@ Two refusals say `busy` instead (below); every refusal has no id.
   `SYSTEM`. It is not "only you".
 - **The file's life**: the app keeps the `ServerToken` in its own state, which the main thread
   drops on the way out, and gives the `Gate` a clone of the token. Dropping it removes the file,
-  unless another instance has since rewritten it. No destructor runs when the process is killed,
+  unless another instance has since rewritten it: the file is read again first, and only one that
+  still holds this token goes. Between that look and the removal there is an instant, so the token
+  is dropped before the accept loop: while the port is held, nobody else writes that file. No destructor runs when the process is killed,
   when the session ends under it, when it leaves by `std::process::exit`, nor on a panic in an app
   that compiles with `panic = "abort"`: the file then stays until the next server on the same port
   replaces it (or, with a chosen token, removes it). An exit path that skips destructors calls
@@ -144,10 +157,14 @@ Two refusals say `busy` instead (below); every refusal has no id.
     connection, and on Windows the reset throws away the answer the client had not read yet. The
     app's own refusals after the token (a line too long, not JSON) go through
     `Gate::refuse_and_close`, which drains for the same gate's grace.
-  - An authenticated connection is handed over with `idle_timeout` (600 s) as its read timeout, set
-    on `reader.get_ref()` (on Windows a timeout set on the other handle of a `try_clone` pair does
-    not apply to the reader), and `write_timeout` (30 s). One idle that long is closed by the app's
-    loop (the read fails) without a word to the client.
+  - An authenticated connection is a `ControlStream`: one socket for the reader and the writer,
+    never a `TcpStream::try_clone`, whose handle every program the app starts would inherit on
+    Windows (the client then saw the app close only when that program ended). It has `Read`,
+    `Write` and, through `Deref`, the rest of `TcpStream` (timeouts, `shutdown`); a loop that needs
+    another half clones it. An app names it where it named the `TcpStream`:
+    `fn serve(reader: BufReader<ControlStream>, writer: ControlStream)`.
+  - It is handed over with `idle_timeout` (600 s) as its read timeout and `write_timeout` (30 s).
+    One idle that long is closed by the app's loop (the read fails) without a word to the client.
   - **Events** (`Gate::on_event`): a failed accept (the loop waits 50 ms, doubling up to 5 s while
     accepts keep failing; no wait for a connection that went before it was taken), a connection no
     thread could be started for (closed), a refusal closed without the drain, one let go, the end
@@ -200,7 +217,10 @@ Two refusals say `busy` instead (below); every refusal has no id.
   answered appears only as an excerpt of at most 200 characters, control characters replaced, and
   not at all when it holds 8 or more characters in a row of the token that was sent, in any letter
   case (an echo of the token, whole or cut; fewer characters, or ones spread apart, are not looked
-  for). Neither `Display` nor `Debug` shows the token itself.
+  for). Neither `Display` nor `Debug` shows the token itself. A `--control-token-file` that is not
+  there, nor the folder it would be in, is not named when the name is long enough to be a token
+  (the two flags mixed up); `Debug` of the flags, the source, `Remote` and `Target` says only that a
+  file was given (`<given>`).
 
 The server, in the app:
 
@@ -241,7 +261,11 @@ let channel = gate.spawn(listener, move |mut reader, mut writer| {
     // A line it will not run: `refusing.refuse_and_close(&mut reader, &mut writer, "request line too long")`.
     serve_requests(&refusing, &mut reader, &mut writer);
 })?;
-run_the_app(); // returns when the window closes; then `channel` and `token` are dropped
+run_the_app(); // returns when the window closes
+// The file first, while the port is still this app's: no other instance can have written its own
+// there yet. (In a struct, fields drop in the order they are declared: the token above the channel.)
+drop(token);
+drop(channel);
 // An exit path that skips destructors (`std::process::exit`) calls `token.remove_file()` first.
 ```
 
@@ -264,6 +288,32 @@ match reach_app_with_variable(&name, connect.as_deref(), tokens, variable) {
     Err(e) => Err(e.to_string()),
 }
 ```
+
+### Naming an option the app does not know
+
+An argument the app does not know is never repeated whole: `"--control-token VALUE"` in one
+argument (one item of an MCP client's `args`, a quoted shortcut) or `--control-token:VALUE` is not
+the flag, so it reaches "unknown option", and the message goes to stderr and the log. That message,
+and only that one, names the option through `option_name`, which cuts the argument at the first
+character no option's name has, and after the token flags (`--control_token` too) even when nothing
+stands between:
+
+```rust
+use craft_mcp::control_auth::option_name;
+
+other => return Err(format!("unknown mcp option `{}`", option_name(other))),
+```
+
+An argument that does not start with `-` and is long enough to be a token comes back as
+`(not shown)`. An app that parses with `clap` passes `option_name` what clap says it did not
+expect, and drops clap's suggestion, which repeats the argument as it was typed.
+
+A positional argument the app turns down is not an option's name: the message says its position
+("argument 3") or what was expected there, never the text.
+
+What `option_name` cannot tell: a name is not hidden for being long, or a mistyped
+`--automation-read-root` would not be named. So a token that begins with `-` and stands alone, or
+one stuck to any other option with nothing between, is shown as a name.
 
 ### Keeping the token variable away from child processes
 
@@ -294,8 +344,47 @@ environment stays readable in `/proc/PID/environ` by the same user, whatever the
 `ConnectError`) is the bridge itself, for a client with its own policy;
 `with_handshake_timeout` changes the 30 s the app has to answer the token.
 
+`mcp --connect` starts serving only once the app has answered the token, and a program that takes
+the connection and says nothing holds it for those 30 s. A caller that would rather not wait gives
+the first connection its own time: `reach_app_within(&name, connect, tokens, variable,
+first_answer)` (or `Remote::connect_authenticated_within`). It fails with `TimedOut` after that
+long; later reconnections still have 30 s, and without `--connect` the first answer still has
+1.5 s.
+
+### Giving up a call
+
+`Remote::call` waits for the app: up to 90 s without a byte of the reply. A server that hears
+`notifications/cancelled` (or its transport closing) while a call runs uses `call_cancellable`,
+which asks on the same thread, about every 100 ms while nothing moves, whether to go on; no thread of the app's own is
+needed around the bridge:
+
+```rust
+use craft_mcp::remote::CallError;
+
+match app.call_cancellable(method, params, || token.is_cancelled()) {
+    Ok(result) => Ok(result),
+    // In the queue, or never connected, or refused: the app ran nothing of it, and never will.
+    Err(CallError::NothingRan { given_up, why }) => Err(why),
+    // Sent, and given up (`given_up`) or cut by a failure: it may have run, or may still.
+    Err(CallError::MayHaveRun { given_up, why }) => Err(why),
+    // The app ran it and answered with an error.
+    Err(CallError::Answered(why)) => Err(why),
+}
+```
+
+An app that only passes the message on needs no `match`: `.map_err(|e| e.to_string())` says the
+same as `call` ("nothing was sent", "operation may have completed; inspect state before
+retrying").
+
+- Giving up does not stop the app: it only ends the wait. The app still answers, and the next call
+  first waits for that reply and drops it. That wait is the queue: a call given up there was never
+  sent. So calls keep their order and none gets the reply of another.
+- The bridge never sends a call twice, whatever happened to it.
+- A connection attempt (800 ms for each address) is the only wait that is not interrupted.
+
 **Tests of an app** never read the user's real profile, variable or port 7979. These read them:
-`reach_app` (profile, variable, 7979), `reach_app_with_variable` (profile, 7979),
+`reach_app` (profile, variable, 7979), `reach_app_with_variable` and `reach_app_within` (profile,
+7979),
 `ClientTokenFlags::source` and `TokenSource::for_app`/`Lookup::for_app` (variable and profile),
 `Lookup::port_files` and `TokenDir::for_user` (profile), `ServerToken::establish` (variable and
 profile), `ServerToken::establish_with_variable` (profile). A test turns on the feature `testing` in
@@ -308,10 +397,14 @@ profile), `ServerToken::establish_with_variable` (profile). A test turns on the 
   (that folder only, never the variable);
 - `mcp`'s decision: `tmp.reach_app(&name, connect, tokens, default_addr, variable)`, a user whose
   folders are inside `tmp` (a server for it writes to `tmp.child_tokens(&name)`), with a free port
-  of the test's as the default port and the variable given or unset;
+  of the test's as the default port and the variable given or unset (`tmp.reach_app_within` also
+  takes the time for the first answer);
 - the app's own binary as a child: `tmp.isolate(&mut command, &name)` (`USERPROFILE`, `HOME` and
   `XDG_RUNTIME_DIR` inside the folder, `<APP>_CONTROL_TOKEN` removed); it writes its token to
-  `tmp.child_tokens(&name)`. The app's own settings folders are the app's to isolate.
+  `tmp.child_tokens(&name)`. The app's own settings folders are the app's to isolate;
+- a stand-in app, for the client's side: `control_auth::testing::accept_within(&listener, within)`
+  in place of `listener.accept()`, so a client that never connects fails the test (`TimedOut`)
+  instead of holding the run for ever.
 
 ## Deliberate limits
 

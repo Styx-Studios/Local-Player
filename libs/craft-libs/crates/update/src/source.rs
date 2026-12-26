@@ -177,6 +177,9 @@ fn is_no_releases(answer: &Answer) -> bool {
 impl GitHubSource {
     /// [`ReleaseSource::latest`] for exactly `repo`, former repositories not consulted.
     fn latest_of(&self, repo: &str, prereleases: bool) -> Answer {
+        if let Err(off) = crate::test_mode::refuse() {
+            return Answer { latest: LatestRelease::Failed(off), source: Source::Cache };
+        }
         let api_error = if self.limited() {
             None
         } else {
@@ -205,6 +208,7 @@ impl GitHubSource {
     }
 
     fn newest_tag_of(&self, repo: &str) -> Option<String> {
+        crate::test_mode::refuse().ok()?;
         match self.http.redirect_target(&format!("https://github.com/{repo}/releases/latest")) {
             Ok(location) => location.as_deref().and_then(|l| release::tag_from_redirect(l, repo)),
             Err(e) => {

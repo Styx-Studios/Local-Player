@@ -69,6 +69,7 @@ pub fn install_at(
     job: &mut Job<'_>,
     commit: RecordCommit<'_>,
 ) -> Result<Option<Record>, String> {
+    crate::test_mode::refuse()?;
     #[cfg(windows)]
     let mut commit = commit;
     #[cfg(not(windows))]

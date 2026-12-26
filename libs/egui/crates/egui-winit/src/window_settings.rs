@@ -48,7 +48,7 @@ impl WindowGeometry {
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct WindowSettings {
-    /// Position and size when neither maximized nor fullscreen.
+    /// Position and size when neither maximized, fullscreen nor minimized.
     normal_geometry: WindowGeometry,
 
     fullscreen: bool,
@@ -57,7 +57,11 @@ pub struct WindowSettings {
 }
 
 impl WindowSettings {
-    /// While maximized or fullscreen, keeps `last_normal_geometry`, so the window restores to it.
+    /// While maximized, fullscreen or minimized, keeps `last_normal_geometry`, so the window
+    /// restores to it.
+    ///
+    /// Craft suite patch (S2): minimized too. Windows leaves a minimized window far off-screen and
+    /// with no size, which is no geometry to restore, and ends the session on it as it is.
     pub fn from_window(
         egui_zoom_factor: f32,
         window: &winit::window::Window,
@@ -65,8 +69,9 @@ impl WindowSettings {
     ) -> Self {
         let fullscreen = window.fullscreen().is_some();
         let maximized = window.is_maximized();
+        let minimized = window.is_minimized() == Some(true);
         let normal_geometry = last_normal_geometry
-            .filter(|_| fullscreen || maximized)
+            .filter(|_| fullscreen || maximized || minimized)
             .unwrap_or_else(|| WindowGeometry::from_window(egui_zoom_factor, window));
         Self {
             normal_geometry,
@@ -79,7 +84,7 @@ impl WindowSettings {
         self.normal_geometry.inner_size_points
     }
 
-    /// Position and size when neither maximized nor fullscreen.
+    /// Position and size when neither maximized, fullscreen nor minimized.
     pub fn normal_geometry(&self) -> WindowGeometry {
         self.normal_geometry
     }

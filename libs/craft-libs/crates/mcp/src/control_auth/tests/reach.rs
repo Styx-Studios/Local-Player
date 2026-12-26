@@ -8,12 +8,13 @@ use std::net::{SocketAddr, TcpListener};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
+use super::super::testing::TestTokenDir;
 use super::super::{AuthLimits, ChannelName, ClientTokenFlags, ConnectError, Lookup, Token, TokenDir, TokenSource};
 use super::gate::serve_on;
 use super::{TempDir, test_token};
 use serde_json::json;
 
-use crate::remote::{Remote, Target, reach_app_in, reach_app_probing};
+use crate::remote::{FirstAnswer, Remote, Target, reach_app_in, reach_app_waiting};
 
 fn name() -> ChannelName {
     ChannelName::new("localtest").unwrap()
@@ -197,7 +198,14 @@ fn without_connect_a_port_that_never_answers_is_headless_after_the_probe() {
     file_for(&tmp, at.port(), &test_token());
     let probe = Duration::from_millis(200);
     let started = Instant::now();
-    let why = headless(reach_app_probing(&name(), None, flags(&[]), &at.to_string(), probe, env(user(&tmp, vec![]))));
+    let why = headless(reach_app_waiting(
+        &name(),
+        None,
+        flags(&[]),
+        &at.to_string(),
+        FirstAnswer { probe, ..FirstAnswer::default() },
+        env(user(&tmp, vec![])),
+    ));
     let waited = started.elapsed();
     assert!(why.contains("control-") && why.contains("did not answer"), "{why}");
     assert!(waited >= probe && waited < Duration::from_secs(3), "{waited:?}");
@@ -465,4 +473,37 @@ fn the_crates_own_answers_are_shown_whatever_the_token() {
         }
     }
     assert!(excerpt("authentication-secret-1 is wrong", "authentication-secret-1").contains("not shown"));
+}
+
+/// A program that takes the connection and says nothing holds `mcp --connect` only for the time the
+/// caller gives.
+#[test]
+fn with_connect_a_port_that_never_answers_is_given_up_after_the_callers_time() {
+    let (at, first_lines) = silent_listener(Duration::from_secs(3));
+    let given = Duration::from_millis(200);
+    let started = Instant::now();
+    let direct = Remote::connect_authenticated_within(&at.to_string(), TokenSource::Fixed(test_token()), given).unwrap_err();
+    let reached = {
+        let tmp = TestTokenDir::new("reach-within").unwrap();
+        let port = at.port().to_string();
+        error(tmp.reach_app_within(&name(), Some(&port), flags(&["--control-token", test_token().as_str()]), "127.0.0.1:1", None, given))
+    };
+    for e in [direct, reached] {
+        assert!(matches!(e, ConnectError::TimedOut(after) if after == given), "{e:?}");
+    }
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    for _ in 0..2 {
+        first_lines.recv_timeout(Duration::from_secs(2)).expect("both sent their token");
+    }
+}
+
+/// The time is the first connection's: later ones have the usual 30 s, as when nobody gives one.
+#[test]
+fn the_callers_time_is_for_the_first_connection_only() {
+    let token = test_token();
+    let (at, _gate, _outcomes) = serve_on(TcpListener::bind("127.0.0.1:0").unwrap(), token.clone(), AuthLimits::default());
+    let source = || TokenSource::Fixed(token.clone());
+    let given = Remote::connect_authenticated_within(&at.to_string(), source(), Duration::from_secs(5)).unwrap();
+    let usual = Remote::connect_authenticated(&at.to_string(), source()).unwrap();
+    assert_eq!((given.handshake_timeout(), usual.handshake_timeout()), (Some(Duration::from_secs(30)), Some(Duration::from_secs(30))));
 }

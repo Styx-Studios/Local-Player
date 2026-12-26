@@ -25,6 +25,9 @@ use static_assertions::assert_not_impl_any;
 #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
 pub use winit::{event_loop::EventLoopBuilder, window::WindowAttributes};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use winit::event::{SessionEndPhase, SessionEnding};
+
 /// Hook into the building of an event loop before it is run
 ///
 /// You can configure any platform specific details required on top of the default configuration
@@ -221,6 +224,46 @@ pub trait App {
     /// On native the path is picked using [`crate::storage_dir`].
     /// The path can be customized via [`NativeOptions::persistence_path`].
     fn save(&mut self, _storage: &mut dyn Storage) {}
+
+    /// The user is signing out, or the system is shutting down or restarting: save now.
+    ///
+    /// The process can be killed as soon as this has handled [`SessionEndPhase::Ending`]. There is
+    /// no other notice: [`Self::on_exit`] is not called, and neither [`Self::logic`] nor
+    /// [`Self::ui`] may run again.
+    ///
+    /// Called for each phase, hidden windows included. The system asks all the windows of the app
+    /// one phase at a time, and that is one call per phase; should it take each window through all
+    /// of them in turn, it is one per window. So handling a phase twice must do no harm:
+    /// * [`SessionEndPhase::Query`]: the session is about to end.
+    /// * [`SessionEndPhase::Ending`]: it is ending.
+    /// * [`SessionEndPhase::Cancelled`]: it was called off, and the app goes on.
+    ///
+    /// After `Query` and `Ending`, `eframe` calls [`Self::save`] and writes the storage to disk
+    /// (with the "persistence" feature), also when you don't implement this.
+    ///
+    /// The system waits for about 5 seconds, for everything together, and then kills the process.
+    /// If that cuts the storage's write short, the file keeps its previous state. In here:
+    /// * Write what must not be lost, synchronously and quickly, on this thread. Write it at `Query`
+    ///   and again at `Ending` if it changed: `Ending` may come without a `Query`.
+    /// * Don't treat it as closing: the session can still go on, so don't discard a recovery copy,
+    ///   delete temporary files or drop the document.
+    /// * Don't panic: this runs inside the system's message, before [`Self::save`], which a panic
+    ///   skips. With `panic = "abort"` the process ends right here; with unwinding, `winit` holds the
+    ///   panic, answers the system and raises it again afterwards. Handle every error.
+    /// * Don't open a dialog, and don't ask the user anything: nobody will answer it.
+    /// * Don't send [`egui::ViewportCommand::CancelClose`]: there is no close to cancel, and
+    ///   viewport commands only run in a later frame, which may not come.
+    /// * Don't wait for another thread, unless you know it is done in a moment and never needs
+    ///   this one.
+    /// * Don't call COM objects of other threads or processes (the shell, Office): Windows refuses
+    ///   those calls while this message is handled.
+    ///
+    /// If the app is inside a blocking call of its own when the session ends (a native file dialog
+    /// opened from [`Self::ui`]), this is only called when that returns, which may be too late.
+    ///
+    /// Only Windows reports this. It is not called on macOS, Linux and the web.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn on_session_end(&mut self, _ending: &SessionEnding) {}
 
     /// Called once on shutdown, after [`Self::save`].
     ///
@@ -1171,6 +1214,13 @@ pub trait Storage {
 
     /// write-to-disk or similar
     fn flush(&mut self);
+
+    /// Wait until everything given to [`Self::flush`] is written.
+    ///
+    /// For a storage that writes in the background: called when the process may be killed next.
+    /// There is no time limit here, but Windows kills the process after about 5 seconds: a write
+    /// that is cut short must leave the previous state in place.
+    fn finish_flush(&mut self) {}
 }
 
 /// Get and deserialize the [RON](https://github.com/ron-rs/ron) stored at the given key.

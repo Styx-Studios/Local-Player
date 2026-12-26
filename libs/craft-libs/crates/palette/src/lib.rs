@@ -207,23 +207,47 @@ fn command_row(ui: &mut egui::Ui, command: &Command, selected: bool) -> egui::Re
     response
 }
 
-/// The commands that match `query`, best first: every word of the query must start a word of the label or the
-/// group (case and accents ignored); a label that starts with the query comes first, then the app's own order.
+/// The commands that match `query`, best first; an empty query lists every command, in the app's order.
+///
+/// A command matches when every word of the query starts a word of its label or group (case, accents and punctuation
+/// ignored). A label that starts with the query's first word comes first, then the app's own order.
+///
+/// Punctuation in the query (any character that is no letter, digit or space) makes the text as typed count too: a
+/// label that starts with it comes first, then the labels that have it further in, then the ones that only have the
+/// words, in the app's order. So "delay +0.5" puts "+0.5 s" before "-0.5 s", and a query with no word at all ("[")
+/// finds only the labels that have it. The group is left out of this: its punctuation names no command, and would
+/// list everything in it.
 pub fn filter(query: &str, commands: &[Command]) -> Vec<usize> {
-    let words: Vec<String> = fold(query).split_whitespace().map(str::to_string).collect();
+    let typed = fold(query.trim());
+    if typed.is_empty() {
+        return (0..commands.len()).collect();
+    }
+    let wanted: Vec<&str> = words(&typed).collect();
+    let punctuated = typed.contains(|c: char| !c.is_alphanumeric() && !c.is_whitespace());
     let mut found: Vec<(u8, usize)> = commands
         .iter()
         .enumerate()
         .filter_map(|(index, command)| {
             let label = fold(&command.label);
-            let haystack = format!("{label} {}", fold(&command.group));
-            let targets: Vec<&str> = haystack.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-            let all = words.iter().all(|word| targets.iter().any(|target| target.starts_with(word.as_str())));
-            all.then(|| (u8::from(!label.starts_with(words.first().map_or("", String::as_str))), index))
+            if punctuated && let Some(at) = label.find(&typed) {
+                return Some((u8::from(at > 0), index));
+            }
+            let group = fold(&command.group);
+            let targets: Vec<&str> = words(&label).chain(words(&group)).collect();
+            let first = wanted.first()?;
+            let all = wanted.iter().all(|word| targets.iter().any(|target| target.starts_with(word)));
+            let rank = if punctuated { 2 } else { u8::from(!label.starts_with(first)) };
+            all.then_some((rank, index))
         })
         .collect();
     found.sort_by_key(|&(rank, index)| (rank, index));
     found.into_iter().map(|(_, index)| index).collect()
+}
+
+/// The words of a text, split the same way in the query and in what it is matched against: at everything that is not
+/// a letter or a digit.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty())
 }
 
 /// Lower case, Latin accents removed (so "configuracoes" finds "Configurações").

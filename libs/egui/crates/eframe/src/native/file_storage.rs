@@ -101,7 +101,9 @@ pub struct FileStorage {
     ron_filepath: PathBuf,
     kv: HashMap<String, String>,
     dirty: bool,
-    last_save_join_handle: Option<std::thread::JoinHandle<()>>,
+
+    /// Returns whether the state was saved.
+    last_save_join_handle: Option<std::thread::JoinHandle<bool>>,
 }
 
 impl Drop for FileStorage {
@@ -119,6 +121,7 @@ impl FileStorage {
         profiling::function_scope!();
         let ron_filepath: PathBuf = ron_filepath.into();
         log::debug!("Loading app state from {}…", ron_filepath.display());
+        remove_stale_temp_files(&ron_filepath);
         Self {
             kv: read_ron(&ron_filepath).unwrap_or_default(),
             ron_filepath,
@@ -165,6 +168,15 @@ impl crate::Storage for FileStorage {
     }
 
     fn flush(&mut self) {
+        // Craft suite patch (S2): a save that failed since the last flush is done again.
+        if self
+            .last_save_join_handle
+            .as_ref()
+            .is_some_and(|join_handle| join_handle.is_finished())
+        {
+            self.finish_flush();
+        }
+
         if self.dirty {
             profiling::scope!("FileStorage::flush");
             self.dirty = false;
@@ -173,28 +185,42 @@ impl crate::Storage for FileStorage {
             let kv = self.kv.clone();
 
             if let Some(join_handle) = self.last_save_join_handle.take() {
-                // wait for previous save to complete.
+                // wait for previous save to complete. If it failed, this one has all it had.
                 join_handle.join().ok();
             }
 
             let result = std::thread::Builder::new()
                 .name("eframe_persist".to_owned())
-                .spawn(move || {
-                    save_to_disk(&file_path, &kv);
-                });
+                .spawn(move || save_to_disk(&file_path, &kv));
             match result {
                 Ok(join_handle) => {
                     self.last_save_join_handle = Some(join_handle);
                 }
                 Err(err) => {
                     log::warn!("Failed to spawn thread to save app state: {err}");
+                    self.dirty = true;
                 }
+            }
+        }
+    }
+
+    fn finish_flush(&mut self) {
+        if let Some(join_handle) = self.last_save_join_handle.take() {
+            profiling::scope!("wait_for_save");
+            let saved = join_handle.join().unwrap_or_else(|_| {
+                log::warn!("The thread saving the app state panicked");
+                false
+            });
+            // Only ever set here: a change made while that thread was saving is still to be saved.
+            if !saved {
+                self.dirty = true;
             }
         }
     }
 }
 
-fn save_to_disk(file_path: &PathBuf, kv: &HashMap<String, String>) {
+/// Returns whether it was saved.
+fn save_to_disk(file_path: &PathBuf, kv: &HashMap<String, String>) -> bool {
     profiling::function_scope!();
 
     if let Some(parent_dir) = file_path.parent()
@@ -204,26 +230,135 @@ fn save_to_disk(file_path: &PathBuf, kv: &HashMap<String, String>) {
         log::warn!("Failed to create directory {}: {err}", parent_dir.display());
     }
 
-    match std::fs::File::create(file_path) {
-        Ok(file) => {
-            let mut writer = std::io::BufWriter::new(file);
-            let config = Default::default();
+    let config = Default::default();
+    let result = replace_file(file_path, |writer| {
+        profiling::scope!("ron::serialize");
+        ron::Options::default().to_io_writer_pretty(writer, &kv, config)
+    });
+    match &result {
+        Ok(()) => log::trace!("Persisted to {}", file_path.display()),
+        Err(err) => log::warn!("Failed to save app state to {}: {err}", file_path.display()),
+    }
+    result.is_ok()
+}
 
-            profiling::scope!("ron::serialize");
-            if let Err(err) = ron::Options::default()
-                .to_io_writer_pretty(&mut writer, &kv, config)
-                .and_then(|()| writer.flush().map_err(|err| err.into()))
-            {
-                log::warn!("Failed to serialize app state: {err}");
-            } else {
-                log::trace!("Persisted to {}", file_path.display());
+/// Craft suite patch (S2): replaces `path` with what `write` writes, or leaves it as it was.
+///
+/// The content goes to a temporary file next to it, moved over `path` once it is complete: neither
+/// an error nor the end of the process halfway can cost the previous state.
+///
+/// If another program keeps `path` from being replaced, this fails and the next flush tries again. It
+/// does not fall back to writing over `path` itself: that can truncate it, and lose it all.
+fn replace_file(
+    path: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> ron::Result<()>,
+) -> ron::Result<()> {
+    // Of this process alone: at the end of the session all the instances of an app save at once.
+    let mut temp_path = path.as_os_str().to_owned();
+    temp_path.push(format!(".{}{TEMP_SUFFIX}", std::process::id()));
+    let temp_path = PathBuf::from(temp_path);
+
+    let result = std::fs::File::create(&temp_path)
+        .map_err(ron::Error::from)
+        .and_then(|file| {
+            let mut writer = std::io::BufWriter::new(file);
+            write(&mut writer)?;
+            writer.flush()?;
+            // On disk before it takes the place of the old one: the machine may be shutting down.
+            writer.get_ref().sync_all()?;
+            Ok(())
+        })
+        // The file is closed by now. `rename` replaces the destination, on Windows too.
+        .and_then(|()| {
+            Ok(retry_while_held(
+                || std::fs::rename(&temp_path, path),
+                |err| is_held_by_another_program(err, path),
+            )?)
+        });
+
+    if result.is_err()
+        && let Err(err) = std::fs::remove_file(&temp_path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("Failed to remove {}: {err}", temp_path.display());
+    }
+    result
+}
+
+/// How long to wait before each new attempt to rename: 7 attempts in 0.63 s.
+///
+/// A virus scanner lets go of a new file in milliseconds, and the end of the session may save twice
+/// (`Query`, `Ending`) in the 5 s that Windows gives to everything.
+const RENAME_RETRY_MILLIS: [u64; 6] = [10, 20, 40, 80, 160, 320];
+
+/// Calls `rename` again, a few times, while it fails with an error that `is_held` says may pass.
+fn retry_while_held(
+    mut rename: impl FnMut() -> std::io::Result<()>,
+    is_held: impl Fn(&std::io::Error) -> bool,
+) -> std::io::Result<()> {
+    for millis in RENAME_RETRY_MILLIS {
+        match rename() {
+            Err(err) if is_held(&err) => {
+                std::thread::sleep(core::time::Duration::from_millis(millis));
             }
+            result => return result,
         }
-        Err(err) => {
-            log::warn!("Failed to create file {}: {err}", file_path.display());
+    }
+    rename()
+}
+
+/// Whether renaming over `path` failed because a program has one of the two files open without
+/// sharing its deletion, which only Windows minds: a scanner the new one, or an editor, a backup or
+/// a sync client the old one.
+fn is_held_by_another_program(err: &std::io::Error, path: &Path) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    match err.raw_os_error() {
+        Some(ERROR_SHARING_VIOLATION) => cfg!(windows),
+        // Also what a folder or a read-only file in the way gives, and those will not pass.
+        Some(ERROR_ACCESS_DENIED) => {
+            cfg!(windows)
+                && std::fs::metadata(path)
+                    .is_ok_and(|old| old.is_file() && !old.permissions().readonly())
+        }
+        _ => false,
+    }
+}
+
+/// Ends the name of the temporary files of [`replace_file`].
+const TEMP_SUFFIX: &str = ".tmp";
+
+/// Removes what [`replace_file`] left in processes that were killed halfway.
+fn remove_stale_temp_files(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return; // Nothing was ever saved here.
+    };
+    for entry in entries.flatten() {
+        let is_ours = entry
+            .file_name()
+            .to_str()
+            .and_then(|entry| entry.strip_prefix(name)?.strip_prefix('.'))
+            .and_then(|entry| entry.strip_suffix(TEMP_SUFFIX))
+            .is_some_and(|pid| pid.parse::<u32>().is_ok());
+        // Another instance may be writing a recent one right now.
+        let is_old = || {
+            let age = entry.metadata().ok()?.modified().ok()?.elapsed().ok()?;
+            Some(age > STALE_AFTER)
+        };
+        if is_ours
+            && is_old() == Some(true)
+            && let Err(err) = std::fs::remove_file(entry.path())
+        {
+            log::warn!("Failed to remove {}: {err}", entry.path().display());
         }
     }
 }
+
+/// No write takes this long.
+const STALE_AFTER: core::time::Duration = core::time::Duration::from_secs(60 * 60);
 
 // ----------------------------------------------------------------------------
 
@@ -253,6 +388,200 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Storage as _;
+
+    /// A folder of the test's own, removed on every way out.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("eframe-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn file_names(&self) -> Vec<String> {
+            let entries = std::fs::read_dir(&self.0).unwrap();
+            let mut names: Vec<_> = entries
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    #[test]
+    fn a_write_that_fails_halfway_leaves_the_previous_file_and_nothing_else() {
+        let dir = TempDir::new("failed-write");
+        let path = dir.0.join("app.ron");
+        let state = |value: &str| HashMap::from([("key".to_owned(), value.to_owned())]);
+        save_to_disk(&path, &state("previous"));
+
+        replace_file(&path, |writer| {
+            writer.write_all(b"{ \"key\": \"trunc")?;
+            writer.flush()?;
+            Err(std::io::Error::other("disk full").into())
+        })
+        .unwrap_err();
+
+        assert_eq!(read_ron(&path), Some(state("previous")));
+        assert_eq!(dir.file_names(), ["app.ron"]);
+
+        // The next one replaces it.
+        save_to_disk(&path, &state("next"));
+        assert_eq!(read_ron(&path), Some(state("next")));
+        assert_eq!(dir.file_names(), ["app.ron"]);
+    }
+
+    /// Opens `path` the way some editors, backups and scanners do: nobody may replace it meanwhile.
+    #[cfg(windows)]
+    fn hold(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ_AND_WRITE: u32 = 1 | 2;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_AND_WRITE)
+            .open(path)
+            .unwrap()
+    }
+
+    #[cfg(windows)]
+    fn on_disk(path: &Path) -> Option<String> {
+        read_ron::<HashMap<String, String>>(path)?.remove("key")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_for_a_moment_by_another_program_is_still_replaced() {
+        let dir = TempDir::new("held-shortly");
+        let path = dir.0.join("app.ron");
+        let mut storage = FileStorage::from_ron_filepath(&path);
+        storage.set_string("key", "previous".to_owned());
+        storage.flush();
+        storage.finish_flush();
+
+        let held = hold(&path);
+        storage.set_string("key", "next".to_owned());
+        storage.flush();
+        std::thread::sleep(core::time::Duration::from_millis(60));
+        drop(held);
+        storage.finish_flush();
+        assert_eq!(on_disk(&path).as_deref(), Some("next"));
+        assert_eq!(dir.file_names(), ["app.ron"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_save_that_failed_is_done_again_by_the_next_flush_without_a_new_change() {
+        let dir = TempDir::new("failed-save");
+        let path = dir.0.join("app.ron");
+        let mut storage = FileStorage::from_ron_filepath(&path);
+        storage.set_string("key", "previous".to_owned());
+        storage.flush();
+        storage.finish_flush();
+
+        // Like the end of the session: each flush is waited for.
+        let held = hold(&path);
+        storage.set_string("key", "next".to_owned());
+        storage.flush();
+        storage.finish_flush();
+        assert_eq!(on_disk(&path).as_deref(), Some("previous"));
+        drop(held);
+        storage.flush();
+        storage.finish_flush();
+        assert_eq!(on_disk(&path).as_deref(), Some("next"));
+
+        // Like the autosave: nobody waits, and the next flush finds out.
+        let held = hold(&path);
+        storage.set_string("key", "last".to_owned());
+        storage.flush();
+        let saving = storage.last_save_join_handle.as_ref().unwrap();
+        while !saving.is_finished() {
+            std::thread::sleep(core::time::Duration::from_millis(5));
+        }
+        drop(held);
+        storage.flush();
+        storage.finish_flush();
+        assert_eq!(on_disk(&path).as_deref(), Some("last"));
+        assert_eq!(dir.file_names(), ["app.ron"]);
+    }
+
+    #[test]
+    fn a_rename_is_retried_only_while_it_may_pass_and_not_forever() {
+        // (failures before it works, whether they may pass) -> attempts, worked
+        for (failures, held, attempts, works) in [
+            (0, true, 1, true),
+            (3, true, 4, true),
+            (6, true, 7, true),
+            (usize::MAX, true, 7, false),
+            (usize::MAX, false, 1, false),
+        ] {
+            let mut calls = 0;
+            let result = retry_while_held(
+                || {
+                    calls += 1;
+                    if calls > failures {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::other("held"))
+                    }
+                },
+                |_| held,
+            );
+            assert_eq!((calls, result.is_ok()), (attempts, works), "{failures}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_file_in_use_is_worth_another_attempt() {
+        let dir = TempDir::new("held-errors");
+        let file = dir.0.join("app.ron");
+        std::fs::write(&file, "{}").unwrap();
+        let held = |code, path: &Path| {
+            is_held_by_another_program(&std::io::Error::from_raw_os_error(code), path)
+        };
+        assert!(held(5, &file) && held(32, &file));
+        assert!(!held(5, &dir.0), "a folder in the way");
+        assert!(!held(112, &file), "the disk is full");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_replaced_leaves_no_temporary_file() {
+        let dir = TempDir::new("failed-replace");
+        let path = dir.0.join("app.ron");
+        std::fs::create_dir_all(path.join("in the way")).unwrap();
+        replace_file(&path, |writer| Ok(writer.write_all(b"{}")?)).unwrap_err();
+        assert_eq!(dir.file_names(), ["app.ron"]);
+    }
+
+    #[test]
+    fn loading_removes_only_the_old_temporary_files_of_this_storage() {
+        let dir = TempDir::new("stale-temp");
+        let old = std::time::SystemTime::now() - 2 * STALE_AFTER;
+        for (name, modified) in [
+            ("app.ron.1.tmp", Some(old)),
+            ("app.ron.2.tmp", None),
+            ("app.ron.bak.tmp", Some(old)),
+            ("other.ron.1.tmp", Some(old)),
+        ] {
+            let file = std::fs::File::create(dir.0.join(name)).unwrap();
+            if let Some(modified) = modified {
+                file.set_modified(modified).unwrap();
+            }
+        }
+        FileStorage::from_ron_filepath(dir.0.join("app.ron"));
+        assert_eq!(
+            dir.file_names(),
+            ["app.ron.2.tmp", "app.ron.bak.tmp", "other.ron.1.tmp"]
+        );
+    }
 
     fn directories_storage_dir(app_id: &str) -> Option<PathBuf> {
         directories::ProjectDirs::from("", "", app_id)

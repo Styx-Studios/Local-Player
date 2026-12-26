@@ -170,6 +170,29 @@ pub enum WindowEvent {
     /// The window has been requested to close.
     CloseRequested,
 
+    /// The user's session is ending (sign-out, shutdown, restart), or that was called off.
+    ///
+    /// Delivered before the system gets its answer, which always lets the session end: save what
+    /// must not be lost while handling it, synchronously. Once
+    /// [`Ending`](SessionEndPhase::Ending) is handled the process can be killed at any moment;
+    /// [`CloseRequested`](Self::CloseRequested) and
+    /// [`ApplicationHandler::exiting`](crate::application::ApplicationHandler::exiting) may never
+    /// come. Every window that asked for it gets its own event for each phase.
+    ///
+    /// If the event handler is already running when the system asks (it is showing a blocking
+    /// native dialog, say), the event waits for it to return, which may be too late; winit logs a
+    /// warning.
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **Windows:** Opt-in, with
+    ///   [`WindowAttributesExtWindows::with_session_end_events`](crate::platform::windows::WindowAttributesExtWindows::with_session_end_events).
+    ///   The system waits about 5 seconds for an answer. The message comes from another process, so
+    ///   outgoing COM calls fail while it is handled (`RPC_E_CANTCALLOUT_ININPUTSYNCCALL`).
+    /// - **Others:** Unsupported.
+    #[cfg_attr(not(windows_platform), allow(rustdoc::broken_intra_doc_links))]
+    SessionEnding(SessionEnding),
+
     /// The window has been destroyed.
     Destroyed,
 
@@ -445,6 +468,47 @@ pub enum WindowEvent {
     /// Winit will aggregate duplicate redraw requests into a single event, to
     /// help avoid duplicating rendering work.
     RedrawRequested,
+}
+
+/// How far the end of the user's session is. See [`WindowEvent::SessionEnding`].
+///
+/// Exhaustive on purpose: a new phase must make every app decide what to do in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SessionEndPhase {
+    /// The session is about to end; it can still be called off.
+    Query,
+
+    /// The session is ending. The process can be killed as soon as this is handled.
+    Ending,
+
+    /// The end announced by [`Query`](Self::Query) was called off: the app goes on.
+    Cancelled,
+}
+
+/// What the system says about the end of the user's session. See [`WindowEvent::SessionEnding`].
+///
+/// With every flag `false` the system is shutting down or restarting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct SessionEnding {
+    pub phase: SessionEndPhase,
+
+    /// The session itself goes on: only this app must close, because an installer needs a file it
+    /// is using (`ENDSESSION_CLOSEAPP`).
+    pub close_app: bool,
+
+    /// The app is being forced to close (`ENDSESSION_CRITICAL`).
+    pub critical: bool,
+
+    /// The user is signing out (`ENDSESSION_LOGOFF`).
+    pub log_off: bool,
+}
+
+impl SessionEnding {
+    /// A `phase` with every flag `false`, for the tests of an app.
+    pub const fn new(phase: SessionEndPhase) -> Self {
+        Self { phase, close_app: false, critical: false, log_off: false }
+    }
 }
 
 /// Identifier of an input device.

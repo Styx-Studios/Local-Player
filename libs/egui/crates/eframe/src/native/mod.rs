@@ -14,6 +14,8 @@ pub mod file_storage;
 
 pub(crate) mod winit_integration;
 
+mod session_end;
+
 mod windowless_root;
 
 #[cfg(feature = "glow")]

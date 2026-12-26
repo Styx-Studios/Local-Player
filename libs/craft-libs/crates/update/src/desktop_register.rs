@@ -24,6 +24,9 @@ pub(crate) fn ensure_registered(app: &App, version: &str) {
     if std::env::var_os("CRAFT_NO_DESKTOP_INTEGRATION").is_some_and(|v| v == "1") {
         return;
     }
+    if crate::test_mode::dir().is_some() {
+        return; // The menu is the machine's own: a test run leaves it as it is.
+    }
     if crate::process::in_sandbox() {
         return; // Flatpak: the manifest owns the entry.
     }

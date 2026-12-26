@@ -676,6 +676,15 @@ impl WinitApp for GlowWinitApp<'_> {
         }
     }
 
+    fn session_ending(&mut self, ending: &winit::event::SessionEnding) {
+        if let Some(running) = self.running.as_mut() {
+            let window = running.glutin.borrow().window_opt(ViewportId::ROOT);
+            running
+                .integration
+                .session_ending(running.app.as_mut(), window.as_deref(), ending);
+        }
+    }
+
     fn save_and_destroy(&mut self) {
         if let Some(mut running) = self.running.take() {
             profiling::function_scope!();

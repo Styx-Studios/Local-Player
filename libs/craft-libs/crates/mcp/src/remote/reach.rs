@@ -59,11 +59,43 @@ pub fn reach_app_with_variable(
     tokens: ClientTokenFlags,
     variable: Option<OsString>,
 ) -> Result<Target, ConnectError> {
-    reach_app_in(name, connect, tokens, DEFAULT_ADDR, with_variable(name, variable, |var| std::env::var_os(var)))
+    reach_app_within(name, connect, tokens, variable, HANDSHAKE_TIMEOUT)
+}
+
+/// [`reach_app_with_variable`], giving the app at `--connect` `first_answer` to answer the token on
+/// the first connection, in place of 30 s: an MCP client waits that long for the server to start
+/// when the port is held by a program that takes the connection and says nothing. The error is then
+/// [`ConnectError::TimedOut`]. Later reconnections have the usual 30 s, and without `--connect` the
+/// first answer has [`PROBE_HANDSHAKE_TIMEOUT`], whatever is given here.
+pub fn reach_app_within(
+    name: &ChannelName,
+    connect: Option<&str>,
+    tokens: ClientTokenFlags,
+    variable: Option<OsString>,
+    first_answer: Duration,
+) -> Result<Target, ConnectError> {
+    let waits = FirstAnswer { named: first_answer, ..FirstAnswer::default() };
+    reach_app_waiting(name, connect, tokens, DEFAULT_ADDR, waits, with_variable(name, variable, |var| std::env::var_os(var)))
+}
+
+/// How long the app has to answer the token on the first connection.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FirstAnswer {
+    /// At the port the user named with `--connect`.
+    pub(crate) named: Duration,
+    /// At the default port, which nobody named.
+    pub(crate) probe: Duration,
+}
+
+impl Default for FirstAnswer {
+    fn default() -> Self {
+        Self { named: HANDSHAKE_TIMEOUT, probe: PROBE_HANDSHAKE_TIMEOUT }
+    }
 }
 
 /// [`reach_app`] with the default address and the environment given (tests: a free port, never the
 /// process's environment nor the user's folder).
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn reach_app_in(
     name: &ChannelName,
     connect: Option<&str>,
@@ -71,21 +103,21 @@ pub(crate) fn reach_app_in(
     default_addr: &str,
     var: impl Fn(&str) -> Option<OsString>,
 ) -> Result<Target, ConnectError> {
-    reach_app_probing(name, connect, tokens, default_addr, PROBE_HANDSHAKE_TIMEOUT, var)
+    reach_app_waiting(name, connect, tokens, default_addr, FirstAnswer::default(), var)
 }
 
-/// [`reach_app_in`] with the probe's timeout given (tests: a short one).
-pub(crate) fn reach_app_probing(
+/// [`reach_app_in`] with the first answer's time given: the whole decision.
+pub(crate) fn reach_app_waiting(
     name: &ChannelName,
     connect: Option<&str>,
     tokens: ClientTokenFlags,
     default_addr: &str,
-    probe: Duration,
+    waits: FirstAnswer,
     var: impl Fn(&str) -> Option<OsString>,
 ) -> Result<Target, ConnectError> {
     if let Some(raw) = connect {
         let addr = normalize_addr(raw).map_err(ConnectError::Address)?;
-        return Remote::connect_authenticated(&addr, tokens.source_in(name, &var)).map(Target::App);
+        return Remote::connect_authenticated_within(&addr, tokens.source_in(name, &var), waits.named).map(Target::App);
     }
     if tokens.chosen() {
         return Err(ConnectError::Address(format!(
@@ -110,7 +142,7 @@ pub(crate) fn reach_app_probing(
     let way_out = format!(
         "the token in {file} was sent to {default_addr}; if that file is left from an earlier run, delete it; or use --headless, or --connect PORT"
     );
-    let mut remote = Remote::lazy_authenticated(default_addr, TokenSource::Lookup(lookup)).with_handshake_timeout(probe);
+    let mut remote = Remote::lazy_authenticated(default_addr, TokenSource::Lookup(lookup)).with_handshake_timeout(waits.probe);
     let why = match remote.reconnect() {
         // Once the app answered, a later reconnection has the usual time.
         Ok(()) => return Ok(Target::App(remote.with_handshake_timeout(HANDSHAKE_TIMEOUT))),

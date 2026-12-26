@@ -59,6 +59,9 @@ pub(crate) struct WindowState {
     pub dragging: bool,
 
     pub skip_taskbar: bool,
+
+    /// Whether the window asked for `WindowEvent::SessionEnding`.
+    pub session_end_events: bool,
 }
 
 #[derive(Clone)]
@@ -182,6 +185,8 @@ impl WindowState {
             dragging: false,
 
             skip_taskbar: false,
+
+            session_end_events: attributes.platform_specific.session_end_events,
         }
     }
 

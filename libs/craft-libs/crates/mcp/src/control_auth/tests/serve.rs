@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::super::{AuthLimits, BUSY, BUSY_CONNECTIONS, ConnectError, Gate, GateEvent, HandshakeOutcome, Token, TokenSource, auth_line};
+use super::super::{
+    AuthLimits, BUSY, BUSY_CONNECTIONS, ConnectError, ControlStream, Gate, GateEvent, HandshakeOutcome, Token, TokenSource, auth_line,
+};
 use super::test_token;
 use crate::remote::Remote;
 
@@ -30,7 +32,7 @@ fn serve_gate(gate: &Gate) -> SocketAddr {
     let looping = gate.clone();
     let refusing = gate.clone();
     std::thread::spawn(move || {
-        looping.accept_loop(listener, move |mut reader: BufReader<TcpStream>, mut writer: TcpStream| {
+        looping.accept_loop(listener, move |mut reader: BufReader<ControlStream>, mut writer: ControlStream| {
             let mut line = String::new();
             while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
                 let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
@@ -284,7 +286,7 @@ fn a_panic_in_the_request_loop_gives_the_place_back() {
     let at = listener.local_addr().unwrap();
     let looping = gate.clone();
     std::thread::spawn(move || {
-        looping.accept_loop(listener, |mut reader: BufReader<TcpStream>, mut writer: TcpStream| {
+        looping.accept_loop(listener, |mut reader: BufReader<ControlStream>, mut writer: ControlStream| {
             let mut line = String::new();
             if reader.read_line(&mut line).is_ok_and(|n| n > 0) && line.contains("panic") {
                 panic!("the app's request loop failed");
@@ -308,7 +310,7 @@ fn spawn_serves_until_its_loop_is_stopped() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = listener.local_addr().unwrap();
     let running = gate
-        .spawn(listener, |mut reader: BufReader<TcpStream>, mut writer: TcpStream| {
+        .spawn(listener, |mut reader: BufReader<ControlStream>, mut writer: ControlStream| {
             let mut line = String::new();
             while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
                 let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
@@ -339,7 +341,7 @@ fn the_apps_refusal_drains_for_the_gates_grace() {
     let tx = Mutex::new(tx);
     let refusing = gate.clone();
     let _running = gate
-        .spawn(listener, move |mut reader: BufReader<TcpStream>, mut writer: TcpStream| {
+        .spawn(listener, move |mut reader: BufReader<ControlStream>, mut writer: ControlStream| {
             let mut line = String::new();
             let _ = reader.read_line(&mut line);
             let started = Instant::now();
@@ -450,7 +452,7 @@ fn stop_succeeds_while_connections_keep_arriving() {
         let gate = Gate::new(test_token());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
-        let running = gate.spawn(listener, |_reader: BufReader<TcpStream>, _writer: TcpStream| {}).unwrap();
+        let running = gate.spawn(listener, |_reader: BufReader<ControlStream>, _writer: ControlStream| {}).unwrap();
         let busy = Arc::new(AtomicBool::new(true));
         let dialers: Vec<_> = (0..6)
             .map(|_| {
@@ -483,7 +485,7 @@ fn an_authenticated_session_is_still_served_after_the_stop() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = listener.local_addr().unwrap();
     let running = gate
-        .spawn(listener, |mut reader: BufReader<TcpStream>, mut writer: TcpStream| {
+        .spawn(listener, |mut reader: BufReader<ControlStream>, mut writer: ControlStream| {
             let mut line = String::new();
             while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
                 let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
@@ -505,7 +507,7 @@ fn stop_after_a_real_connection_ended_the_loop_succeeds_at_once() {
     let gate = Gate::new(test_token());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = listener.local_addr().unwrap();
-    let running = gate.spawn(listener, |_reader: BufReader<TcpStream>, _writer: TcpStream| {}).unwrap();
+    let running = gate.spawn(listener, |_reader: BufReader<ControlStream>, _writer: ControlStream| {}).unwrap();
     running.raise_flag();
     let _real = TcpStream::connect(at).unwrap();
     until("the loop ended", || running.finished());
@@ -523,7 +525,7 @@ fn stop_waits_for_a_loop_on_its_way_out_when_the_wake_up_is_refused() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = listener.local_addr().unwrap();
     let running = gate
-        .spawn(listener, |_reader: BufReader<TcpStream>, _writer: TcpStream| {})
+        .spawn(listener, |_reader: BufReader<ControlStream>, _writer: ControlStream| {})
         .unwrap()
         .with_dial(|_, _| Err(std::io::ErrorKind::ConnectionRefused.into()));
     running.raise_flag();
@@ -542,7 +544,7 @@ fn stop_waits_briefly_for_a_loop_on_its_way_out_when_the_wake_up_fails() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = listener.local_addr().unwrap();
     let running = gate
-        .spawn(listener, |_reader: BufReader<TcpStream>, _writer: TcpStream| {})
+        .spawn(listener, |_reader: BufReader<ControlStream>, _writer: ControlStream| {})
         .unwrap()
         .with_dial(|_, _| Err(std::io::ErrorKind::TimedOut.into()));
     running.raise_flag();
@@ -559,7 +561,7 @@ fn a_stop_that_cannot_wake_the_loop_says_so_in_bounded_time() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = listener.local_addr().unwrap();
     let running = gate
-        .spawn(listener, |_reader: BufReader<TcpStream>, _writer: TcpStream| {})
+        .spawn(listener, |_reader: BufReader<ControlStream>, _writer: ControlStream| {})
         .unwrap()
         .with_dial(|_, _| Err(std::io::ErrorKind::TimedOut.into()));
     let started = Instant::now();
@@ -610,7 +612,7 @@ fn a_panicking_event_callback_does_not_stop_the_loop() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = listener.local_addr().unwrap();
     let running = gate
-        .spawn(listener, |mut reader: BufReader<TcpStream>, mut writer: TcpStream| {
+        .spawn(listener, |mut reader: BufReader<ControlStream>, mut writer: ControlStream| {
             let mut line = String::new();
             while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
                 let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);

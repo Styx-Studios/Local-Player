@@ -24,9 +24,11 @@ impl Paths {
         Self::per_user(dir)
     }
 
-    /// Discovers paths for an app from a specific executable path.
+    /// Discovers paths for an app from a specific executable path. In test mode
+    /// ([`crate::test_mode`]) a portable copy's are the test folder's too.
     pub fn for_exe(app: &App, exe: &Path) -> Result<Self, String> {
-        if let Some(parent) = exe.parent()
+        if crate::test_mode::dir().is_none()
+            && let Some(parent) = exe.parent()
             && parent.join("portable.txt").is_file()
         {
             let data_dir_name = format!("{}Data", app.name.replace(' ', ""));
@@ -37,8 +39,12 @@ impl Paths {
     }
 
     /// The per-user folders named `dir` (`ArtCraft Launcher` on macOS and Windows,
-    /// `artcraft-launcher` elsewhere, by convention).
+    /// `artcraft-launcher` elsewhere, by convention). In test mode, `<test folder>/<dir>`: two
+    /// apps in one test folder don't share a window lock or a waiting update.
     pub fn per_user(dir: &str) -> Result<Self, String> {
+        if let Some(root) = crate::test_mode::dir() {
+            return Ok(Self::under(&root.join(dir)));
+        }
         let data = crate::folders::data_local_dir().ok_or("no per-user data folder on this system")?.join(dir);
         let cache = crate::folders::cache_dir().ok_or("no per-user cache folder on this system")?.join(dir);
         Ok(Self { data, cache })

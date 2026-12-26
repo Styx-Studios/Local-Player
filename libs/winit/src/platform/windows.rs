@@ -499,6 +499,11 @@ pub trait WindowAttributesExtWindows {
     /// `COINIT_MULTITHREADED` you must initialize it before calling any winit functions. See <https://docs.microsoft.com/en-us/windows/win32/api/objbase/nf-objbase-coinitialize#remarks> for more information.
     fn with_drag_and_drop(self, flag: bool) -> Self;
 
+    /// Asks for [`WindowEvent::SessionEnding`](crate::event::WindowEvent::SessionEnding) when the
+    /// user signs out or the system shuts down (`WM_QUERYENDSESSION`, `WM_ENDSESSION`), hidden
+    /// windows included. This defaults to `false`: the messages go to `DefWindowProcW`.
+    fn with_session_end_events(self, flag: bool) -> Self;
+
     /// Whether show or hide the window icon in the taskbar.
     ///
     /// A tool window ([`WindowAttributesExtWindows::with_tool_window`]) is kept off the taskbar
@@ -579,6 +584,12 @@ impl WindowAttributesExtWindows for WindowAttributes {
     #[inline]
     fn with_drag_and_drop(mut self, flag: bool) -> Self {
         self.platform_specific.drag_and_drop = flag;
+        self
+    }
+
+    #[inline]
+    fn with_session_end_events(mut self, flag: bool) -> Self {
+        self.platform_specific.session_end_events = flag;
         self
     }
 

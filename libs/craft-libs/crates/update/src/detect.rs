@@ -285,6 +285,16 @@ pub mod windows {
     /// The folder the app's MSI remembers for its next upgrade, which is where it went when the
     /// launcher chose the folder. Every name the app has had: the key keeps the name the MSI was
     /// installed under.
+    ///
+    /// Every Local app writes the value under `SOFTWARE\Anon5T4R\<its name>`, and ten write it
+    /// nowhere else. That key is not read here because it could decide nothing: their `.wxs` files
+    /// have always written it in the same component as `App Paths\<exe>` (all read on 2026-12-23),
+    /// and [`exe_path`] looks in `App Paths` first, under every name in [`App::stems`]. The older
+    /// releases of Local Keys (to 0.10.1) and Local Image (0.1.0) had no MSI: an NSIS installer that
+    /// wrote only its uninstall entry. A per-user copy of Local Writer, Sheets or Slides is listed
+    /// without its exe: its `App Paths` is in HKCU, and this function reads HKLM only, so the other
+    /// key wouldn't find it either. Only the launcher's [`super::detect`] shows that: an app that
+    /// updates itself starts from its own running exe.
     fn install_dir(app: &App) -> Option<PathBuf> {
         [KEY_WOW64_64KEY, KEY_WOW64_32KEY].into_iter().find_map(|flags| {
             app.names().find_map(|name| {

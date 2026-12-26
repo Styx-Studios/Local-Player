@@ -5,7 +5,7 @@ use super::Dx12Adapter;
 use eframe::{
     NativeOptions,
     egui_wgpu::WgpuSetup,
-    wgpu::{Backends, Instance, InstanceDescriptor, Limits},
+    wgpu::{AdapterInfo, Backends, Instance, InstanceDescriptor, Limits},
 };
 use std::{
     future::Future,
@@ -27,6 +27,11 @@ use std::{
 /// of each GPU, the one the window would use. The instance and its adapters are dropped before this
 /// returns.
 pub fn probe_dx12(options: &NativeOptions) -> Vec<Dx12Adapter> {
+    find_dx12(options).into_iter().map(|(_, adapter)| adapter).collect()
+}
+
+/// [`probe_dx12`] with what each adapter says of itself.
+pub(super) fn find_dx12(options: &NativeOptions) -> Vec<(AdapterInfo, Dx12Adapter)> {
     let (Some(descriptor), WgpuSetup::CreateNew(create)) =
         (probe_descriptor(options, Instance::enabled_backend_features()), &options.wgpu_options.wgpu_setup)
     else {
@@ -40,7 +45,8 @@ pub fn probe_dx12(options: &NativeOptions) -> Vec<Dx12Adapter> {
             let info = adapter.get_info();
             let meets = meets_limits(&(create.device_descriptor)(adapter).required_limits, &adapter.limits());
             log::info!("graphics: DirectX 12 adapter {:?} ({:?}, driver {:?}), limits ok: {meets}", info.name, info.device_type, info.driver);
-            Dx12Adapter { device_type: info.device_type, meets_limits: meets }
+            let found = Dx12Adapter { device_type: info.device_type, meets_limits: meets };
+            (info, found)
         })
         .collect()
 }
