@@ -121,6 +121,12 @@ fn value<'a>(it: &mut std::slice::Iter<'a, String>, needs: &str) -> Result<&'a S
     it.next().ok_or_else(|| Failure::Usage(needs.into()))
 }
 
+/// The same, for a value that is no option: with its own left out, `flag` would take the one that comes next, which may
+/// carry the control token, and the refusal of that as a command or a file repeats it.
+fn plain_value<'a>(it: &mut std::slice::Iter<'a, String>, needs: &str) -> Result<&'a String, Failure> {
+    value(it, needs).and_then(|value| if is_option(value) { Err(Failure::Usage(needs.into())) } else { Ok(value) })
+}
+
 /// Run the agent-native command line when `args` ask for it, and return its exit code; `None` means the
 /// window or the diagnostic CLI (the default). `--help` wins over what is wrong elsewhere on the line.
 /// `token_variable` is the value of `LOCALPLAYER_CONTROL_TOKEN`, which `main` took out of the
@@ -222,7 +228,7 @@ fn batch(args: &[String]) -> Result<(), Failure> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--cmd" | "-c" => {
-                steps.push((value(&mut it, "--cmd needs a command id")?.clone(), json!({})));
+                steps.push((plain_value(&mut it, "--cmd needs a command id")?.clone(), json!({})));
                 params_for = Some(steps.len() - 1);
             }
             "--params" | "-p" => {
@@ -238,7 +244,7 @@ fn batch(args: &[String]) -> Result<(), Failure> {
             }
             "--script" | "--commands" => {
                 let flag = arg.clone();
-                let source = value(&mut it, &format!("{flag} needs a file, or - for standard input"))?;
+                let source = plain_value(&mut it, &format!("{flag} needs a file, or - for standard input"))?;
                 if source == "-" && std::mem::replace(&mut stdin_read, true) {
                     return Err(Failure::Usage(format!("{flag} - is given twice: standard input is read once")));
                 }

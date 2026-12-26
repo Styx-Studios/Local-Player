@@ -289,7 +289,18 @@ fn an_unknown_option_is_refused_by_its_name_alone() {
         assert!(failure.to_string().contains("--automation-read-root") && !failure.to_string().contains(token), "{failure}");
         assert_eq!(failure.code(), 2);
     }
-    assert_eq!(run("run", &["--cmd"]), Some(Failure::Usage("--cmd needs a command id".into())));
+    // An option in the place of the value that was left out.
+    let glued = format!("--control-token={token}");
+    for (flag, needs) in [
+        ("--cmd", "--cmd needs a command id"),
+        ("-c", "--cmd needs a command id"),
+        ("--script", "--script needs a file, or - for standard input"),
+        ("--commands", "--commands needs a file, or - for standard input"),
+    ] {
+        for line in [&[flag][..], &[flag, &glued], &[flag, "-t", token], &["--cmd", "app.info", flag, &glued]] {
+            assert_eq!(run("run", line), Some(Failure::Usage(needs.into())), "{line:?}");
+        }
+    }
     assert!(!unused.dialed());
 }
 
