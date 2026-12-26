@@ -21,8 +21,9 @@
 //!   thread e congelado na pausa.
 //! - **Ring SPSC sem lock** no callback; o decoder dorme enquanto o ring está
 //!   cheio (o loop espera 10 ms no canal de comandos e tenta de novo).
-//! - **Fim de faixa** → [`Event::TrackEnded`] → a UI avança a playlist (o motor
-//!   não conhece a playlist). Vídeo mudo: a UI trata o `End` do pipeline.
+//! - **Fim de faixa** → [`Event::TrackEnded`], ou [`Event::TrackFailed`] se ela
+//!   não pôde seguir → a UI avança a playlist (o motor não conhece a playlist).
+//!   Vídeo mudo: a UI trata o `End` do pipeline.
 //!
 //! Limitações documentadas: legendas ficam para a fase 4; RGBA (Motion JPEG)
 //! não é renderizado na fase 3; seek que falha vira [`Event::SeekFailed`]
@@ -123,8 +124,11 @@ pub enum Event {
     PositionHint { position: f64, duration: f64 },
     /// Mudança de transporte (tocando/pausado/parado).
     State(Transport),
-    /// A faixa acabou (ou falhou de forma fatal): a UI decide o próximo passo.
+    /// A faixa tocou até o fim: a UI decide o próximo passo.
     TrackEnded,
+    /// The track can't go on, or didn't open (an [`Event::Error`] came before, with why): it is over, and has not
+    /// ended.
+    TrackFailed,
     /// Falha — a UI mostra a mensagem i18n correspondente ao [`ErrorKind`].
     Error(EngineError),
     /// Busca recusada (alvo além do fim etc.): **não** é fim de faixa. A
@@ -290,7 +294,7 @@ impl PlayerEngine {
                             }
                         }
                         Event::State(t) => self.transport = *t,
-                        Event::TrackEnded => {
+                        Event::TrackEnded | Event::TrackFailed => {
                             self.transport = Transport::Stopped;
                             self.position = 0.0;
                         }
@@ -512,15 +516,8 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, clock: Arc<Clock>, metrics: Arc<Met
             }
         }
 
-        if let Some(e) = fail {
-            stop_track(&mut st, &clock);
-            let _ = tx.send(Event::Error(e));
-            let _ = tx.send(Event::State(st.transport));
-            let _ = tx.send(Event::TrackEnded);
-        } else if ended {
-            stop_track(&mut st, &clock);
-            let _ = tx.send(Event::State(st.transport));
-            let _ = tx.send(Event::TrackEnded);
+        if fail.is_some() || ended {
+            end_track(&mut st, &clock, &tx, fail);
         }
 
         if st.last_hint.elapsed() >= Duration::from_millis(250) {
@@ -572,11 +569,11 @@ fn handle_command(cmd: Cmd, st: &mut EngineState, tx: &Sender<Event>, clock: &Ar
             let opened = match catch_unwind(AssertUnwindSafe(|| open_track_media(&path, start_at, rate, &audio_language, metrics, clock))) {
                 Ok(Ok(o)) => o,
                 Ok(Err(e)) => {
-                    fail_play(st, clock, tx, e);
+                    end_track(st, clock, tx, Some(e));
                     return;
                 }
                 Err(_) => {
-                    fail_play(st, clock, tx, EngineError::Open("decoder panicked while opening".into()));
+                    end_track(st, clock, tx, Some(EngineError::Open("decoder panicked while opening".into())));
                     return;
                 }
             };
@@ -590,7 +587,7 @@ fn handle_command(cmd: Cmd, st: &mut EngineState, tx: &Sender<Event>, clock: &Ar
             }
             if audio.is_none() && video.is_none() {
                 let e = device_error.take().unwrap_or_else(|| EngineError::NoDevice("no audio output device".into()));
-                fail_play(st, clock, tx, e);
+                end_track(st, clock, tx, Some(e));
                 return;
             }
             if let Some(p) = video {
@@ -724,12 +721,15 @@ fn switch_audio_stream(st: &mut EngineState, tx: &Sender<Event>, clock: &Arc<Clo
     let _ = tx.send(Event::AudioTracks { path: track.path.clone(), tracks: track.audio_tracks.clone(), active: stream });
 }
 
-/// Erro fatal de abertura/troca: zera o estado e manda a UI pular a faixa.
-fn fail_play(st: &mut EngineState, clock: &Clock, tx: &Sender<Event>, e: EngineError) {
+/// The track is over: it played to its end or, with `why`, it can't go on. The UI goes to the next one.
+fn end_track(st: &mut EngineState, clock: &Clock, tx: &Sender<Event>, why: Option<EngineError>) {
     stop_track(st, clock);
-    let _ = tx.send(Event::Error(e));
+    let over = if why.is_some() { Event::TrackFailed } else { Event::TrackEnded };
+    if let Some(e) = why {
+        let _ = tx.send(Event::Error(e));
+    }
     let _ = tx.send(Event::State(st.transport));
-    let _ = tx.send(Event::TrackEnded);
+    let _ = tx.send(over);
 }
 
 /// Abre o arquivo pelo melhor backend: container de vídeo pelo hub do FilmCraft
@@ -869,5 +869,29 @@ mod tests {
         assert!(!ended, "seek recusado gerou TrackEnded (pula a playlist)");
         assert!(!failed, "seek recusado virou erro fatal");
         assert!((st.wall.position() - 3.0).abs() < 0.1, "relógio não voltou: {}", st.wall.position());
+    }
+
+    /// A disk that is gone halfway, or a file that doesn't open, is not the end of the track.
+    #[test]
+    fn a_track_that_failed_has_not_ended() {
+        let clock = Arc::new(Clock::default());
+        for (why, failed) in [(Some(EngineError::Decode("the disk is gone".into())), true), (None, false)] {
+            let (tx, rx) = channel();
+            let mut st = state_with_fake_track();
+            end_track(&mut st, &clock, &tx, why);
+            drop(tx);
+            let said: Vec<Event> = rx.try_iter().collect();
+            assert!(st.track.is_none());
+            assert_eq!(matches!(said.first(), Some(Event::Error(_))), failed, "{said:?}");
+            assert_eq!(matches!(said.last(), Some(Event::TrackFailed)), failed, "{said:?}");
+            assert_eq!(matches!(said.last(), Some(Event::TrackEnded)), !failed, "{said:?}");
+            assert!(said.iter().any(|event| matches!(event, Event::State(Transport::Stopped))), "{said:?}");
+        }
+        let (tx, rx) = channel();
+        let play = Cmd::Play { path: crate::scratch::folder("no-file").join("gone.mp3").display().to_string(), start_at: 0.0, audio_language: String::new() };
+        handle_command(play, &mut state_with_fake_track(), &tx, &clock, &Arc::new(Metrics::new()));
+        drop(tx);
+        let said: Vec<Event> = rx.try_iter().collect();
+        assert!(matches!(said[..], [Event::Error(_), Event::State(Transport::Stopped), Event::TrackFailed]), "{said:?}");
     }
 }

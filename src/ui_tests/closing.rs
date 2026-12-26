@@ -269,7 +269,7 @@ fn a_file_that_does_not_open_keeps_its_position() {
     app.handle_engine_event(Event::PositionHint { position: 1.0, duration: 0.0 });
     app.handle_engine_event(Event::Error(EngineError::EngineStopped("a test".into())));
     app.handle_engine_event(Event::State(Transport::Stopped));
-    app.handle_engine_event(Event::TrackEnded);
+    app.handle_engine_event(Event::TrackFailed);
     drop(app);
     assert_eq!(saved_position(&folder, FILM), Some(300.0));
 
@@ -278,6 +278,45 @@ fn a_file_that_does_not_open_keeps_its_position() {
     app.handle_engine_event(Event::TrackEnded);
     drop(app);
     assert_eq!(saved_position(&folder, FILM), Some(0.0));
+}
+
+/// The disk is gone, or the file is damaged, halfway: the place where it was stays, and the list goes on.
+#[test]
+fn a_file_that_fails_halfway_keeps_its_position() {
+    let folder = scratch("halfway");
+    let mut app = playing(&folder, FILM, 1200.0);
+    app.playlist.files.push(OTHER.into());
+    app.handle_engine_event(Event::Error(EngineError::Decode("a test".into())));
+    app.handle_engine_event(Event::State(Transport::Stopped));
+    app.handle_engine_event(Event::TrackFailed);
+    assert_eq!(saved_position(&folder, FILM), Some(1200.0));
+    assert_eq!(app.idx, Some(1));
+    drop(app);
+    assert_eq!((saved_position(&folder, FILM), saved_position(&folder, OTHER)), (Some(1200.0), None));
+}
+
+/// The same when it is the picture that fails, and the end of a film with no sound, which the picture tells.
+#[test]
+fn only_the_end_of_the_picture_sets_the_position_back() {
+    use crate::engine::{VideoInfo, VideoMsg, VideoPipeline};
+    let info = VideoInfo { width: 64, height: 36, fps: 25.0, duration: 3600.0, par: (1, 1), hdr_peak_nits: None };
+    let refused = || VideoMsg::Error { generation: 0, detail: "a test".into() };
+    for (says, has_audio, at, saved) in [
+        (refused(), true, 1200.0, 1200.0),
+        (refused(), false, 1200.0, 1200.0),
+        (VideoMsg::End { generation: 0 }, false, 3500.0, 0.0),
+    ] {
+        let folder = scratch("picture");
+        let mut app = playing(&folder, FILM, at);
+        app.playlist.files.push(OTHER.into());
+        let (pipeline, decoder) = VideoPipeline::scripted(info, has_audio);
+        app.handle_engine_event(Event::VideoOpened(pipeline));
+        decoder.send(says).expect("the pipeline is there");
+        app.pump_video(&egui::Context::default());
+        assert!(app.video.is_none() && app.idx == Some(1), "the list did not go on");
+        drop(app);
+        assert_eq!((saved_position(&folder, FILM), saved_position(&folder, OTHER)), (Some(saved), None));
+    }
 }
 
 /// The window closes just after the next file is chosen, before the engine opens it: the position is still the previous

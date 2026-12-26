@@ -217,6 +217,14 @@ impl fmt::Debug for VideoPipeline {
 }
 
 impl VideoPipeline {
+    /// One with no thread behind it: the test says what the decoder would, at the first generation.
+    #[cfg(test)]
+    pub fn scripted(info: VideoInfo, has_audio: bool) -> (Self, SyncSender<VideoMsg>) {
+        let (cmd, _) = std::sync::mpsc::channel();
+        let (tx, rx) = sync_channel(RING);
+        (Self { info, has_audio, generation: 0, cmd, rx }, tx)
+    }
+
     /// Seek: incrementa a geração, manda a thread reposicionar e descarta o que
     /// ainda estava no canal (frames velhos).
     pub fn seek(&mut self, secs: f64) {

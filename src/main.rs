@@ -810,13 +810,11 @@ impl PlayerApp {
         }
     }
 
-    /// Fim de faixa (natural ou falha fatal): avança a playlist sozinho.
-    fn on_track_ended(&mut self) {
+    /// The track is over, and the playlist goes on by itself. One that played to its `ended` starts again the next time;
+    /// one that failed (it didn't open, the disk is gone, a frame was refused) keeps the position it had.
+    fn on_track_over(&mut self, ended: bool) {
         let Some(i) = self.idx else { return };
-        // A file that did not open has not ended: its position stays.
-        if self.opened
-            && let Some(path) = self.playlist.files.get(i)
-        {
+        if ended && let Some(path) = self.playlist.files.get(i) {
             self.resume.remember(path, 0.0);
         }
         self.save_positions();
@@ -860,16 +858,21 @@ impl PlayerApp {
                 }
             }
             engine::Event::State(t) => {
+                if t == engine::Transport::Stopped {
+                    // If the file failed halfway, this is how far it got.
+                    self.remember_current();
+                }
                 self.transport = t;
                 if t == engine::Transport::Stopped {
                     self.position = 0.0;
                     self.drop_video();
                 }
             }
-            engine::Event::TrackEnded => self.on_track_ended(),
+            engine::Event::TrackEnded => self.on_track_over(true),
+            engine::Event::TrackFailed => self.on_track_over(false),
             engine::Event::SeekFailed { position } => {
                 // Busca recusada: a faixa segue tocando no ponto restaurado.
-                // Nada de `on_track_ended` aqui (o bug do MP3 que pulava).
+                // Nada de `on_track_over` aqui (o bug do MP3 que pulava).
                 self.position = position;
                 if let Some(v) = self.video.as_mut() {
                     v.seek(position);
@@ -1406,16 +1409,14 @@ impl PlayerApp {
             self.status = self.error_text(kind).to_owned();
             self.status_warn = true;
             self.error_streak += 1;
-            self.engine.stop();
-            self.drop_video();
-            self.on_track_ended();
+            self.stop_playback();
+            self.on_track_over(false);
             return;
         }
         if ended && !has_audio {
             // Vídeo mudo acabou: com áudio, quem decide o fim é o ring.
-            self.engine.stop();
-            self.drop_video();
-            self.on_track_ended();
+            self.stop_playback();
+            self.on_track_over(true);
             return;
         }
         if uploaded {
