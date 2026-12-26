@@ -88,7 +88,9 @@ changing anything:** the rules below are the summary, not the whole.
   failed save stays pending and goes with the next one; a choice says so in the status line, a position in the session log
 - A position is remembered only while the engine has the file open (`PlayerApp::opened`): a file that does not open, and
   a window closed after a stop, leave the saved one alone. Only `Event::TrackEnded` (and the `End` of a film with no
-  sound) sets it back to 0; a track that fails is `Event::TrackFailed`, and keeps the position it had
+  sound) sets it back to 0; a track that fails is `Event::TrackFailed`, and keeps the position it had. Each `play` and
+  `stop` has a number that the engine's events carry (`Sent`), and `poll` leaves out those of the file before: a late
+  `DurationKnown` would open the next one
 - Closing: the updater closes the app without asking, so its card is drawn by `update_step` with
   `show_if(ctx, !self.work_in_progress())`. Anything new that a close would cut goes into `work_in_progress`, with a
   test in `src/ui_tests/closing.rs`; today: a file dialog, a folder being read (2 minutes at most), a reply of the

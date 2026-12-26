@@ -12,14 +12,13 @@
 //! reabrir o app).
 
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
 
-use super::Event;
 use super::error::EngineError;
 use super::ring::SampleRing;
+use super::{Event, Events};
 
 /// Quantos frames pré-alocamos para o scratch do callback (buffer típico é
 /// 128–2048; 8192 cobre sobra). Crescer depois aloca — só na primeira vez que
@@ -33,7 +32,7 @@ pub(super) struct Output {
 }
 
 /// Abre o device default e sobe o stream (já tocando silêncio).
-pub(super) fn start(tx: Sender<Event>) -> Result<Output, EngineError> {
+pub(super) fn start(events: Events) -> Result<Output, EngineError> {
     let host = cpal::default_host();
     let device = host.default_output_device().ok_or_else(|| EngineError::NoDevice("no default output device".into()))?;
     let supported = device.default_output_config().map_err(|e| EngineError::NoDevice(e.to_string()))?;
@@ -44,19 +43,19 @@ pub(super) fn start(tx: Sender<Event>) -> Result<Output, EngineError> {
     // scheduler sem estourar a latência de seek (o flush descarta tudo).
     let ring = Arc::new(SampleRing::new(rate, rate as usize));
     let stream = match format {
-        SampleFormat::F32 => build::<f32>(&device, &config, ring.clone(), tx),
-        SampleFormat::I16 => build::<i16>(&device, &config, ring.clone(), tx),
-        SampleFormat::U16 => build::<u16>(&device, &config, ring.clone(), tx),
-        SampleFormat::I32 => build::<i32>(&device, &config, ring.clone(), tx),
-        SampleFormat::I8 => build::<i8>(&device, &config, ring.clone(), tx),
-        SampleFormat::U8 => build::<u8>(&device, &config, ring.clone(), tx),
+        SampleFormat::F32 => build::<f32>(&device, &config, ring.clone(), events),
+        SampleFormat::I16 => build::<i16>(&device, &config, ring.clone(), events),
+        SampleFormat::U16 => build::<u16>(&device, &config, ring.clone(), events),
+        SampleFormat::I32 => build::<i32>(&device, &config, ring.clone(), events),
+        SampleFormat::I8 => build::<i8>(&device, &config, ring.clone(), events),
+        SampleFormat::U8 => build::<u8>(&device, &config, ring.clone(), events),
         other => Err(EngineError::NoDevice(format!("unsupported sample format: {other:?}"))),
     }?;
     stream.play().map_err(|e| EngineError::NoDevice(e.to_string()))?;
     Ok(Output { ring, rate, _stream: stream })
 }
 
-fn build<T>(device: &cpal::Device, config: &StreamConfig, ring: Arc<SampleRing>, tx: Sender<Event>) -> Result<cpal::Stream, EngineError>
+fn build<T>(device: &cpal::Device, config: &StreamConfig, ring: Arc<SampleRing>, events: Events) -> Result<cpal::Stream, EngineError>
 where
     T: SizedSample + FromSample<f32>,
 {
@@ -64,7 +63,7 @@ where
     let channels = channels.max(1);
     let mut scratch = vec![0.0f32; SCRATCH_FRAMES * 2];
     let mut epoch = ring.epoch();
-    let mut err_tx = Some(tx);
+    let mut events = Some(events);
     device
         .build_output_stream(
             config,
@@ -98,8 +97,8 @@ where
                 // Erro do device (desconectou/ocupado): avisa a UI uma vez.
                 // Fora do caminho normal de áudio, então a alocação do canal
                 // não importa.
-                if let Some(tx) = err_tx.take() {
-                    let _ = tx.send(Event::Error(EngineError::NoDevice(err.to_string())));
+                if let Some(events) = events.take() {
+                    events.send(Event::Error(EngineError::NoDevice(err.to_string())));
                 }
             },
             None,

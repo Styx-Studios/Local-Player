@@ -349,8 +349,8 @@ struct PlayerApp {
     error_streak: usize,
     /// Throttle do resume.json (grava a cada 5 s de playback, não a cada frame).
     last_resume_save: Instant,
-    /// The engine opened the current file: `position` is a place in it. Until then it is 0, or still the previous
-    /// file's, and is not to be remembered as this one's.
+    /// The engine opened the current file: `position` is a place in it. Until then it is only where it was asked to
+    /// start, and is not to be remembered.
     opened: bool,
     /// The last save failed, and the log already has why.
     save_failed: bool,
@@ -849,8 +849,6 @@ impl PlayerApp {
                     self.session.track(&path, &info);
                 }
             }
-            // Before the file opens it is still about the previous one.
-            engine::Event::PositionHint { .. } if !self.opened => {}
             engine::Event::PositionHint { position, duration } => {
                 self.position = position;
                 if duration > 0.0 {

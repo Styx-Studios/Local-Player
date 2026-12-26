@@ -265,8 +265,6 @@ fn a_file_that_does_not_open_keeps_its_position() {
     let mut app = PlayerApp::new(start_in(folder.clone(), dark()), None);
     app.select(0);
     assert_eq!(app.resume_at, Some(300.0));
-    // What the engine says of it. The hint is still about the previous file.
-    app.handle_engine_event(Event::PositionHint { position: 1.0, duration: 0.0 });
     app.handle_engine_event(Event::Error(EngineError::EngineStopped("a test".into())));
     app.handle_engine_event(Event::State(Transport::Stopped));
     app.handle_engine_event(Event::TrackFailed);
@@ -301,11 +299,9 @@ fn only_the_end_of_the_picture_sets_the_position_back() {
     use crate::engine::{VideoInfo, VideoMsg, VideoPipeline};
     let info = VideoInfo { width: 64, height: 36, fps: 25.0, duration: 3600.0, par: (1, 1), hdr_peak_nits: None };
     let refused = || VideoMsg::Error { generation: 0, detail: "a test".into() };
-    for (says, has_audio, at, saved) in [
-        (refused(), true, 1200.0, 1200.0),
-        (refused(), false, 1200.0, 1200.0),
-        (VideoMsg::End { generation: 0 }, false, 3500.0, 0.0),
-    ] {
+    for (says, has_audio, at, saved) in
+        [(refused(), true, 1200.0, 1200.0), (refused(), false, 1200.0, 1200.0), (VideoMsg::End { generation: 0 }, false, 3500.0, 0.0)]
+    {
         let folder = scratch("picture");
         let mut app = playing(&folder, FILM, at);
         app.playlist.files.push(OTHER.into());
@@ -328,7 +324,44 @@ fn a_file_that_is_still_opening_keeps_its_position() {
     let mut app = playing(&folder, FILM, 100.0);
     app.playlist.files.push(OTHER.into());
     app.select(1);
-    app.handle_engine_event(Event::PositionHint { position: 101.0, duration: 3600.0 });
+    drop(app);
+    assert_eq!((saved_position(&folder, FILM), saved_position(&folder, OTHER)), (Some(100.0), Some(300.0)));
+}
+
+fn drain(app: &mut PlayerApp) {
+    for event in app.engine.poll() {
+        app.handle_engine_event(event);
+    }
+}
+
+/// The engine was still talking about a file when the next one was chosen, or when the person stopped it: none of that
+/// is the new one's, nor opens the one that was stopped.
+#[test]
+fn what_the_engine_says_late_changes_no_position() {
+    let folder = scratch("late-events");
+    drop(playing(&folder, OTHER, 300.0));
+    let mut app = PlayerApp::new(start_in(folder.clone(), dark()), None);
+    app.playlist.files = vec![FILM.into(), OTHER.into()];
+    let (engine, says) = crate::engine::PlayerEngine::scripted();
+    app.engine = engine;
+    let opened = |of: u64, at: f64| {
+        says(of, Event::DurationKnown(3600.0));
+        says(of, Event::State(Transport::Playing));
+        says(of, Event::PositionHint { position: at, duration: 3600.0 });
+    };
+    app.select(0);
+    opened(1, 100.0);
+    drain(&mut app);
+    app.select(1);
+    opened(1, 101.0);
+    says(1, Event::State(Transport::Stopped));
+    says(1, Event::TrackEnded);
+    drain(&mut app);
+    assert!(!app.opened && app.duration == 0.0 && app.idx == Some(1), "the previous file's");
+    app.stop_playback();
+    opened(2, 0.5);
+    drain(&mut app);
+    assert!(!app.opened && app.transport == Transport::Stopped, "it was stopped");
     drop(app);
     assert_eq!((saved_position(&folder, FILM), saved_position(&folder, OTHER)), (Some(100.0), Some(300.0)));
 }

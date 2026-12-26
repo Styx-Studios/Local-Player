@@ -141,6 +141,31 @@ pub enum Event {
     AudioTracks { path: String, tracks: Vec<AudioTrackInfo>, active: usize },
 }
 
+/// An event on its way to the UI, with the number of the `play` or `stop` that the engine was at. The sound output is of
+/// no file, and what it says has none.
+struct Sent {
+    of: Option<u64>,
+    event: Event,
+}
+
+/// Where the engine sends its events.
+#[derive(Clone)]
+struct Events {
+    tx: Sender<Sent>,
+    of: Option<u64>,
+}
+
+impl Events {
+    fn send(&self, event: Event) {
+        // The app may be closing: nobody is left to tell.
+        let _ = self.tx.send(Sent { of: self.of, event });
+    }
+
+    fn of_no_file(&self) -> Self {
+        Self { tx: self.tx.clone(), of: None }
+    }
+}
+
 /// Relógio mestre visto pela UI: o ring de áudio quando há faixa de áudio;
 /// senão o relógio de parede publicado pela thread do motor (vídeo mudo).
 #[derive(Default)]
@@ -180,8 +205,11 @@ impl Clock {
 
 /// Handle da UI para o motor. Só fala por canais; o motor roda numa thread.
 pub struct PlayerEngine {
-    cmd: Option<Sender<Cmd>>,
-    ev: Receiver<Event>,
+    cmd: Option<Sender<(u64, Cmd)>>,
+    ev: Receiver<Sent>,
+    /// The number of the last `play` or `stop`. What the engine says of the file before it doesn't count any more:
+    /// its duration, its position or its end would be taken as this one's.
+    asked: u64,
     clock: Arc<Clock>,
     transport: Transport,
     position: f64,
@@ -198,32 +226,41 @@ impl PlayerEngine {
     pub fn new(metrics: Arc<Metrics>) -> Self {
         let (cmd_tx, cmd_rx) = channel();
         let (ev_tx, ev_rx) = channel();
-        let tx = ev_tx.clone();
+        let events = Events { tx: ev_tx, of: None };
+        let engine = events.clone();
         let clock = Arc::new(Clock::default());
         let shared = clock.clone();
-        let spawned = std::thread::Builder::new().name("audio-engine".into()).spawn(move || run(cmd_rx, tx, shared, metrics));
+        let spawned = std::thread::Builder::new().name("audio-engine".into()).spawn(move || run(cmd_rx, engine, shared, metrics));
         let cmd = match spawned {
             Ok(_) => Some(cmd_tx),
             Err(e) => {
                 // Sem thread não há quem leia comandos nem emita eventos.
-                let _ = ev_tx.send(Event::Error(EngineError::EngineStopped(format!("engine thread: {e}"))));
+                events.send(Event::Error(EngineError::EngineStopped(format!("engine thread: {e}"))));
                 None
             }
         };
-        Self { cmd, ev: ev_rx, clock, transport: Transport::Stopped, position: 0.0, duration: 0.0 }
+        Self { cmd, ev: ev_rx, asked: 0, clock, transport: Transport::Stopped, position: 0.0, duration: 0.0 }
     }
 
     /// Sem a thread do motor (nem saída de áudio): os comandos caem no vazio. Para os testes de UI, que montam o
     /// app inteiro num runner sem placa de som (abrir a saída de áudio lá derruba o processo).
     #[cfg(test)]
     pub fn detached() -> Self {
-        let (_, ev) = channel();
-        Self { cmd: None, ev, clock: Arc::new(Clock::default()), transport: Transport::Stopped, position: 0.0, duration: 0.0 }
+        Self::scripted().0
+    }
+
+    /// The same, and what says what the engine would: an event, of the `play` or `stop` with that number (the first is
+    /// 1).
+    #[cfg(test)]
+    pub fn scripted() -> (Self, impl Fn(u64, Event)) {
+        let (tx, ev) = channel();
+        let engine = Self { cmd: None, ev, asked: 0, clock: Arc::new(Clock::default()), transport: Transport::Stopped, position: 0.0, duration: 0.0 };
+        (engine, move |of, event| Events { tx: tx.clone(), of: Some(of) }.send(event))
     }
 
     fn send(&self, cmd: Cmd) {
         if let Some(tx) = &self.cmd {
-            let _ = tx.send(cmd);
+            let _ = tx.send((self.asked, cmd));
         }
     }
 
@@ -232,6 +269,7 @@ impl PlayerEngine {
     pub fn play(&mut self, path: &str, start_at: f64, audio_language: &str) {
         self.position = start_at.max(0.0);
         self.duration = 0.0;
+        self.asked += 1;
         self.clock.set_audio(None);
         self.clock.publish(self.position);
         self.send(Cmd::Play { path: path.to_string(), start_at, audio_language: audio_language.to_owned() });
@@ -251,6 +289,7 @@ impl PlayerEngine {
     }
 
     pub fn stop(&mut self) {
+        self.asked += 1;
         self.clock.set_audio(None);
         self.clock.publish(0.0);
         self.send(Cmd::Stop);
@@ -279,12 +318,13 @@ impl PlayerEngine {
         self.clock.position()
     }
 
-    /// Drena os eventos do motor, atualizando o estado espelhado na UI.
+    /// Drena os eventos do motor, atualizando o estado espelhado na UI. Os que ainda são do arquivo anterior ficam fora.
     pub fn poll(&mut self) -> Vec<Event> {
         let mut out = Vec::new();
         loop {
             match self.ev.try_recv() {
-                Ok(ev) => {
+                Ok(Sent { of, .. }) if of.is_some_and(|of| of != self.asked) => {}
+                Ok(Sent { event: ev, .. }) => {
                     match &ev {
                         Event::DurationKnown(d) => self.duration = *d,
                         Event::PositionHint { position, duration } => {
@@ -461,11 +501,11 @@ struct EngineState {
     last_hint: Instant,
 }
 
-fn run(rx: Receiver<Cmd>, tx: Sender<Event>, clock: Arc<Clock>, metrics: Arc<Metrics>) {
-    let session = match output::start(tx.clone()) {
+fn run(rx: Receiver<(u64, Cmd)>, mut events: Events, clock: Arc<Clock>, metrics: Arc<Metrics>) {
+    let session = match output::start(events.of_no_file()) {
         Ok(o) => Some(o),
         Err(e) => {
-            let _ = tx.send(Event::Error(e));
+            events.send(Event::Error(e));
             None
         }
     };
@@ -490,7 +530,10 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, clock: Arc<Clock>, metrics: Arc<Met
         // parado, pode dormir mais (comandos acordam na hora).
         let wait = if st.transport.decodes() { Duration::from_millis(10) } else { Duration::from_millis(120) };
         match rx.recv_timeout(wait) {
-            Ok(cmd) => handle_command(cmd, &mut st, &tx, &clock, &metrics),
+            Ok((asked, cmd)) => {
+                events.of = Some(asked);
+                handle_command(cmd, &mut st, &events, &clock, &metrics);
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -517,14 +560,14 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, clock: Arc<Clock>, metrics: Arc<Met
         }
 
         if fail.is_some() || ended {
-            end_track(&mut st, &clock, &tx, fail);
+            end_track(&mut st, &clock, &events, fail);
         }
 
         if st.last_hint.elapsed() >= Duration::from_millis(250) {
             st.last_hint = Instant::now();
             if let Some(t) = st.track.as_ref() {
                 let duration = t.duration.unwrap_or(0.0);
-                let _ = tx.send(Event::PositionHint { position: clock.position(), duration });
+                events.send(Event::PositionHint { position: clock.position(), duration });
             }
         }
     }
@@ -543,7 +586,7 @@ fn stop_track(st: &mut EngineState, clock: &Clock) {
     st.transport = Transport::Stopped;
 }
 
-fn handle_command(cmd: Cmd, st: &mut EngineState, tx: &Sender<Event>, clock: &Arc<Clock>, metrics: &Arc<Metrics>) {
+fn handle_command(cmd: Cmd, st: &mut EngineState, events: &Events, clock: &Arc<Clock>, metrics: &Arc<Metrics>) {
     match cmd {
         Cmd::Play { path, start_at, audio_language } => {
             let mut start_at = start_at;
@@ -560,7 +603,7 @@ fn handle_command(cmd: Cmd, st: &mut EngineState, tx: &Sender<Event>, clock: &Ar
             // app). Sem device um vídeo ainda toca mudo.
             let mut device_error: Option<EngineError> = None;
             if st.session.is_none() {
-                match output::start(tx.clone()) {
+                match output::start(events.of_no_file()) {
                     Ok(o) => st.session = Some(o),
                     Err(e) => device_error = Some(e),
                 }
@@ -569,11 +612,11 @@ fn handle_command(cmd: Cmd, st: &mut EngineState, tx: &Sender<Event>, clock: &Ar
             let opened = match catch_unwind(AssertUnwindSafe(|| open_track_media(&path, start_at, rate, &audio_language, metrics, clock))) {
                 Ok(Ok(o)) => o,
                 Ok(Err(e)) => {
-                    end_track(st, clock, tx, Some(e));
+                    end_track(st, clock, events, Some(e));
                     return;
                 }
                 Err(_) => {
-                    end_track(st, clock, tx, Some(EngineError::Open("decoder panicked while opening".into())));
+                    end_track(st, clock, events, Some(EngineError::Open("decoder panicked while opening".into())));
                     return;
                 }
             };
@@ -583,15 +626,15 @@ fn handle_command(cmd: Cmd, st: &mut EngineState, tx: &Sender<Event>, clock: &Ar
             if audio.is_some() && st.session.is_none() {
                 audio = None;
                 let e = device_error.take().unwrap_or_else(|| EngineError::NoDevice("no audio output device".into()));
-                let _ = tx.send(Event::Error(e));
+                events.send(Event::Error(e));
             }
             if audio.is_none() && video.is_none() {
                 let e = device_error.take().unwrap_or_else(|| EngineError::NoDevice("no audio output device".into()));
-                end_track(st, clock, tx, Some(e));
+                end_track(st, clock, events, Some(e));
                 return;
             }
             if let Some(p) = video {
-                let _ = tx.send(Event::VideoOpened(p));
+                events.send(Event::VideoOpened(p));
             }
             let mut duration = duration;
             let mut seek_warning: Option<String> = None;
@@ -619,16 +662,16 @@ fn handle_command(cmd: Cmd, st: &mut EngineState, tx: &Sender<Event>, clock: &Ar
                 }
             }
             if audio.is_some() && audio_tracks.len() > 1 {
-                let _ = tx.send(Event::AudioTracks { path: path.clone(), tracks: audio_tracks.clone(), active: audio_active });
+                events.send(Event::AudioTracks { path: path.clone(), tracks: audio_tracks.clone(), active: audio_active });
             }
             st.track = Some(Track { path, duration, audio, media, audio_tracks });
             st.wall = WallClock::playing(start_at);
             st.transport = Transport::Playing;
-            let _ = tx.send(Event::DurationKnown(duration.unwrap_or(0.0)));
-            let _ = tx.send(Event::State(st.transport));
+            events.send(Event::DurationKnown(duration.unwrap_or(0.0)));
+            events.send(Event::State(st.transport));
             if let Some(detail) = seek_warning {
                 say!("engine: seek inicial recusado: {detail} (começando em {start_at:.3}s)");
-                let _ = tx.send(Event::SeekFailed { position: start_at });
+                events.send(Event::SeekFailed { position: start_at });
             }
         }
         Cmd::Pause => {
@@ -638,7 +681,7 @@ fn handle_command(cmd: Cmd, st: &mut EngineState, tx: &Sender<Event>, clock: &Ar
                 }
                 st.wall.pause();
                 st.transport = Transport::Paused;
-                let _ = tx.send(Event::State(st.transport));
+                events.send(Event::State(st.transport));
             }
         }
         Cmd::Resume => {
@@ -648,12 +691,12 @@ fn handle_command(cmd: Cmd, st: &mut EngineState, tx: &Sender<Event>, clock: &Ar
                 }
                 st.wall.resume();
                 st.transport = Transport::Playing;
-                let _ = tx.send(Event::State(st.transport));
+                events.send(Event::State(st.transport));
             }
         }
         Cmd::Stop => {
             stop_track(st, clock);
-            let _ = tx.send(Event::State(st.transport));
+            events.send(Event::State(st.transport));
         }
         Cmd::Seek(secs) => {
             let outcome = st.track.as_mut().map(|t| t.seek(secs));
@@ -667,13 +710,13 @@ fn handle_command(cmd: Cmd, st: &mut EngineState, tx: &Sender<Event>, clock: &Ar
                     if let Some(detail) = outcome.warning {
                         say!("engine: seek para {secs:.3}s recusado: {detail} (faixa segue em {:.3}s)", outcome.position);
                         // Aviso não-fatal: a playlist NÃO anda e a faixa continua.
-                        let _ = tx.send(Event::SeekFailed { position: outcome.position });
+                        events.send(Event::SeekFailed { position: outcome.position });
                     }
                 }
                 None => st.wall.seek(secs),
             }
         }
-        Cmd::AudioStream(stream) => switch_audio_stream(st, tx, clock, stream),
+        Cmd::AudioStream(stream) => switch_audio_stream(st, events, clock, stream),
         Cmd::Volume(gain) => {
             if let Some(s) = st.session.as_ref() {
                 s.ring.set_volume(gain);
@@ -690,7 +733,7 @@ fn handle_command(cmd: Cmd, st: &mut EngineState, tx: &Sender<Event>, clock: &Ar
 /// Reopens the current container's audio on `stream`, at the position playing now. The video pipeline
 /// is not touched (it follows the clock), so the picture does not stall; a stream that will not open
 /// leaves the current one playing.
-fn switch_audio_stream(st: &mut EngineState, tx: &Sender<Event>, clock: &Arc<Clock>, stream: usize) {
+fn switch_audio_stream(st: &mut EngineState, events: &Events, clock: &Arc<Clock>, stream: usize) {
     let Some(session) = st.session.as_ref() else { return };
     let rate = session.rate;
     let Some(track) = st.track.as_mut() else { return };
@@ -704,7 +747,7 @@ fn switch_audio_stream(st: &mut EngineState, tx: &Sender<Event>, clock: &Arc<Clo
         Ok(Ok(source)) => source,
         Ok(Err(e)) => {
             say!("engine: faixa de áudio {stream}: {e}");
-            let _ = tx.send(Event::Error(e));
+            events.send(Event::Error(e));
             return;
         }
         Err(_) => {
@@ -718,18 +761,18 @@ fn switch_audio_stream(st: &mut EngineState, tx: &Sender<Event>, clock: &Arc<Clo
     st.pending.reset();
     session.ring.flush(secs_to_frames(outcome.position, rate));
     say!("engine: faixa de áudio {}/{} em {:.3}s", stream + 1, track.audio_tracks.len(), outcome.position);
-    let _ = tx.send(Event::AudioTracks { path: track.path.clone(), tracks: track.audio_tracks.clone(), active: stream });
+    events.send(Event::AudioTracks { path: track.path.clone(), tracks: track.audio_tracks.clone(), active: stream });
 }
 
 /// The track is over: it played to its end or, with `why`, it can't go on. The UI goes to the next one.
-fn end_track(st: &mut EngineState, clock: &Clock, tx: &Sender<Event>, why: Option<EngineError>) {
+fn end_track(st: &mut EngineState, clock: &Clock, events: &Events, why: Option<EngineError>) {
     stop_track(st, clock);
     let over = if why.is_some() { Event::TrackFailed } else { Event::TrackEnded };
     if let Some(e) = why {
-        let _ = tx.send(Event::Error(e));
+        events.send(Event::Error(e));
     }
-    let _ = tx.send(Event::State(st.transport));
-    let _ = tx.send(over);
+    events.send(Event::State(st.transport));
+    events.send(over);
 }
 
 /// Abre o arquivo pelo melhor backend: container de vídeo pelo hub do FilmCraft
@@ -831,6 +874,11 @@ mod tests {
         }
     }
 
+    fn events() -> (Events, Receiver<Sent>) {
+        let (tx, rx) = channel();
+        (Events { tx, of: None }, rx)
+    }
+
     fn state_with_fake_track() -> EngineState {
         EngineState {
             session: None,
@@ -853,18 +901,18 @@ mod tests {
     /// posição restaurada.
     #[test]
     fn seek_recusado_vira_aviso_e_nao_fim_de_faixa() {
-        let (tx, rx) = channel();
+        let (events, rx) = events();
         let clock = Arc::new(Clock::default());
         let metrics = Arc::new(Metrics::new());
         let mut st = state_with_fake_track();
 
-        handle_command(Cmd::Seek(1.0e12), &mut st, &tx, &clock, &metrics);
-        drop(tx);
+        handle_command(Cmd::Seek(1.0e12), &mut st, &events, &clock, &metrics);
+        drop(events);
 
-        let events: Vec<Event> = rx.try_iter().collect();
-        let warned = events.iter().any(|ev| matches!(ev, Event::SeekFailed { position } if (*position - 3.0).abs() < 1e-9));
-        let ended = events.iter().any(|ev| matches!(ev, Event::TrackEnded));
-        let failed = events.iter().any(|ev| matches!(ev, Event::Error(_)));
+        let said: Vec<Event> = rx.try_iter().map(|sent| sent.event).collect();
+        let warned = said.iter().any(|ev| matches!(ev, Event::SeekFailed { position } if (*position - 3.0).abs() < 1e-9));
+        let ended = said.iter().any(|ev| matches!(ev, Event::TrackEnded));
+        let failed = said.iter().any(|ev| matches!(ev, Event::Error(_)));
         assert!(warned, "seek recusado não gerou SeekFailed");
         assert!(!ended, "seek recusado gerou TrackEnded (pula a playlist)");
         assert!(!failed, "seek recusado virou erro fatal");
@@ -876,22 +924,72 @@ mod tests {
     fn a_track_that_failed_has_not_ended() {
         let clock = Arc::new(Clock::default());
         for (why, failed) in [(Some(EngineError::Decode("the disk is gone".into())), true), (None, false)] {
-            let (tx, rx) = channel();
+            let (events, rx) = events();
             let mut st = state_with_fake_track();
-            end_track(&mut st, &clock, &tx, why);
-            drop(tx);
-            let said: Vec<Event> = rx.try_iter().collect();
+            end_track(&mut st, &clock, &events, why);
+            drop(events);
+            let said: Vec<Event> = rx.try_iter().map(|sent| sent.event).collect();
             assert!(st.track.is_none());
             assert_eq!(matches!(said.first(), Some(Event::Error(_))), failed, "{said:?}");
             assert_eq!(matches!(said.last(), Some(Event::TrackFailed)), failed, "{said:?}");
             assert_eq!(matches!(said.last(), Some(Event::TrackEnded)), !failed, "{said:?}");
             assert!(said.iter().any(|event| matches!(event, Event::State(Transport::Stopped))), "{said:?}");
         }
-        let (tx, rx) = channel();
-        let play = Cmd::Play { path: crate::scratch::folder("no-file").join("gone.mp3").display().to_string(), start_at: 0.0, audio_language: String::new() };
-        handle_command(play, &mut state_with_fake_track(), &tx, &clock, &Arc::new(Metrics::new()));
-        drop(tx);
-        let said: Vec<Event> = rx.try_iter().collect();
+        let (events, rx) = events();
+        let play = Cmd::Play {
+            path: crate::scratch::folder("no-file").join("gone.mp3").display().to_string(),
+            start_at: 0.0,
+            audio_language: String::new(),
+        };
+        handle_command(play, &mut state_with_fake_track(), &events, &clock, &Arc::new(Metrics::new()));
+        drop(events);
+        let said: Vec<Event> = rx.try_iter().map(|sent| sent.event).collect();
         assert!(matches!(said[..], [Event::Error(_), Event::State(Transport::Stopped), Event::TrackFailed]), "{said:?}");
+    }
+
+    /// The next file is chosen before the engine is done with the first: of the first, nothing is heard, and the sound
+    /// output, which is of neither, still is.
+    #[test]
+    fn what_is_said_of_the_previous_file_is_left_out() {
+        let (mut engine, says) = PlayerEngine::scripted();
+        engine.play("a.mkv", 0.0, "");
+        engine.play("b.mkv", 40.0, "");
+        says(1, Event::DurationKnown(100.0));
+        says(1, Event::State(Transport::Playing));
+        says(1, Event::PositionHint { position: 99.0, duration: 100.0 });
+        says(1, Event::SeekFailed { position: 9.0 });
+        says(1, Event::Error(EngineError::Open("a.mkv".into())));
+        says(1, Event::TrackFailed);
+        says(1, Event::TrackEnded);
+        assert!(engine.poll().is_empty());
+        assert_eq!((engine.position, engine.duration, engine.transport), (40.0, 0.0, Transport::Stopped));
+        says(2, Event::DurationKnown(200.0));
+        assert!(matches!(engine.poll()[..], [Event::DurationKnown(200.0)]));
+        engine.stop();
+        says(2, Event::State(Transport::Playing));
+        says(3, Event::State(Transport::Stopped));
+        assert!(matches!(engine.poll()[..], [Event::State(Transport::Stopped)]));
+        let output = Events { tx: channel().0, of: Some(1) }.of_no_file();
+        assert!(output.of.is_none());
+    }
+
+    /// The same with the real thread: two files that don't open, one after the other.
+    #[test]
+    fn the_thread_says_which_file_it_speaks_of() {
+        let mut engine = PlayerEngine::new(Arc::new(Metrics::new()));
+        let folder = crate::scratch::folder("two-files");
+        for name in ["a.mp3", "b.mp3"] {
+            engine.play(&folder.join(name).display().to_string(), 0.0, "");
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut said = Vec::new();
+        while !said.iter().any(|event| matches!(event, Event::TrackFailed)) {
+            assert!(Instant::now() < deadline, "{said:?}");
+            std::thread::sleep(Duration::from_millis(5));
+            said.extend(engine.poll());
+        }
+        // The first is the output's: a test has none.
+        let of_files: Vec<&Event> = said.iter().filter(|event| !matches!(event, Event::Error(EngineError::NoDevice(_)))).collect();
+        assert!(matches!(of_files[..], [Event::Error(_), Event::State(Transport::Stopped), Event::TrackFailed]), "{said:?}");
     }
 }
