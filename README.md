@@ -85,8 +85,11 @@ the first.
 
 ## Download
 
-Windows 10/11 (x64): `.msi` installer or portable `.zip`. Linux (x86_64): `.AppImage` or `.tar.gz`.
-All in [Releases](https://github.com/Styx-Studios/Local-Player/releases/latest). macOS is not published.
+Windows: `.msi` installer or portable `.zip`. It needs Windows 10 version 1709 or later, 64-bit. Without a graphics
+card that DirectX 12 or OpenGL 3.3 can use, the window and the video are drawn by the CPU, which is slow for large
+videos; when nothing can draw the window, a message says what was tried and where the details are (`graphics.log`, in
+the settings folder `%APPDATA%\local-player-rs`).
+Linux (x86_64): `.AppImage` or `.tar.gz`. All in [Releases](https://github.com/Styx-Studios/Local-Player/releases/latest). macOS is not published.
 
 Each release has a `SHA256SUMS.txt` with the SHA-256 of every file. To check a download, compare
 its hash with the file's line there (`sha256sum <file>` on Linux, `Get-FileHash <file>` in
@@ -95,8 +98,10 @@ PowerShell). The in-app updater makes the same check and refuses a file that doe
 ## Network and privacy
 
 - The player never sends anything about what you watch.
-- On start it asks GitHub if a newer version exists, and downloads it only if you accept.
-  "Check for updates at startup" in Settings turns that off; the manual check stays.
+- On start it asks GitHub if a newer version exists, and downloads it only if you accept. Installing one closes the
+  player, so it is refused while a file dialog is open, a folder is being added or an agent waits for a reply; a video
+  that is playing does not hold it, since its position is saved.
+  "Check for updates at startup" in Settings turns that check off; the manual check stays.
 - No account, analytics or crash reporting. The diagnostic logs below stay in your user folder.
 
 Security notes, all checkable in this repository:
@@ -145,13 +150,16 @@ UI (egui)
 
 Every run writes a session log (the last 10 are kept) to `%APPDATA%\local-player-rs\logs\` on Windows
 or `~/.local/share/local-player-rs/logs/` on Linux: one line per file played and one per anomaly
-(stalls, dropped frames, slow uploads, high memory). Press `D` for a live overlay with decode and
+(stalls, dropped frames, slow uploads, high memory, a position that could not be saved). Press `D` for a live overlay with decode and
 display rates, drops, delay and memory. From the command line:
 
 ```sh
 local-player-rs --probe film.mkv                 # container, codecs, size, frame rate, bitrate
 local-player-rs --bench film.mkv --seconds 120   # decode speed without audio, GPU or UI
+local-player-rs -- -film.mkv                     # after -- everything is a file, whatever its name
 ```
+
+An option it does not know is an error (exit code 2), and no window opens.
 
 Optional environment variables (the defaults are the recommended values):
 

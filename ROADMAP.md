@@ -38,6 +38,12 @@ decisions that govern the app.
   advisory stays ignored in `deny.toml`, with the reason there: `RUSTSEC-2026-0387` in `crypto-bigint 0.5`,
   which the fork's ECDSA curves (`p256`/`p384` 0.13) still pull in. It goes away when the fork moves those
   to the next RustCrypto generation.
+- **Two windows, one playlist** — positions, volume and settings of two open windows merge; the list of files does
+  not: of two windows that change it, the last one's stays.
+- **Files with names that are not valid text** — the window opens and says it left them out; the playlist keeps names
+  as text.
+- **Video on OpenGL** — the window opens on OpenGL when DirectX 12 has no usable graphics card. The video on the CPU
+  (WARP) is compared with the reference arithmetic by a test; on a real OpenGL driver it is not verified yet.
 - **Control channel token file** — the token the app generates for `--control` is written to a file it
   removes when it closes; when the app is killed or crashes, the file stays until the next run on the same
   port replaces it. A token that cannot be set up stops `--control` with a message on stderr, which the
