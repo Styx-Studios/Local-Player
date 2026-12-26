@@ -21,11 +21,11 @@
 
 use std::ffi::OsString;
 use std::io::{BufReader, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
-use craft_mcp::control_auth::{AcceptLoop, AuthLimits, ChannelName, Gate, GateEvent, ServerToken, Token};
+use craft_mcp::control_auth::{AcceptLoop, AuthLimits, ChannelName, ControlStream, Gate, GateEvent, ServerToken, Token};
 use craft_mcp::jsonrpc::{read_line_capped, write_line};
 use serde_json::{Value, json};
 
@@ -168,7 +168,7 @@ fn reporter() -> impl Fn(GateEvent) + Send + Sync + 'static {
 /// Answer one authenticated client: one request per line, one reply per line, until it hangs up
 /// or stays idle past the gate's idle timeout (600 s; the read fails and the connection closes
 /// without a word). `reader` may already hold a request sent in the same write as the token.
-fn serve_client(gate: &Gate, mut reader: BufReader<TcpStream>, mut writer: TcpStream, tx: &Sender<Request>) {
+fn serve_client(gate: &Gate, mut reader: BufReader<ControlStream>, mut writer: ControlStream, tx: &Sender<Request>) {
     let mut line = Vec::new();
     loop {
         line.clear();

@@ -4,6 +4,7 @@
 //! waits for the 10 s handshake timeout.
 
 use std::io::{BufRead, Read};
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
