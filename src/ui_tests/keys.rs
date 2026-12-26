@@ -146,6 +146,86 @@ fn esc_closes_the_card_and_not_the_full_screen() {
     assert!(!harness.state().fullscreen);
 }
 
+/// One event of a key, with no release after a press. egui itself marks the repeats.
+fn key(harness: &mut Harness<'_, PlayerApp>, key: Key, pressed: bool) {
+    harness.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+    harness.run_steps(1);
+}
+
+/// `Esc` held for a moment too long closes what is in front, and only it.
+#[test]
+fn esc_held_down_closes_one_thing() {
+    for what in ["the update card", "the settings", "the palette"] {
+        let mut harness = player("esc-held");
+        harness.state_mut().fullscreen = true;
+        match what {
+            "the update card" => offer(&mut harness),
+            "the settings" => harness.state_mut().settings_open = true,
+            _ => press(&mut harness, Key::K, Modifiers::COMMAND),
+        }
+        harness.run_steps(2);
+        for _ in 0..8 {
+            key(&mut harness, Key::Escape, true);
+        }
+        let app = harness.state();
+        assert!(!app.updater.prompt_open() && !app.settings_open && !app.palette.is_open(), "{what} is still there");
+        assert!(app.fullscreen, "Esc held over {what} left the full screen too");
+        key(&mut harness, Key::Escape, false);
+        key(&mut harness, Key::Escape, true);
+        assert!(!harness.state().fullscreen, "Esc pressed again does nothing after {what}");
+    }
+}
+
+/// Held down, a key that turns something on would turn it off again at once; the ones that go a step at a time go on.
+#[test]
+fn only_the_keys_that_step_repeat() {
+    for (held, _) in SHORTCUTS.into_iter().filter(|(_, modifiers)| modifiers.is_none()) {
+        let mut harness = player("held");
+        // What acts only once is undone, so that a second time would show.
+        let undo = |harness: &mut Harness<'_, PlayerApp>| {
+            let app = harness.state_mut();
+            (app.opened, app.audio_requested) = (true, None);
+            app.fullscreen |= held == Key::Escape;
+            seen(harness)
+        };
+        let before = undo(&mut harness);
+        key(&mut harness, held, true);
+        assert_ne!(seen(&harness), before, "{held:?} did nothing");
+        let once = undo(&mut harness);
+        key(&mut harness, held, true);
+        let steps = [Key::ArrowLeft, Key::ArrowRight, Key::Z, Key::X].contains(&held);
+        assert_eq!(seen(&harness) != once, steps, "{held:?} held down");
+        key(&mut harness, held, false);
+        let before = undo(&mut harness);
+        key(&mut harness, held, true);
+        assert_ne!(seen(&harness), before, "{held:?} pressed again did nothing");
+    }
+}
+
+/// A key that went down with something in front, or before it came up, moves nothing once it is gone.
+#[test]
+fn a_key_held_since_a_modal_does_not_step() {
+    for held in [Key::ArrowLeft, Key::ArrowRight, Key::Z, Key::X] {
+        for before_it in [false, true] {
+            let mut harness = player("held-modal");
+            if before_it {
+                key(&mut harness, held, true);
+            }
+            harness.state_mut().settings_open = true;
+            harness.run_steps(2);
+            key(&mut harness, held, true);
+            harness.state_mut().settings_open = false;
+            harness.run_steps(2);
+            let still = seen(&harness);
+            key(&mut harness, held, true);
+            assert_eq!(seen(&harness), still, "{held:?} (down before: {before_it})");
+            key(&mut harness, held, false);
+            key(&mut harness, held, true);
+            assert_ne!(seen(&harness), still, "{held:?} pressed again did nothing");
+        }
+    }
+}
+
 /// A card that comes up over the open palette has the keyboard: `Esc` closes the card and leaves the palette.
 #[test]
 fn the_card_takes_the_keys_from_the_palette() {

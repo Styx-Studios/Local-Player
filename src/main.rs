@@ -48,7 +48,7 @@ mod scratch;
 #[cfg(test)]
 mod ui_tests;
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -245,6 +245,9 @@ fn opening(opengl: OpenGlProbe, prefs: &Prefs, settings: &std::path::Path, autom
         .failure_text(FailureText::default().translated(|source| i18n::tr_text(source).to_owned()))
 }
 
+/// The keys that go a step at a time, and go on while they are held. Any other would undo what it just did.
+const KEYS_THAT_REPEAT: [egui::Key; 4] = [egui::Key::ArrowLeft, egui::Key::ArrowRight, egui::Key::Z, egui::Key::X];
+
 /// How long a folder being read holds an update: one that never ends (a disk of the network that is gone) must not hold
 /// it for ever.
 const LISTING_LIMIT: Duration = Duration::from_secs(2 * 60);
@@ -352,6 +355,8 @@ struct PlayerApp {
     /// The engine opened the current file: `position` is a place in it. Until then it is only where it was asked to
     /// start, and is not to be remembered.
     opened: bool,
+    /// The keys that went down while the player had the keyboard, and are still down.
+    keys_held: HashSet<egui::Key>,
     /// The last save failed, and the log already has why.
     save_failed: bool,
     /// Pipeline de vídeo da faixa atual (thread de decode fora da UI).
@@ -499,6 +504,7 @@ impl PlayerApp {
             error_streak: 0,
             last_resume_save: Instant::now(),
             opened: false,
+            keys_held: HashSet::new(),
             save_failed: false,
             video: None,
             video_gpu: render_state.and_then(video::gpu::VideoGpu::new),
@@ -1110,67 +1116,56 @@ impl PlayerApp {
             self.palette.toggle();
         }
         if modal || self.palette.is_open() || ctx.egui_wants_keyboard_input() {
+            // A key that is down now went to whoever has the keyboard: when that closes, its repeats are not ours.
+            self.keys_held.clear();
             return;
         }
-        let (f, r, space, m, left, right, esc, shift, s, c, z, x, d, a) = ctx.input(|i| {
-            (
-                i.key_pressed(egui::Key::F),
-                i.key_pressed(egui::Key::R),
-                i.key_pressed(egui::Key::Space),
-                i.key_pressed(egui::Key::M),
-                i.key_pressed(egui::Key::ArrowLeft),
-                i.key_pressed(egui::Key::ArrowRight),
-                i.key_pressed(egui::Key::Escape),
-                i.modifiers.shift,
-                i.key_pressed(egui::Key::S),
-                i.key_pressed(egui::Key::C),
-                i.key_pressed(egui::Key::Z),
-                i.key_pressed(egui::Key::X),
-                i.key_pressed(egui::Key::D),
-                i.key_pressed(egui::Key::A),
-            )
+        let shift = ctx.input(|i| i.modifiers.shift);
+        for key in self.keys_pressed(ctx) {
+            match key {
+                egui::Key::F => self.toggle_fullscreen(ctx),
+                egui::Key::Escape if self.fullscreen => self.set_fullscreen(ctx, false),
+                egui::Key::D => {
+                    // Overlay de diagnóstico (tecla D), só com vídeo.
+                    self.show_stats = !self.show_stats;
+                    ctx.request_repaint();
+                }
+                egui::Key::R => self.rotate(ctx, if shift { -1 } else { 1 }),
+                egui::Key::Space if self.idx.is_some() => self.toggle_play(),
+                egui::Key::M => self.toggle_mute(),
+                egui::Key::S => self.toggle_subtitles(),
+                egui::Key::C => self.cycle_subtitle_track(),
+                egui::Key::A => self.cycle_audio_track(),
+                egui::Key::Z => self.adjust_subtitle_delay(-0.5),
+                egui::Key::X => self.adjust_subtitle_delay(0.5),
+                egui::Key::ArrowLeft => self.seek_relative(-5.0),
+                egui::Key::ArrowRight => self.seek_relative(5.0),
+                _ => {}
+            }
+        }
+    }
+
+    /// The keys that act in this pass, each once. The repeats of a key held down count only for [`KEYS_THAT_REPEAT`],
+    /// and only if the player had the keyboard when it went down.
+    fn keys_pressed(&mut self, ctx: &egui::Context) -> Vec<egui::Key> {
+        let mut acting = Vec::new();
+        ctx.input(|i| {
+            for event in &i.events {
+                let egui::Event::Key { key, pressed, repeat, .. } = event else { continue };
+                if !pressed {
+                    self.keys_held.remove(key);
+                    continue;
+                }
+                if !repeat {
+                    self.keys_held.insert(*key);
+                }
+                let ours = !repeat || KEYS_THAT_REPEAT.contains(key) && self.keys_held.contains(key);
+                if ours && !acting.contains(key) {
+                    acting.push(*key);
+                }
+            }
         });
-        if f {
-            self.toggle_fullscreen(ctx);
-        }
-        if esc && self.fullscreen {
-            self.set_fullscreen(ctx, false);
-        }
-        if d {
-            // Overlay de diagnóstico (tecla D), só com vídeo.
-            self.show_stats = !self.show_stats;
-            ctx.request_repaint();
-        }
-        if r {
-            self.rotate(ctx, if shift { -1 } else { 1 });
-        }
-        if space && self.idx.is_some() {
-            self.toggle_play();
-        }
-        if m {
-            self.toggle_mute();
-        }
-        if s {
-            self.toggle_subtitles();
-        }
-        if c {
-            self.cycle_subtitle_track();
-        }
-        if a {
-            self.cycle_audio_track();
-        }
-        if z {
-            self.adjust_subtitle_delay(-0.5);
-        }
-        if x {
-            self.adjust_subtitle_delay(0.5);
-        }
-        if left {
-            self.seek_relative(-5.0);
-        }
-        if right {
-            self.seek_relative(5.0);
-        }
+        acting
     }
 
     /// Liga/desliga a legenda (tecla S e botão CC). Sem legenda carregada não
