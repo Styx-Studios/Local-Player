@@ -20,10 +20,12 @@
 //! queue them, so the commands run with the app's state and the window stays responsive.
 
 use std::ffi::OsString;
-use std::io::{BufReader, Write};
+use std::io::BufReader;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use craft_mcp::control_auth::{AcceptLoop, AuthLimits, ChannelName, ControlStream, Gate, GateEvent, ServerToken, Token};
 use craft_mcp::jsonrpc::{read_line_capped, write_line};
@@ -52,20 +54,56 @@ pub struct Request {
     pub reply: Sender<Result<Value, String>>,
 }
 
+/// How long an update waits for one reply: a client that stopped reading must not hold it for ever.
+const REPLY_LIMIT: Duration = Duration::from_secs(10);
+
+/// The requests that arrived and whose reply is not written yet, by when they came.
+#[derive(Clone, Default)]
+struct Answering(Arc<Mutex<Vec<Instant>>>);
+
+/// One of them, until dropped.
+struct Answer {
+    all: Answering,
+    since: Instant,
+}
+
+impl Answering {
+    fn begin(&self) -> Answer {
+        let since = Instant::now();
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).push(since);
+        Answer { all: self.clone(), since }
+    }
+
+    fn is_any(&self, limit: Duration) -> bool {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|since| since.elapsed() < limit)
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        let mut all = self.all.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = all.iter().position(|since| *since == self.since) {
+            all.swap_remove(at);
+        }
+    }
+}
+
 /// The listening control channel of a running app.
 ///
 /// It owns the run's [`ServerToken`] and the gate's [`AcceptLoop`]. The app keeps the `Control` in
-/// its state (`PlayerApp::control`), which the main thread drops when the window closes: the loop
-/// stops, the port closes and the token file is removed. Nothing removes the file when the process
+/// its state (`PlayerApp::control`), which the main thread drops when the window closes: the token
+/// file is removed, the loop stops and the port closes. Nothing removes the file when the process
 /// is killed, when the session ends under it, or on a panic that does not unwind to the app's state:
 /// the file then stays until the next run on the same port replaces it. The app has no
 /// `std::process::exit` after the channel opens; one added later must drop the `Control` first.
 pub struct Control {
     port: u16,
     requests: Receiver<Request>,
-    // Field order is drop order: the loop stops before the token file goes.
-    _accepting: AcceptLoop,
+    answering: Answering,
+    // Field order is drop order: the token file goes while the port is still this app's. With the port
+    // closed first, another run could take it and write its own file, for this one to remove.
     token: ServerToken,
+    _accepting: AcceptLoop,
 }
 
 impl Control {
@@ -95,15 +133,17 @@ impl Control {
             // A file an earlier run left, which a client may still read; never a token. Not
             // `eprintln!`: it panics when the write fails, and with the token file written a panic
             // that does not unwind would leave it behind.
-            let _ = writeln!(std::io::stderr(), "local-player-rs: {stale}");
+            say!("local-player-rs: {stale}");
         }
         let gate = Gate::with_limits(token.token().clone(), limits).on_event(reporter());
         let refusing = gate.clone();
         let (tx, requests) = channel();
+        let answering = Answering::default();
+        let begun = answering.clone();
         let accepting = gate
-            .spawn(listener, move |reader, writer| serve_client(&refusing, reader, writer, &tx))
+            .spawn(listener, move |reader, writer| serve_client(&refusing, reader, writer, &tx, &begun))
             .map_err(|e| format!("cannot start the control listener: {e}"))?;
-        Ok(Self { port, requests, _accepting: accepting, token })
+        Ok(Self { port, requests, answering, token, _accepting: accepting })
     }
 
     /// The file the generated token was written to; `None` for a token the user chose.
@@ -114,6 +154,12 @@ impl Control {
     /// The port the channel listens on.
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Whether a client still waits for a reply, or for the end of one: closing the app now would
+    /// cut it.
+    pub fn is_answering(&self) -> bool {
+        self.answering.is_any(REPLY_LIMIT)
     }
 
     /// Answer the requests that arrived, in order, and return how many ran.
@@ -147,7 +193,7 @@ fn reporter() -> impl Fn(GateEvent) + Send + Sync + 'static {
     let logging = std::thread::Builder::new().name("control-log".into()).spawn(move || {
         for line in reports {
             // A failed write is dropped: a panic here would end the logging for a full pipe.
-            let _ = writeln!(std::io::stderr(), "local-player-rs: control: {line}");
+            say!("local-player-rs: control: {line}");
         }
     });
     // No thread: the receiver is gone and every `try_send` fails, which is the "nothing logged".
@@ -168,7 +214,7 @@ fn reporter() -> impl Fn(GateEvent) + Send + Sync + 'static {
 /// Answer one authenticated client: one request per line, one reply per line, until it hangs up
 /// or stays idle past the gate's idle timeout (600 s; the read fails and the connection closes
 /// without a word). `reader` may already hold a request sent in the same write as the token.
-fn serve_client(gate: &Gate, mut reader: BufReader<ControlStream>, mut writer: ControlStream, tx: &Sender<Request>) {
+fn serve_client(gate: &Gate, mut reader: BufReader<ControlStream>, mut writer: ControlStream, tx: &Sender<Request>, answering: &Answering) {
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -187,6 +233,8 @@ fn serve_client(gate: &Gate, mut reader: BufReader<ControlStream>, mut writer: C
                 return;
             }
         };
+        // Until the reply is written, at the end of this turn.
+        let _answer = answering.begin();
         let (reply_tx, reply_rx) = channel();
         let queued = Request { method: request.method, params: request.params, reply: reply_tx };
         if tx.send(queued).is_err() {

@@ -24,6 +24,7 @@ macro_rules! say {
 mod automation;
 mod cli;
 mod engine;
+mod files;
 mod i18n;
 mod icons;
 mod live;
@@ -34,6 +35,7 @@ mod queue;
 mod resume;
 mod session_log;
 mod shell;
+mod store;
 mod subtitle;
 mod system;
 mod theme;
@@ -53,9 +55,12 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use craft_platform::graphics::{FailureText, Launch, OpenGlProbe};
+use craft_update::updater::{Action, Updater};
 use eframe::egui;
+use files::Care;
 use i18n::{tr, tr_fmt};
 use prefs::Prefs;
+use store::Store;
 
 const APP_ID: &str = "local-player-rs";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -185,7 +190,7 @@ fn main() -> ExitCode {
     let metrics = Arc::new(metrics::Metrics::recording(system::stats_file()));
 
     let folder = system::settings_folder();
-    let prefs = Prefs::load_from(&folder.join("config.json"));
+    let store = Store::open(folder.join("config.json"));
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP.name)
@@ -197,8 +202,8 @@ fn main() -> ExitCode {
         viewport = viewport.with_icon(icon);
     }
     let options = with_16_bit_textures(eframe::NativeOptions { viewport, ..Default::default() });
-    let launch_window = opening(opengl, &prefs, &folder, control.is_some());
-    launch_window.run_to_exit_code(options, creator(Start { folder, prefs, args: files, metrics, control, roots }))
+    let launch_window = opening(opengl, store.saved(), &folder, control.is_some());
+    launch_window.run_to_exit_code(options, creator(Start { folder, store, args: files, metrics, control, roots }))
 }
 
 /// Says why no window opens, for the exit code `code`.
@@ -240,11 +245,22 @@ fn opening(opengl: OpenGlProbe, prefs: &Prefs, settings: &std::path::Path, autom
         .failure_text(FailureText::default().translated(|source| i18n::tr_text(source).to_owned()))
 }
 
+/// How long a folder being read holds an update: one that never ends (a disk of the network that is gone) must not hold
+/// it for ever.
+const LISTING_LIMIT: Duration = Duration::from_secs(2 * 60);
+
+/// A folder being read for the playlist.
+struct Listing {
+    files: Receiver<Result<Vec<String>, String>>,
+    since: Instant,
+}
+
 /// What the app starts with.
 struct Start {
     /// The settings folder: everything the app keeps is in it (`resume.rs`, `prefs.rs`).
     folder: std::path::PathBuf,
-    prefs: Prefs,
+    /// `config.json` in it.
+    store: prefs::Store,
     /// The files of the command line ("Open with").
     args: Vec<OsString>,
     metrics: Arc<metrics::Metrics>,
@@ -258,7 +274,7 @@ fn creator(start: Start) -> eframe::AppCreator<'static> {
     Box::new(move |cc| {
         // O carregador de SVG dos ícones da suíte (craft-icons).
         egui_extras::install_image_loaders(&cc.egui_ctx);
-        theme::apply(&cc.egui_ctx, start.prefs.mode());
+        theme::apply(&cc.egui_ctx, start.store.saved().mode());
         // Linux: a escolha clara/escura do desktop, que o winit não informa.
         craft_desktop_theme::follow(&cc.egui_ctx);
         let mut app = PlayerApp::new(start, cc.wgpu_render_state.as_ref());
@@ -291,25 +307,30 @@ enum SubtitleSource {
 
 struct PlayerApp {
     prefs: Prefs,
+    /// Onde idioma, tema e a verificação ao abrir são gravados (`config.json`).
+    store: prefs::Store,
     playlist: resume::Playlist,
+    /// Where the playlist is saved, and its panel's height (`playlist.json`).
+    playlist_store: Store<resume::Playlist>,
     /// Arquivo selecionado na playlist.
     idx: Option<usize>,
     /// Nome do arquivo atual (display).
     now: String,
     status: String,
-    /// Listagem de "+ pasta" rodando fora da UI thread (read_dir em pasta
+    /// Listagens de "+ pasta" rodando fora da UI thread (read_dir em pasta
     /// de rede/nuvem trava a janela — mesma lentidão do Explorer).
-    dir_rx: Option<Receiver<Result<Vec<String>, String>>>,
+    listings: Vec<Listing>,
     /// Motor de áudio (thread própria; a UI só manda comandos e drena eventos).
     engine: engine::PlayerEngine,
     /// Seletor nativo (async: resposta chega num frame posterior).
     pickers: pickers::Pickers,
     /// Verificação e instalação de atualização (craft_update): check no
     /// arranque/pedido, prompt egui próprio e self-update em thread própria.
-    updater: craft_update::updater::Updater,
-    /// "Retome de onde parou" (posição por arquivo).
-    resume: resume::Resume,
+    updater: Updater,
+    /// "Retome de onde parou" (posição por arquivo, `resume.json`).
+    resume: resume::Positions,
     /// Volume do slider (0..100) e mute — persistidos em `player.json`.
+    player_store: Store<resume::Prefs>,
     volume: f64,
     muted: bool,
     /// Espelho do estado do motor (eventos): botão play/pause e barra de seek.
@@ -328,6 +349,11 @@ struct PlayerApp {
     error_streak: usize,
     /// Throttle do resume.json (grava a cada 5 s de playback, não a cada frame).
     last_resume_save: Instant,
+    /// The engine opened the current file: `position` is a place in it. Until then it is 0, or still the previous
+    /// file's, and is not to be remembered as this one's.
+    opened: bool,
+    /// The last save failed, and the log already has why.
+    save_failed: bool,
     /// Pipeline de vídeo da faixa atual (thread de decode fora da UI).
     video: Option<engine::VideoPipeline>,
     /// Render wgpu do vídeo (YUV→RGB); `None` se o eframe não roda em wgpu.
@@ -396,10 +422,6 @@ struct PlayerApp {
     settings_open: bool,
     /// Paleta de comandos da suíte (lupa e Ctrl+K).
     palette: craft_palette::Palette,
-    /// Onde o config.json é gravado (os testes apontam para uma pasta temporária).
-    config_file: std::path::PathBuf,
-    /// A pasta de configuração: playlist, posições e volume moram nela (`resume.rs`).
-    folder: std::path::PathBuf,
     /// "Sair" da paleta: o quadro responde com `ViewportCommand::Close`.
     quit: bool,
     /// A falha do último check de atualização já entrou no log da sessão (com as Configurações abertas o
@@ -414,10 +436,11 @@ struct PlayerApp {
 impl PlayerApp {
     /// Quem tem as pastas é `folder` e o `system.rs`: nada aqui alcança o sistema por conta própria.
     fn new(start: Start, render_state: Option<&eframe::egui_wgpu::RenderState>) -> Self {
-        let Start { folder, prefs, args, metrics, control, roots } = start;
+        let Start { folder, store, args, metrics, control, roots } = start;
         // "Abrir com": adiciona os arquivos de args na playlist e seleciona o
         // primeiro.
-        let mut playlist = resume::load_playlist(&folder);
+        let playlist_store = resume::playlist(&folder);
+        let mut playlist = playlist_store.saved().clone();
         let mut first_arg: Option<String> = None;
         let mut left_out = false;
         for a in &args {
@@ -437,34 +460,35 @@ impl PlayerApp {
             }
         }
         let idx = first_arg.and_then(|f| playlist.files.iter().position(|x| *x == f));
-        if idx.is_some() {
-            resume::save_playlist(&folder, &playlist);
-        }
 
         // Volume/mute persistem entre sessões e valem já no primeiro play.
-        let saved = resume::load_prefs(&folder);
-        let volume = saved.volume.clamp(0.0, 100.0);
+        let player_store = resume::prefs(&folder);
+        let saved = player_store.saved().clone();
+        let volume = saved.volume;
         let mut engine = system::engine(metrics.clone());
         engine.set_volume((volume / 100.0) as f32);
         engine.set_muted(saved.muted);
 
         let mut app = Self {
-            prefs,
+            prefs: store.saved().clone(),
+            store,
             playlist,
+            playlist_store,
             idx: None,
             now: String::new(),
             status: String::new(),
-            dir_rx: None,
+            listings: Vec::new(),
             pickers: pickers::Pickers::default(),
             engine,
             updater: system::updater(),
-            resume: resume::load(&folder),
+            resume: resume::Positions::open(&folder),
+            player_store,
             volume,
             muted: saved.muted,
             audio_tracks: Vec::new(),
             audio_idx: 0,
             audio_requested: None,
-            audio_language: saved.audio_language.clone(),
+            audio_language: saved.audio_language,
             transport: engine::Transport::Stopped,
             position: 0.0,
             duration: 0.0,
@@ -474,6 +498,8 @@ impl PlayerApp {
             status_warn: false,
             error_streak: 0,
             last_resume_save: Instant::now(),
+            opened: false,
+            save_failed: false,
             video: None,
             video_gpu: render_state.and_then(video::gpu::VideoGpu::new),
             video_frames: VecDeque::new(),
@@ -499,8 +525,6 @@ impl PlayerApp {
             fit_target: None,
             settings_open: false,
             palette: craft_palette::Palette::default(),
-            config_file: folder.join("config.json"),
-            folder,
             quit: false,
             update_failure_logged: false,
             control,
@@ -510,6 +534,7 @@ impl PlayerApp {
         // Fica pendente no log e sai com a primeira linha da sessão.
         app.session.tls(&craft_update::tls::status_line());
         if let Some(i) = idx {
+            app.save_playlist();
             app.select(i);
         }
         if left_out {
@@ -529,7 +554,7 @@ impl PlayerApp {
             return;
         };
         self.remember_current();
-        let saved = resume::position_of(&self.resume, &path);
+        let saved = self.resume.of(&path);
         let start = open_position(false, saved, self.duration);
         self.resume_at = saved;
         self.idx = Some(i);
@@ -538,24 +563,156 @@ impl PlayerApp {
         self.status_warn = false;
         self.position = start;
         self.duration = 0.0;
+        self.opened = false;
         self.scrubbing = false;
         self.drop_video();
         self.last_video_pts = start;
         self.engine.play(&path, start, &self.audio_language);
     }
 
-    /// Lembra a posição da faixa atual (memória; persistir é com `resume::save`).
+    /// Lembra a posição da faixa atual (memória; persistir é com `save_positions`).
+    ///
+    /// Só enquanto ela toca ou está pausada: depois do Stop, e antes de o motor
+    /// abrir o arquivo, `position` não é um ponto dele e apagaria o que está salvo.
     fn remember_current(&mut self) {
+        if !self.opened || self.transport == engine::Transport::Stopped {
+            return;
+        }
         let Some(i) = self.idx else { return };
-        let Some(path) = self.playlist.files.get(i).cloned() else { return };
+        let Some(path) = self.playlist.files.get(i) else { return };
         // Perto do fim (ou terminada) a próxima sessão recomeça do zero.
         let pos = if self.duration > 0.0 && self.position > self.duration - 3.0 { 0.0 } else { self.position };
-        resume::remember(&mut self.resume, &path, pos);
+        self.resume.remember(path, pos);
     }
 
-    fn save_prefs(&self) {
-        let prefs = resume::Prefs { volume: self.volume, muted: self.muted, audio_language: self.audio_language.clone() };
-        resume::save_prefs(&self.folder, &prefs);
+    /// Writes the positions that changed. `care`: see [`Care`]; on the frames of the playback it is `Quick`.
+    fn save_positions(&mut self, care: Care) {
+        let saved = self.resume.save(care);
+        self.log_a_save(saved);
+    }
+
+    /// Writes the volume, the mute and the language of the audio, those that changed here.
+    fn save_prefs(&mut self) {
+        let now = resume::Prefs { volume: self.volume, muted: self.muted, audio_language: self.audio_language.clone() };
+        let saved = self.player_store.save(&now);
+        self.log_a_save(saved);
+    }
+
+    /// Writes the playlist and the height of its panel, those that changed here. A failure is told: the person changed
+    /// the list, and it holds in this window alone.
+    fn save_playlist(&mut self) {
+        let saved = self.playlist_store.save(&self.playlist);
+        self.tell_a_save(saved);
+    }
+
+    /// Writes the language, the theme and the update check, those that changed here, and tells a failure.
+    fn save_config(&mut self) {
+        let saved = self.store.save(&self.prefs);
+        self.tell_a_save(saved);
+    }
+
+    /// A save that failed goes to the session's log, once until one works again: what it had to write is still
+    /// pending, and goes with the next one.
+    fn log_a_save(&mut self, saved: std::io::Result<()>) {
+        match saved {
+            Ok(()) => self.save_failed = false,
+            Err(e) => {
+                if !std::mem::replace(&mut self.save_failed, true) {
+                    self.session.save_failed(&e.to_string());
+                }
+            }
+        }
+    }
+
+    /// [`Self::log_a_save`], and the status line says it as well.
+    fn tell_a_save(&mut self, saved: std::io::Result<()>) {
+        if let Err(e) = &saved {
+            self.status = tr_fmt("the settings could not be saved: {reason}", &[("reason", i18n::tr_text(&e.to_string()))]);
+            self.status_warn = true;
+        }
+        self.log_a_save(saved);
+    }
+
+    /// Everything this window has to write and has not written yet: the last thing it does, and what it does when the
+    /// Windows session ends. What did not change here is not written, so an older copy of it never goes over what
+    /// another window saved since.
+    fn save_everything(&mut self) {
+        self.remember_current();
+        self.save_positions(Care::Sure);
+        self.save_prefs();
+        self.save_playlist();
+        self.save_config();
+    }
+
+    /// Windows is signing out or shutting down, and may end the process as soon as `Ending` is handled, with no `Drop`.
+    /// Everything is saved in `Query`, when there is still time, and again in `Ending`, what changed in between. The
+    /// playback goes on: another app may cancel the end of the session.
+    fn before_the_session_ends(&mut self, phase: eframe::SessionEndPhase) {
+        if phase != eframe::SessionEndPhase::Cancelled {
+            self.save_everything();
+        }
+    }
+
+    /// Whether closing the app now would cut something the person or an agent started: a file dialog, a folder being
+    /// read, a reply of the control channel. An update waits for it. Playing is not in it: the position is saved.
+    fn work_in_progress(&self) -> bool {
+        self.pickers.pending()
+            || self.listings.iter().any(|listing| listing.since.elapsed() < LISTING_LIMIT)
+            || self.control.as_ref().is_some_and(automation::control::Control::is_answering)
+    }
+
+    /// The update card for this frame (`show` is [`Updater::show_if`]), and what it asks for. The close goes through
+    /// the window (`ViewportCommand::Close`): the updater's helper installs and starts the app again once it is gone.
+    fn update_step(&mut self, ctx: &egui::Context, show: impl FnOnce(&mut Updater, &egui::Context, bool) -> Action) {
+        let can_close = !self.work_in_progress();
+        match show(&mut self.updater, ctx, can_close) {
+            Action::None => {}
+            // A página da release, para instalações que não se auto-atualizam (zip solto, dev build).
+            Action::OpenUrl(url) => {
+                if let Err(e) = system::open(&url) {
+                    self.status = e;
+                    self.status_warn = true;
+                }
+            }
+            Action::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
+    }
+
+    /// Reads the folder `dir` outside the UI thread: `read_dir` in a folder of the network has the slowness of the
+    /// Explorer, and froze the window here.
+    fn list_folder(&mut self, dir: String) {
+        let (tx, files) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // The window may have closed since.
+            let _ = tx.send(list_media(&dir));
+        });
+        self.listings.push(Listing { files, since: Instant::now() });
+    }
+
+    /// The folders that were read go to the playlist.
+    fn drain_listings(&mut self, ctx: &egui::Context) {
+        for listing in std::mem::take(&mut self.listings) {
+            match listing.files.try_recv() {
+                Ok(Ok(files)) => {
+                    for f in files {
+                        if !self.playlist.files.contains(&f) {
+                            self.playlist.files.push(f);
+                        }
+                    }
+                    self.save_playlist();
+                }
+                Ok(Err(e)) => {
+                    self.status = e;
+                    self.status_warn = true;
+                }
+                Err(TryRecvError::Empty) => self.listings.push(listing),
+                // Its thread panicked and will never answer.
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        if !self.listings.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
     }
 
     /// Botão play/pause: tocando → pausa; pausado → retoma; parado → abre a
@@ -570,6 +727,7 @@ impl PlayerApp {
                     // "pula a playlist" (falhas anteriores não bloqueiam).
                     self.error_streak = 0;
                     let start = self.position.max(0.0);
+                    self.opened = false;
                     self.engine.play(&path, start, &self.audio_language);
                 }
             }
@@ -578,7 +736,7 @@ impl PlayerApp {
 
     fn stop_playback(&mut self) {
         self.remember_current();
-        resume::save(&self.folder, &self.resume);
+        self.save_positions(Care::Sure);
         self.engine.stop();
         self.drop_video();
         self.transport = engine::Transport::Stopped;
@@ -605,6 +763,7 @@ impl PlayerApp {
                     self.error_streak = 0;
                     self.position = point;
                     self.last_video_pts = point;
+                    self.opened = false;
                     self.engine.play(&path, point, &self.audio_language);
                 }
             }
@@ -654,10 +813,13 @@ impl PlayerApp {
     /// Fim de faixa (natural ou falha fatal): avança a playlist sozinho.
     fn on_track_ended(&mut self) {
         let Some(i) = self.idx else { return };
-        if let Some(path) = self.playlist.files.get(i).cloned() {
-            resume::remember(&mut self.resume, &path, 0.0);
+        // A file that did not open has not ended: its position stays.
+        if self.opened
+            && let Some(path) = self.playlist.files.get(i)
+        {
+            self.resume.remember(path, 0.0);
         }
-        resume::save(&self.folder, &self.resume);
+        self.save_positions(Care::Sure);
         let len = self.playlist.files.len();
         // A playlist inteira falhando não pode virar loop infinito.
         if self.error_streak >= len.max(1) {
@@ -679,6 +841,7 @@ impl PlayerApp {
         match ev {
             engine::Event::DurationKnown(d) => {
                 self.duration = d;
+                self.opened = true;
                 self.error_streak = 0;
                 // Sessão de reprodução: linha com data/arquivo/codec/res/fps no
                 // log automático (os metadados chegam pelo `Metrics` do motor).
@@ -688,6 +851,8 @@ impl PlayerApp {
                     self.session.track(&path, &info);
                 }
             }
+            // Before the file opens it is still about the previous one.
+            engine::Event::PositionHint { .. } if !self.opened => {}
             engine::Event::PositionHint { position, duration } => {
                 self.position = position;
                 if duration > 0.0 {
@@ -933,9 +1098,17 @@ impl PlayerApp {
 
     /// Atalhos de teclado (só fora de campo de texto). O overlay volta
     /// sozinho porque qualquer tecla conta como atividade.
+    ///
+    /// Under a dialog (the update card, the Settings, any other modal) or with the palette open the player reads no
+    /// key: Esc, the space and the arrows are theirs. `craft-update` already keeps the keys of its card, and this
+    /// doesn't count on it.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        // Com as Configurações ou a paleta abertas, Esc, espaço e setas são delas.
-        if self.settings_open || self.palette.is_open() || ctx.egui_wants_keyboard_input() {
+        let modal = self.settings_open || ctx.memory(|m| m.top_modal_layer()).is_some();
+        // Ctrl+K: a paleta (o Player não dá outro uso ao atalho).
+        if !modal && craft_palette::Palette::shortcut_pressed(ctx) {
+            self.palette.toggle();
+        }
+        if modal || self.palette.is_open() || ctx.egui_wants_keyboard_input() {
             return;
         }
         let (f, r, space, m, left, right, esc, shift, s, c, z, x, d, a) = ctx.input(|i| {
@@ -1550,9 +1723,7 @@ impl PlayerApp {
 impl Drop for PlayerApp {
     fn drop(&mut self) {
         // Sessão sempre consistente, mesmo fechando no meio da faixa.
-        self.remember_current();
-        resume::save(&self.folder, &self.resume);
-        self.save_prefs();
+        self.save_everything();
         // Fecha o log automático (sem playback, não há arquivo para fechar).
         self.session.end();
     }
@@ -1583,29 +1754,16 @@ impl PlayerApp {
                     let p = p.display().to_string();
                     if !self.playlist.files.contains(&p) {
                         self.playlist.files.push(p);
-                        resume::save_playlist(&self.folder, &self.playlist);
+                        self.save_playlist();
                     }
                 }
-                pickers::Picked::Folder(dir) => {
-                    // Fora da UI thread: read_dir em pasta de rede/nuvem tem a
-                    // MESMA lentidão do Explorer — na UI thread travava a janela.
-                    let dir = dir.display().to_string();
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(list_media(&dir));
-                    });
-                    self.dir_rx = Some(rx);
-                }
+                pickers::Picked::Folder(dir) => self.list_folder(dir.display().to_string()),
                 pickers::Picked::Subtitle(p) => self.load_subtitle_file(&p),
             }
         }
         // Atividade do usuário e atalhos (F fullscreen, R/Shift+R rotação,
         // Espaço play/pause, M mute, ←/→ ±5 s).
         self.note_activity(ctx);
-        // Ctrl+K: a paleta (o Player não dá outro uso ao atalho).
-        if craft_palette::Palette::shortcut_pressed(ctx) {
-            self.palette.toggle();
-        }
         self.handle_shortcuts(ctx);
 
         // Motor: drena eventos (posição, fim de faixa, erros) e, se a faixa
@@ -1647,7 +1805,7 @@ impl PlayerApp {
         if self.transport.is_playing() && self.last_resume_save.elapsed() >= Duration::from_secs(5) {
             self.last_resume_save = Instant::now();
             self.remember_current();
-            resume::save(&self.folder, &self.resume);
+            self.save_positions(Care::Quick);
         }
 
         // Check pedido ("Verificar atualizações"): nada encontrado/erro vira
@@ -1678,27 +1836,7 @@ impl PlayerApp {
         }
 
         // Listagem de "+ pasta" chegou (rodou fora da UI thread).
-        if let Some(rx) = &self.dir_rx {
-            if let Ok(result) = rx.try_recv() {
-                match result {
-                    Ok(files) => {
-                        for f in files {
-                            if !self.playlist.files.contains(&f) {
-                                self.playlist.files.push(f);
-                            }
-                        }
-                        resume::save_playlist(&self.folder, &self.playlist);
-                    }
-                    Err(e) => {
-                        self.status = e;
-                        self.status_warn = true;
-                    }
-                }
-                self.dir_rx = None;
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(150));
-            }
-        }
+        self.drain_listings(ctx);
 
         // Drag & drop de arquivos.
         let dropped: Vec<String> = ctx.input(|i| i.raw.dropped_files.iter().map(|d| d.path().display().to_string()).collect());
@@ -1716,13 +1854,13 @@ impl PlayerApp {
                 }
             }
             if added {
-                resume::save_playlist(&self.folder, &self.playlist);
+                self.save_playlist();
             }
         }
 
         // Em fullscreen a janela é só vídeo (os controles viram um overlay
         // flutuante embaixo); sem interação recente, até os painéis somem.
-        let overlay = self.settings_open || self.palette.is_open();
+        let overlay = self.settings_open || self.palette.is_open() || ctx.memory(|m| m.top_modal_layer()).is_some();
         let hide_chrome =
             !overlay && self.video.is_some() && self.transport.is_playing() && self.last_activity.elapsed() >= Duration::from_millis(2500);
         // Controles escondidos = cursor escondido junto (a seta parada sobre a
@@ -1829,12 +1967,12 @@ impl PlayerApp {
             if let Some(resize) = ui.ctx().read_response(resize_id) {
                 if resize.double_clicked() {
                     self.playlist.panel_height = None;
-                    resume::save_playlist(&self.folder, &self.playlist);
+                    self.save_playlist();
                 } else if resize.dragged() || resize.drag_stopped() {
                     let h = clamp_playlist_height(shown.response.rect.height(), max_h);
                     self.playlist.panel_height = Some(h);
                     if resize.drag_stopped() {
-                        resume::save_playlist(&self.folder, &self.playlist);
+                        self.save_playlist();
                     }
                 }
             }
@@ -1890,25 +2028,18 @@ impl PlayerApp {
         self.settings_modal(ctx);
         self.palette_ui(ctx);
 
-        // Prompt de update (craft_update): modal próprio do crate, por cima
-        // de tudo.
-        match self.updater.show(ctx) {
-            craft_update::updater::Action::None => {}
-            // A página da release, para instalações que não se auto-atualizam (zip solto, dev build).
-            craft_update::updater::Action::OpenUrl(url) => {
-                if let Err(e) = system::open(&url) {
-                    self.status = e;
-                    self.status_warn = true;
-                }
-            }
-            craft_update::updater::Action::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-        }
+        // The update card, over everything.
+        self.update_step(ctx, Updater::show_if);
     }
 }
 
 impl eframe::App for PlayerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame(ui);
+    }
+
+    fn on_session_end(&mut self, ending: &eframe::SessionEnding) {
+        self.before_the_session_ends(ending.phase);
     }
 }
 
@@ -2241,7 +2372,7 @@ mod tests {
         let file = control.token_file().expect("a generated token").to_path_buf();
         let creator = creator(Start {
             folder: scratch::folder("no-window"),
-            prefs: Prefs::default(),
+            store: Store::open(scratch::folder("no-window").join("config.json")),
             args: Vec::new(),
             metrics: Arc::new(metrics::Metrics::new()),
             control: Some(control),

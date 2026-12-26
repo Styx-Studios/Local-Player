@@ -233,6 +233,13 @@ impl SessionLog {
         write_line(&mut st, &line);
     }
 
+    /// Something the app remembers could not be written (the settings, the positions).
+    pub fn save_failed(&self, detail: &str) {
+        let mut st = self.lock();
+        let line = format!("event=save_failed detail=\"{}\"", escape(detail));
+        write_line(&mut st, &line);
+    }
+
     /// Provider TLS do update (`tls_provider=pure` ou `fallback(motivo)`).
     ///
     /// O puro é o normal: fica pendente e sai antes da primeira linha da
@@ -491,6 +498,7 @@ mod tests {
         log.dropped(6, 3);
         log.late(0.4);
         log.late(0.01); // fecha o episódio
+        log.save_failed("no \"permission\"");
         log.end();
         let text = std::fs::read_dir(&dir)
             .ok()
@@ -499,6 +507,7 @@ mod tests {
             .and_then(|e| std::fs::read_to_string(e.path()).ok())
             .unwrap_or_default();
         assert!(text.contains("session start"), "{text}");
+        assert!(text.contains("event=save_failed detail=\"no 'permission'\""), "{text}");
         assert!(text.contains("track file=\"C:\\filme 'x'.mkv\" container=matroska"), "{text}");
         assert!(text.contains("1920x1080 23.976fps yuv420p10le"), "{text}");
         assert!(text.contains("event=stall reason=recovered"), "{text}");

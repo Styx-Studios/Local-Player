@@ -12,6 +12,9 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use crate::prefs::Prefs;
 use crate::{PlayerApp, Start, i18n, metrics, theme};
 
+mod closing;
+mod keys;
+
 /// A largura de revisão "estreita": a da janela inicial do app (480), abaixo da qual a barra de controles de
 /// baixo já não foi desenhada para caber; a barra de cima é conferida também em 340.
 const NARROW: f32 = 480.0;
@@ -25,8 +28,18 @@ fn app(name: &str, prefs: Prefs) -> PlayerApp {
     PlayerApp::new(start(name, prefs), None)
 }
 
+/// What `config.json` has now.
+fn saved_prefs(app: &PlayerApp) -> Prefs {
+    crate::prefs::Store::open(app.store.file().to_path_buf()).saved().clone()
+}
+
 fn start(name: &str, prefs: Prefs) -> Start {
-    Start { folder: scratch(name), prefs, args: Vec::new(), metrics: Arc::new(metrics::Metrics::new()), control: None, roots: None }
+    start_in(scratch(name), prefs)
+}
+
+fn start_in(folder: PathBuf, prefs: Prefs) -> Start {
+    let store = crate::prefs::Store::with(folder.join("config.json"), prefs);
+    Start { store, folder, args: Vec::new(), metrics: Arc::new(metrics::Metrics::new()), control: None, roots: None }
 }
 
 /// Um app com três faixas na playlist (a segunda selecionada, sem o motor tocar nada): os comandos de faixa
@@ -128,7 +141,7 @@ fn the_theme_button_cycles_the_three_modes() {
     click_bar(&mut harness, THEME);
     assert_eq!(harness.state().prefs.mode(), ThemeMode::System);
     // Cada troca foi gravada: o arquivo de teste (nunca o real) guarda o modo atual.
-    let saved = Prefs::load_from(&harness.state().config_file);
+    let saved = saved_prefs(harness.state());
     assert_eq!(saved.mode(), ThemeMode::System);
 }
 
@@ -138,7 +151,7 @@ fn an_old_theme_id_falls_back_to_automatic() {
     let dir = scratch("old-theme");
     let file = dir.join("config.json");
     std::fs::write(&file, r#"{"theme":"PunkPrincess","lang":"En"}"#).expect("write config");
-    let prefs = Prefs::load_from(&file);
+    let prefs = crate::prefs::Store::open(file).saved().clone();
     assert_eq!(prefs.mode(), ThemeMode::System);
     assert_eq!(prefs.language, "en");
 }
@@ -185,7 +198,7 @@ fn unchecking_the_startup_update_check_turns_it_off() {
     assert_eq!(harness.get_by_label("Check for updates at startup").accesskit_node().data().toggled(), Some(Toggled::False));
     assert!(!harness.state().prefs.check_updates_at_startup);
     // O caminho de gravação é o mesmo do idioma e do tema: o config.json de teste guarda a escolha.
-    let saved = Prefs::load_from(&harness.state().config_file);
+    let saved = saved_prefs(harness.state());
     assert!(!saved.check_updates_at_startup);
     // O "Check for Updates…" continua disponível para a verificação manual.
     harness.get_by_label("Check for Updates…");
@@ -481,7 +494,7 @@ fn every_dialog_fits_the_narrow_window() {
         ("update", |app| {
             let release =
                 craft_update::Release { tag: "v9.9.9".into(), version: craft_update::version::parse("9.9.9"), ..craft_update::Release::default() };
-            app.updater.offer(release);
+            app.updater.offer_without_a_pause(release);
         }),
     ];
     // A altura mínima da janela (main.rs: `with_min_inner_size([480, 360])`).
@@ -563,7 +576,7 @@ fn tab_reaches_every_control() {
         ("update", true, |app| {
             let release =
                 craft_update::Release { tag: "v9.9.9".into(), version: craft_update::version::parse("9.9.9"), ..craft_update::Release::default() };
-            app.updater.offer(release);
+            app.updater.offer_without_a_pause(release);
         }),
     ];
     let mut problems = Vec::new();

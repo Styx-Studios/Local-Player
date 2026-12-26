@@ -89,4 +89,8 @@
 	The environment variable WGPU_BACKEND chose these graphics, so nothing else was tried. Remove it and open {app} again.	La variable de entorno WGPU_BACKEND eligió estos gráficos, así que no se intentó nada más. Quítela y abra {app} de nuevo.
 	The details are in this file:	Los detalles están en este archivo:
 	The graphics of this computer cannot draw the video: only the sound plays	Los gráficos de este equipo no pueden dibujar el vídeo: solo suena el audio
+	the settings could not be saved: {reason}	no se pudieron guardar los ajustes: {reason}
+	the file is in use by another program, or there is no permission to write here; it was left as it was	el archivo está en uso por otro programa, o no hay permiso para escribir aquí; quedó como estaba
+	the file is read-only	el archivo es de solo lectura
+	another window is writing the settings	otra ventana está guardando los ajustes
 	a file was left out: its name is not valid text	un archivo quedó fuera: su nombre no es texto válido

@@ -9,9 +9,9 @@
 use craft_mcp::automation::Roots;
 use serde_json::{Value, json};
 
+use crate::PlayerApp;
 use crate::automation::catalogue;
 use crate::automation::session::{self, Playlist};
-use crate::{PlayerApp, resume};
 
 /// The app's playlist, borrowed apart from the rest of it: a command runs on it while the
 /// automation roots and the window are still reachable.
@@ -77,13 +77,13 @@ impl PlayerApp {
             "playlist.add_file" => {
                 let path = text("path")?;
                 let out = self.with_playlist(|w, roots| session::add_file(w, roots, path))?;
-                resume::save_playlist(&self.folder, &self.playlist);
+                self.save_playlist();
                 Ok(out)
             }
             "playlist.add_folder" => {
                 let path = text("path")?;
                 let out = self.with_playlist(|w, roots| session::add_folder(w, roots, path))?;
-                resume::save_playlist(&self.folder, &self.playlist);
+                self.save_playlist();
                 Ok(out)
             }
             "media.probe" => session::probe(self.roots.as_ref(), text("path")?),

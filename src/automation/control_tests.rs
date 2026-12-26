@@ -3,7 +3,7 @@
 //! profile, and no test reads `LOCALPLAYER_CONTROL_TOKEN` or port 7979. Limits are short, so no test
 //! waits for the 10 s handshake timeout.
 
-use std::io::{BufRead, Read};
+use std::io::{BufRead, Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -301,4 +301,44 @@ fn the_token_variable_is_a_token_or_unset() {
     assert_eq!(token, Some(Token::parse("a-token-the-user-chose-0123456789").expect("a token")));
     let e = name.token_from_variable(Some("short".into())).expect_err("too short");
     assert!(e.contains("LOCALPLAYER_CONTROL_TOKEN") && e.contains("16 bytes") && !e.contains("short"), "{e}");
+}
+
+/// A request counts as being answered from its arrival until its reply is written, but not for ever.
+#[test]
+fn a_request_is_being_answered_until_its_reply_is_written() {
+    let tmp = TestTokenDir::new("answering").expect("temp folder");
+    let mut control = start_in(&tmp, short());
+    let wait_for = |control: &Control, answering: bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while control.is_answering() != answering {
+            assert!(Instant::now() < deadline, "is_answering never became {answering}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    assert!(!control.is_answering());
+    let (to, source) = (addr(&control), lookup_in(&tmp));
+    let client = std::thread::spawn(move || {
+        let mut remote = Remote::connect_authenticated(&to, source).expect("the channel");
+        let reply = remote.call("app.info", json!({}));
+        (remote, reply)
+    });
+    // It waits for the window, which has not looked yet.
+    wait_for(&control, true);
+    assert!(!control.answering.is_any(Duration::ZERO), "a limit that has passed");
+    let mut session = Session::new(None);
+    answer(&mut control, &mut session, || client.is_finished());
+    let (_remote, reply) = client.join().expect("the client");
+    assert_eq!(reply.expect("a reply")["id"], "local-player-rs");
+    // The connection stays open, and holds nothing.
+    wait_for(&control, false);
+}
+
+/// The file of the token goes while the port is still taken: another run that got the port in between would have its own
+/// file removed.
+#[test]
+fn the_token_file_goes_before_the_port_is_free() {
+    let source = include_str!("control.rs");
+    let fields = source.split_once("pub struct Control {").expect("the struct").1;
+    let place = |field: &str| fields.find(field).unwrap_or_else(|| panic!("no {field}"));
+    assert!(place("    token: ServerToken,") < place("    _accepting: AcceptLoop,"));
 }

@@ -15,7 +15,7 @@ mod double;
 mod real;
 
 #[cfg(test)]
-pub use double::{engine, hardware_decoding, log_folder, open, pick, register_hardware_decoders, settings_folder, stats_file, updater};
+pub use double::{engine, hardware_decoding, log_folder, open, opened, pick, register_hardware_decoders, settings_folder, stats_file, updater};
 #[cfg(not(test))]
 pub use real::{engine, hardware_decoding, log_folder, open, pick, register_hardware_decoders, settings_folder, stats_file, updater};
 

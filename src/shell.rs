@@ -14,11 +14,6 @@ fn shortcut_text(ctx: &egui::Context) -> String {
 }
 
 impl PlayerApp {
-    /// Grava o config.json (idioma, tema e a verificação de atualização ao abrir).
-    fn save_config(&self) {
-        let _ = self.prefs.save_to(&self.config_file);
-    }
-
     /// Troca o modo de tema: aplica e grava.
     pub(crate) fn set_mode(&mut self, ctx: &egui::Context, mode: ThemeMode) {
         self.prefs.theme = mode.id().to_string();
@@ -281,7 +276,7 @@ impl PlayerApp {
         self.position = 0.0;
         self.duration = 0.0;
         self.drop_video();
-        crate::resume::save_playlist(&self.folder, &self.playlist);
+        self.save_playlist();
     }
 
     /// Aplica o volume do slider ao motor.
