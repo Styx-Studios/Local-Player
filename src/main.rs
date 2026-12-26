@@ -12,6 +12,15 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+/// Writes a line to stderr, for whoever started the app from a prompt. Never `eprintln!`, which panics when the write
+/// fails (the reader of a pipe is gone): on the thread of the window that would take the app down and leave the file of
+/// the control token behind, and on the engine's it would stop the sound.
+macro_rules! say {
+    ($($what:tt)*) => {{
+        let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{}\n", format_args!($($what)*)));
+    }};
+}
+
 mod automation;
 mod cli;
 mod engine;
@@ -37,11 +46,12 @@ mod scratch;
 mod ui_tests;
 
 use std::collections::VecDeque;
-use std::io::Write;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+use craft_platform::graphics::{FailureText, Launch, OpenGlProbe};
 use eframe::egui;
 use i18n::{tr, tr_fmt};
 use prefs::Prefs;
@@ -79,18 +89,21 @@ fn is_media(p: &std::path::Path) -> bool {
     p.extension().and_then(|x| x.to_str()).map(|x| MEDIA_EXTS.contains(&x.to_ascii_lowercase().as_str())).unwrap_or(false)
 }
 
-fn main() -> eframe::Result<()> {
-    // The control token's variable leaves the environment first thing, in every mode (the update
-    // helper's too), so no process the app starts (the system's opener, the updater's helper, the
+fn main() -> ExitCode {
+    // First of all. Windows: `Launch` may start a copy of this program just to see whether the OpenGL
+    // driver loads; in that copy this ends the process. Whatever came before would run in the copy too.
+    let opengl = craft_platform::graphics::answer_opengl_probe();
+
+    // The control token's variable leaves the environment before anything else, in every mode (the
+    // update helper's too), so no process the app starts (the system's opener, the updater's helper, the
     // file picker, the decoders' libraries) inherits it; its value goes on by hand: to the window's
     // channel and to `mcp --connect`.
     let token_variable = match automation::control::channel_name() {
         Ok(name) => {
             let value = std::env::var_os(name.env_var());
-            // SAFETY: this is the first statement of `main`: no thread of this program exists yet and
-            // no static of it starts one (the engine's, the decoders' and the audio threads all start
-            // later, from `main` or the window), so no other thread of it reads or writes the
-            // environment.
+            // SAFETY: this is the only thread of the process, so no other reads or writes the
+            // environment. No static of this program starts one, and the only thing before this, the
+            // probe, starts one only in the copy, where it ends the process and never returns.
             unsafe { std::env::remove_var(name.env_var()) };
             value
         }
@@ -103,7 +116,7 @@ fn main() -> eframe::Result<()> {
     // o app sair e instala por conta própria.
     #[cfg(windows)]
     if let Some(result) = craft_update::self_update::finish(&APP, &std::env::args_os().skip(1).collect::<Vec<_>>()) {
-        std::process::exit(i32::from(result.is_err()));
+        return ExitCode::from(u8::from(result.is_err()));
     }
 
     // "Abrir com" do Windows manda os caminhos como args (pode ser mais de um).
@@ -119,58 +132,45 @@ fn main() -> eframe::Result<()> {
 
     // hwdec como primeira opção ANTES de qualquer mídia abrir (o hub tenta os
     // decoders registrados primeiro; --probe/--bench também passam por aqui).
-    eprintln!("hwdec: {}", system::register_hardware_decoders());
+    say!("hwdec: {}", system::register_hardware_decoders());
 
     // Agent-native: `mcp`, `run` e `commands` saem antes do CLI de diagnóstico e da
     // janela. O `--control PORT` e as raízes de automação saem dos args aqui.
     if let Some(code) = automation::cli::run(&args, token_variable.clone()) {
-        std::process::exit(code);
+        return ExitCode::from(code);
     }
     let launch = match automation::launch::parse(&args) {
         Ok(launch) => launch,
-        Err(e) => {
-            eprintln!("local-player-rs: {e}");
-            std::process::exit(2);
-        }
+        Err(e) => return refuse(&e, 2),
     };
     let roots = match launch.roots.roots() {
         Ok(roots) => roots,
-        Err(e) => {
-            eprintln!("local-player-rs: {e}");
-            std::process::exit(2);
-        }
+        Err(e) => return refuse(&e, 2),
     };
     // Diagnóstico sem janela: --probe / --bench / --help / --version saem aqui.
     if let Some(code) = cli::run(&launch.args) {
-        std::process::exit(code);
+        return ExitCode::from(code);
     }
 
     // The control channel (agents, scripts). It listens on loopback before the window, so a taken
     // port or a token that cannot be set up fails here and not in the middle of use; after every
-    // path that leaves by `std::process::exit` (the update helper, the agent-native and diagnostic
-    // command lines, the argument mistakes), which skips destructors and so must come before a
-    // token file exists. The token: `--control-token`, else the variable taken above, else a
-    // generated one written for the port. The `Control` lives in the app's state; its drop on the
-    // way out stops the channel and removes the token file (no `std::process::exit` follows: the
-    // process only leaves by returning from `main`).
+    // path that needs no window (the update helper, the agent-native and diagnostic command lines,
+    // the argument mistakes). The token: `--control-token`, else the variable taken above, else a
+    // generated one written for the port. The `Control` goes with `creator` to the app's state; its
+    // drop on the way out, whether a window opened or not, stops the channel and removes the token
+    // file (no `std::process::exit` follows: the process only leaves by returning from `main`).
     let control = match launch.control.map(|port| automation::control::Control::start(port, launch.token, token_variable)) {
         None => None,
         Some(Ok(control)) => {
-            // Not `eprintln!` once the channel is open: it panics when the write fails, and a panic
-            // that does not unwind to the app's state would leave the token file behind.
-            let mut err = std::io::stderr();
-            let _ = writeln!(err, "local-player-rs: control channel on 127.0.0.1:{}", control.port());
+            say!("local-player-rs: control channel on 127.0.0.1:{}", control.port());
             // Where the token is, never the token itself.
-            let _ = match control.token_file() {
-                Some(file) => writeln!(err, "local-player-rs: control token in {}", file.display()),
-                None => writeln!(err, "local-player-rs: control token chosen with --control-token or LOCALPLAYER_CONTROL_TOKEN"),
-            };
+            match control.token_file() {
+                Some(file) => say!("local-player-rs: control token in {}", file.display()),
+                None => say!("local-player-rs: control token chosen with --control-token or LOCALPLAYER_CONTROL_TOKEN"),
+            }
             Some(control)
         }
-        Some(Err(e)) => {
-            eprintln!("local-player-rs: {e}");
-            std::process::exit(1);
-        }
+        Some(Err(e)) => return refuse(&e, 1),
     };
 
     // Contadores permanentes: motor, decode de vídeo e UI compartilham o mesmo
@@ -179,7 +179,6 @@ fn main() -> eframe::Result<()> {
 
     let folder = system::settings_folder();
     let prefs = Prefs::load_from(&folder.join("config.json"));
-    i18n::set_language(&prefs.language);
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP.name)
@@ -190,59 +189,77 @@ fn main() -> eframe::Result<()> {
     if let Some(icon) = load_icon() {
         viewport = viewport.with_icon(icon);
     }
-    // O `mut` só é usado pelos blocos que configuram o wgpu abaixo.
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
-    // Renderer wgpu no Windows (eframe 0.37 já traz wgpu com os backends
-    // padrão — DX12 entra pelo default features do wgpu): o frame de vídeo é
-    // pintado numa textura wgpu, e o mesmo backend serve o resto da UI.
-    // DX12 only (Vulkan briga com drivers e o GL do wgpu não é caminho de
-    // produção); a env WGPU_BACKEND vence como escape. DX12 compila com FXC
-    // (d3dcompiler_47.dll, parte do Windows) — o default do wgpu 30 é
-    // Auto/DXC, que pode carregar um dxcompiler.dll de terceiros no
-    // search path e perder a janela antes do primeiro frame (mesmo
-    // desenho do local-office/graphics.rs #603).
-    #[cfg(windows)]
-    {
-        use eframe::egui_wgpu::WgpuSetup;
-        use eframe::wgpu::{Backends, Dx12Compiler};
-        if let WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
-            create.instance_descriptor.backends = Backends::from_env().unwrap_or(Backends::DX12);
-            create.instance_descriptor.backend_options.dx12.shader_compiler = Dx12Compiler::Fxc;
-        }
-        options.renderer = eframe::Renderer::Wgpu;
+    let options = with_16_bit_textures(eframe::NativeOptions { viewport, ..Default::default() });
+    let launch_window = opening(opengl, &prefs, &folder, control.is_some());
+    launch_window.run_to_exit_code(options, creator(Start { folder, prefs, args: launch.args, metrics, control, roots }))
+}
+
+/// Says why no window opens, for the exit code `code`.
+fn refuse(why: &str, code: u8) -> ExitCode {
+    say!("local-player-rs: {why}");
+    ExitCode::from(code)
+}
+
+/// The window's device takes 16-bit textures (`R16Unorm`) whenever its adapter has them: 10-bit video keeps its
+/// precision on them, and `VideoGpu` uses 8-bit ones where they are missing. Asked of each adapter in turn, whatever
+/// the start, and never of one that doesn't have it, which would refuse the device and the window with it.
+fn with_16_bit_textures(mut options: eframe::NativeOptions) -> eframe::NativeOptions {
+    use eframe::egui_wgpu::WgpuSetup;
+    use eframe::wgpu::Features;
+    if let WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
+        let base = Arc::clone(&create.device_descriptor);
+        create.device_descriptor = Arc::new(move |adapter| {
+            let mut descriptor = base(adapter);
+            descriptor.required_features |= adapter.features() & Features::TEXTURE_FORMAT_16BIT_NORM;
+            descriptor
+        });
     }
-    // Pipeline de vídeo 10-bit: a textura `R16Unorm` só existe com a feature
-    // `TEXTURE_FORMAT_16BIT_NORM`. Pede quando o adapter tem (em Windows e
-    // Linux); sem ela o `VideoGpu` cai para `R8Unorm` sem quebrar o playback.
-    {
-        use eframe::egui_wgpu::WgpuSetup;
-        use eframe::wgpu::Features;
-        if let WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
-            let base = Arc::clone(&create.device_descriptor);
-            create.device_descriptor = Arc::new(move |adapter| {
-                let mut descriptor = base(adapter);
-                descriptor.required_features |= adapter.features() & Features::TEXTURE_FORMAT_16BIT_NORM;
-                descriptor
-            });
-        }
-    }
-    eframe::run_native(
-        APP_ID,
-        options,
-        Box::new(move |cc| {
-            // O carregador de SVG dos ícones da suíte (craft-icons).
-            egui_extras::install_image_loaders(&cc.egui_ctx);
-            theme::apply(&cc.egui_ctx, prefs.mode());
-            // Linux: a escolha clara/escura do desktop, que o winit não informa.
-            craft_desktop_theme::follow(&cc.egui_ctx);
-            let mut app = PlayerApp::new(folder, prefs, launch.args, cc.wgpu_render_state.as_ref(), metrics, control, roots);
-            // Check de update no arranque: achou release nova, o prompt do updater abre sozinho
-            // (craft_update::dialog), a nao ser que a pessoa o tenha desligado nas Configurações.
-            app.check_updates_at_start(&cc.egui_ctx);
-            Ok(Box::new(app))
-        }),
-    )
+    options
+}
+
+/// How the window opens. On Windows: never Vulkan, OpenGL only where DirectX 12 has no usable GPU and its driver
+/// loads in a copy of the app, and a second start when the first finds no graphics. When nothing opens, a message
+/// says so, in the language of the settings: this sets it, for the interface as well. With a control channel a
+/// program opened the app, and the message goes to stderr. The record of the start's graphics goes to `settings`,
+/// the app's settings folder.
+fn opening(opengl: OpenGlProbe, prefs: &Prefs, settings: &std::path::Path, automated: bool) -> Launch {
+    i18n::set_language(&prefs.language);
+    // A relative folder (no profile in the environment) would leave the file wherever the app was started from.
+    let record = settings.is_absolute().then(|| settings.join("graphics.log"));
+    Launch::new(APP_ID)
+        .probe_opengl(opengl)
+        .automated(automated)
+        .record_in(record)
+        .failure_text(FailureText::default().translated(|source| i18n::tr_text(source).to_owned()))
+}
+
+/// What the app starts with.
+struct Start {
+    /// The settings folder: everything the app keeps is in it (`resume.rs`, `prefs.rs`).
+    folder: std::path::PathBuf,
+    prefs: Prefs,
+    /// The files of the command line ("Open with").
+    args: Vec<String>,
+    metrics: Arc<metrics::Metrics>,
+    control: Option<automation::control::Control>,
+    roots: Option<craft_mcp::automation::Roots>,
+}
+
+/// Makes the app, once there is a window for it. It runs once at most, whatever the number of starts; when no window
+/// opens it is dropped, and the control channel with it.
+fn creator(start: Start) -> eframe::AppCreator<'static> {
+    Box::new(move |cc| {
+        // O carregador de SVG dos ícones da suíte (craft-icons).
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+        theme::apply(&cc.egui_ctx, start.prefs.mode());
+        // Linux: a escolha clara/escura do desktop, que o winit não informa.
+        craft_desktop_theme::follow(&cc.egui_ctx);
+        let mut app = PlayerApp::new(start, cc.wgpu_render_state.as_ref());
+        // Check de update no arranque: achou release nova, o prompt do updater abre sozinho
+        // (craft_update::dialog), a nao ser que a pessoa o tenha desligado nas Configurações.
+        app.check_updates_at_start(&cc.egui_ctx);
+        Ok(Box::new(app))
+    })
 }
 
 /// Decodifica o PNG do ícone pra `IconData` (o `.with_icon` do egui).
@@ -389,15 +406,8 @@ struct PlayerApp {
 
 impl PlayerApp {
     /// Quem tem as pastas é `folder` e o `system.rs`: nada aqui alcança o sistema por conta própria.
-    fn new(
-        folder: std::path::PathBuf,
-        prefs: Prefs,
-        args: Vec<String>,
-        render_state: Option<&eframe::egui_wgpu::RenderState>,
-        metrics: Arc<metrics::Metrics>,
-        control: Option<automation::control::Control>,
-        roots: Option<craft_mcp::automation::Roots>,
-    ) -> Self {
+    fn new(start: Start, render_state: Option<&eframe::egui_wgpu::RenderState>) -> Self {
+        let Start { folder, prefs, args, metrics, control, roots } = start;
         // "Abrir com": adiciona os arquivos de args na playlist e seleciona o
         // primeiro.
         let mut playlist = resume::load_playlist(&folder);
@@ -697,7 +707,7 @@ impl PlayerApp {
                 self.error_streak += 1;
                 self.status = self.error_text(e.kind()).to_owned();
                 self.status_warn = true;
-                eprintln!("engine: {e}");
+                say!("engine: {e}");
             }
             engine::Event::AudioTracks { path, tracks, active } => self.on_audio_tracks(&path, tracks, active),
             engine::Event::VideoOpened(pipeline) => {
@@ -709,6 +719,10 @@ impl PlayerApp {
                 self.load_subtitles();
                 // Janela no tamanho do vídeo (1:1) na abertura da faixa.
                 self.schedule_window_fit();
+                if self.video_gpu.is_none() {
+                    self.status = tr("The graphics of this computer cannot draw the video: only the sound plays").to_owned();
+                    self.status_warn = true;
+                }
             }
         }
     }
@@ -889,7 +903,7 @@ impl PlayerApp {
         // Diagnóstico: uma linha por comando de resize (o `--probe`/`--bench`
         // não passam por aqui; sem console no release, é inofensivo).
         let (atual_inner, atual_outer) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().outer_rect));
-        eprintln!(
+        say!(
             "janela 1:1: alvo {:.0}x{:.0} pts (video {w}x{h}px, chrome {chrome_px:.0}px, ppp {:.2}) \
              atual inner={atual_inner:?} outer={atual_outer:?}",
             inner.x,
@@ -1005,12 +1019,12 @@ impl PlayerApp {
         if let Some(file) = subtitle::find_for(std::path::Path::new(&path), preferred) {
             match subtitle::Subtitles::load(&file) {
                 Ok(subs) => {
-                    eprintln!("engine: legenda: externa {}", file.display());
+                    say!("engine: legenda: externa {}", file.display());
                     self.subtitles = Some(Arc::new(subs));
                     self.subtitle_source = SubtitleSource::External;
                     return;
                 }
-                Err(e) => eprintln!("engine: legenda: {e}"),
+                Err(e) => say!("engine: legenda: {e}"),
             }
         }
         // Externa não existe/quebrou: tenta a faixa do container fora da UI
@@ -1031,7 +1045,7 @@ impl PlayerApp {
         }
         match subtitle::Subtitles::load(file) {
             Ok(subs) => {
-                eprintln!("engine: legenda: externa escolhida {}", file.display());
+                say!("engine: legenda: externa escolhida {}", file.display());
                 self.subtitles = Some(Arc::new(subs));
                 self.subtitles_on = true;
                 self.subtitle_delay = 0.0;
@@ -1041,7 +1055,7 @@ impl PlayerApp {
                 self.status_warn = false;
             }
             Err(e) => {
-                eprintln!("engine: legenda: {e}");
+                say!("engine: legenda: {e}");
                 self.status = tr("Could not read the subtitle file").to_owned();
                 self.status_warn = true;
             }
@@ -1065,7 +1079,7 @@ impl PlayerApp {
             }
             Ok(Err(e)) => {
                 self.embedded_rx = None;
-                eprintln!("engine: legenda embutida: {e}");
+                say!("engine: legenda embutida: {e}");
             }
             Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(120)),
             Err(TryRecvError::Disconnected) => self.embedded_rx = None,
@@ -1084,7 +1098,7 @@ impl PlayerApp {
         let has_external = matches!(self.subtitle_source, SubtitleSource::External);
         let Some(subtitle::Source::Embedded(ix)) = subtitle::choose_source(has_external, &tracks, preferred) else { return };
         let (language, codec, count) = (tracks[ix].language.clone(), tracks[ix].codec.clone(), tracks.len());
-        eprintln!("engine: legenda: embutida {language} ({codec}), {count} faixa(s) — exibindo a {}/{}", ix + 1, count);
+        say!("engine: legenda: embutida {language} ({codec}), {count} faixa(s) — exibindo a {}/{}", ix + 1, count);
         self.subtitles = Some(tracks[ix].subs.clone());
         self.embedded = tracks;
         self.embedded_idx = ix;
@@ -1106,7 +1120,7 @@ impl PlayerApp {
             self.embedded[self.embedded_idx].language.clone(),
             self.embedded[self.embedded_idx].codec.clone(),
         );
-        eprintln!("engine: legenda: faixa embutida {}/{count}: {language} ({codec})", ix + 1);
+        say!("engine: legenda: faixa embutida {}/{count}: {language} ({codec})", ix + 1);
         self.subtitles = Some(self.embedded[ix].subs.clone());
         self.subtitles_on = true;
         self.subtitle_source = SubtitleSource::Embedded { language: language.clone(), codec: codec.clone() };
@@ -1198,7 +1212,7 @@ impl PlayerApp {
         }
 
         if let Some((kind, detail)) = failure {
-            eprintln!("engine: vídeo: {detail}");
+            say!("engine: vídeo: {detail}");
             self.status = self.error_text(kind).to_owned();
             self.status_warn = true;
             self.error_streak += 1;
@@ -2157,6 +2171,69 @@ fn list_media(dir: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The copy of the app that tries the OpenGL driver runs `main` down to that line, so nothing may come before it.
+    #[test]
+    fn main_answers_the_opengl_probe_first() {
+        assert_eq!(craft_platform::graphics::main_answers_first(include_str!("main.rs")), Ok(()));
+    }
+
+    /// Every line of the message of a window that never opens is in both catalogs.
+    #[test]
+    fn the_message_of_a_window_that_never_opens_is_translated() {
+        for code in i18n::LANGUAGES {
+            i18n::set_language(code);
+            let _ = FailureText::default().translated(|source| {
+                assert!(code == "en" || i18n::tr_text(source) != source, "{code}: no translation of {source:?}");
+                String::new()
+            });
+        }
+        i18n::set_language("en");
+    }
+
+    /// The language of the settings holds before there is a window, for that message and for the first frame, and
+    /// the automatic one is the system's. The record goes to the settings folder, and nowhere without one.
+    #[test]
+    fn the_window_opens_in_the_language_of_the_settings() {
+        let folder = scratch::folder("opening");
+        let probe = craft_platform::graphics::answer_opengl_probe;
+        let system = i18n::resolve(i18n::AUTO);
+        let prefs = |code: &str| Prefs { language: code.into(), ..Prefs::default() };
+        for (code, title) in [("pt-br", "O {app} não abriu"), ("es", "{app} no se abrió"), ("en", "{app} could not start")] {
+            let launch = format!("{:?}", opening(probe(), &prefs(code), &folder, true));
+            for part in [title, "graphics.log", "OpenGlProbe", "automated: true"] {
+                assert!(launch.contains(part), "{code}: no {part:?} in {launch}");
+            }
+            if i18n::resolve(code) == system {
+                let auto = format!("{:?}", opening(probe(), &prefs(i18n::AUTO), &folder, false));
+                assert!(auto.contains(title) && auto.contains("automated: false"), "{auto}");
+            }
+        }
+        let relative = format!("{:?}", opening(probe(), &Prefs::default(), std::path::Path::new("local-player-rs"), false));
+        assert!(!relative.contains("graphics.log"), "{relative}");
+        i18n::set_language("en");
+    }
+
+    /// When no window opens, `Launch` drops what would have made the app, and the control channel closes with it: the
+    /// token file goes.
+    #[test]
+    fn a_window_that_never_opens_takes_the_token_file_along() {
+        let tmp = craft_mcp::control_auth::testing::TestTokenDir::new("no-window").expect("temp folder");
+        let limits = craft_mcp::control_auth::AuthLimits::default();
+        let control = automation::control::Control::start_with(0, limits, |listener| tmp.establish(listener, None)).expect("a free port");
+        let file = control.token_file().expect("a generated token").to_path_buf();
+        let creator = creator(Start {
+            folder: scratch::folder("no-window"),
+            prefs: Prefs::default(),
+            args: Vec::new(),
+            metrics: Arc::new(metrics::Metrics::new()),
+            control: Some(control),
+            roots: None,
+        });
+        assert!(file.is_file());
+        drop(creator);
+        assert!(!file.exists());
+    }
 
     /// The clock is as wide as the duration: no jump while the position grows, no padding beyond it.
     #[test]

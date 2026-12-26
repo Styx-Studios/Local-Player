@@ -1173,8 +1173,12 @@ dependencies = [
  "async-channel",
  "async-io",
  "async-process",
+ "eframe",
  "egui",
  "futures-lite",
+ "log",
+ "rfd",
+ "winapi-util",
  "zbus",
 ]
 
@@ -3322,6 +3326,7 @@ dependencies = [
  "craft-icons",
  "craft-mcp",
  "craft-palette",
+ "craft-platform",
  "craft-update",
  "eframe",
  "egui",

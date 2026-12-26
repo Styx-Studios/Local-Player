@@ -26,7 +26,7 @@ pub static LANGUAGES: [&str; 3] = ["en", "pt-br", "es"];
 static I18N: LazyLock<I18n> = LazyLock::new(|| {
     let (i18n, problems) = I18n::new(CRAFT_I18N, &LANGUAGES);
     for problem in problems {
-        eprintln!("catálogos da interface: {problem}");
+        say!("catálogos da interface: {problem}");
     }
     i18n
 });
@@ -57,6 +57,12 @@ fn current() -> craft_i18n::Lang {
 
 /// `source` (inglês) no idioma atual; sem tradução, o inglês.
 pub fn tr(source: &'static str) -> &'static str {
+    I18N.t(current(), source)
+}
+
+/// [`tr`] for a text that is not a literal of the app's own code (the message of a window that never opens comes from
+/// `craft-platform`).
+pub fn tr_text(source: &str) -> &str {
     I18N.t(current(), source)
 }
 

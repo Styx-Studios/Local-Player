@@ -44,8 +44,16 @@ pub fn register_hardware_decoders() -> String {
     "none in a test".into()
 }
 
+/// Nothing is asked of the graphics card.
+pub fn hardware_decoding(_codec: &str, _width: u32, _height: u32, _pixel_format: &str) -> String {
+    "none in a test".into()
+}
+
 /// A dialog that is cancelled at once.
-pub fn pick(_asked: Dialog) -> Option<PathBuf> {
+pub fn pick(asked: Dialog) -> Option<PathBuf> {
+    let Dialog { folder, filter, start: _start } = asked;
+    assert!(!folder || filter.is_none(), "a dialog for a folder lists no files");
+    assert!(filter.is_none_or(|(_, extensions)| !extensions.is_empty()), "a filter that lists nothing");
     None
 }
 

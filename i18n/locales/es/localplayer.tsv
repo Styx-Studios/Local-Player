@@ -79,3 +79,13 @@
 	Subtitle delay -0.5 s	Retraso de subtítulos -0,5 s
 	Subtitle delay +0.5 s	Retraso de subtítulos +0,5 s
 	Seek	Posición
+	{app} could not start	{app} no se abrió
+	{app} did not open: none of the graphics drivers of this computer could draw its window.	{app} no se abrió: ningún controlador gráfico de este equipo pudo dibujar la ventana.
+	{app} did not open: the chosen graphics could not draw its window.	{app} no se abrió: los gráficos elegidos no pudieron dibujar la ventana.
+	What was tried:	Lo que se intentó:
+	Updating the video driver, from the maker of the graphics card or through Windows Update, usually solves this.	Actualizar el controlador de vídeo, desde el fabricante de la tarjeta gráfica o con Windows Update, suele resolverlo.
+	Updating the system usually solves this: the video driver comes with it.	Actualizar el sistema suele resolverlo: el controlador de vídeo viene incluido.
+	To choose the graphics by hand, set the environment variable WGPU_BACKEND to one of {backends} and open {app} again.	Para elegir los gráficos a mano, asigne a la variable de entorno WGPU_BACKEND uno de estos valores: {backends}. Después abra {app} de nuevo.
+	The environment variable WGPU_BACKEND chose these graphics, so nothing else was tried. Remove it and open {app} again.	La variable de entorno WGPU_BACKEND eligió estos gráficos, así que no se intentó nada más. Quítela y abra {app} de nuevo.
+	The details are in this file:	Los detalles están en este archivo:
+	The graphics of this computer cannot draw the video: only the sound plays	Los gráficos de este equipo no pueden dibujar el vídeo: solo suena el audio

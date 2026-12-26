@@ -60,9 +60,7 @@ fn what_a_test_makes_goes_with_it() {
 fn every_call_gets_a_folder_of_its_own() {
     let make = || [folder("same"), folder("same")];
     let (tell, told) = std::sync::mpsc::channel();
-    let threads = [tell.clone(), tell].map(|tell| {
-        std::thread::spawn(move || tell.send(make()).expect("the test listens"))
-    });
+    let threads = [tell.clone(), tell].map(|tell| std::thread::spawn(move || tell.send(make()).expect("the test listens")));
     for thread in threads {
         thread.join().expect("a thread");
     }

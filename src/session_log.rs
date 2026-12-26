@@ -85,7 +85,7 @@ impl SessionLog {
         if let Some(d) = &dir
             && let Err(e) = std::fs::create_dir_all(d)
         {
-            eprintln!("log: nao consegui criar {}: {e}", d.display());
+            say!("log: nao consegui criar {}: {e}", d.display());
             return Self { state: Mutex::new(State::disabled()) };
         }
         Self { state: Mutex::new(State::new(dir)) }
@@ -332,7 +332,7 @@ fn write_raw(st: &mut State, text: &str) {
     if st.file.is_none() {
         let Some(dir) = st.dir.clone() else { return };
         if let Err(e) = std::fs::create_dir_all(&dir) {
-            eprintln!("log: nao consegui criar {}: {e}", dir.display());
+            say!("log: nao consegui criar {}: {e}", dir.display());
             st.dir = None;
             return;
         }
@@ -347,7 +347,7 @@ fn write_raw(st: &mut State, text: &str) {
                 st.file = Some(out);
             }
             Err(e) => {
-                eprintln!("log: nao consegui abrir {}: {e}", path.display());
+                say!("log: nao consegui abrir {}: {e}", path.display());
                 st.dir = None;
                 return;
             }

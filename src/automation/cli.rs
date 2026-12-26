@@ -60,7 +60,7 @@ run on that port replaces it. Without a token the channel does not open.
 /// Run the agent-native command line when `args` ask for it; `None` means the window or the
 /// diagnostic CLI (the default). `token_variable` is the value of `LOCALPLAYER_CONTROL_TOKEN`, which
 /// `main` took out of the environment (`mcp --connect` sends it).
-pub fn run(args: &[String], token_variable: Option<OsString>) -> Option<i32> {
+pub fn run(args: &[String], token_variable: Option<OsString>) -> Option<u8> {
     if args.first().map(String::as_str) == Some("mcp") {
         // `mcp`'s stdout is its client's JSON-RPC channel: its errors go to stderr, as its other
         // messages do.

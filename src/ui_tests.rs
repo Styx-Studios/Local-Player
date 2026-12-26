@@ -10,7 +10,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 
 use crate::prefs::Prefs;
-use crate::{PlayerApp, i18n, metrics, theme};
+use crate::{PlayerApp, Start, i18n, metrics, theme};
 
 /// A largura de revisão "estreita": a da janela inicial do app (480), abaixo da qual a barra de controles de
 /// baixo já não foi desenhada para caber; a barra de cima é conferida também em 340.
@@ -22,7 +22,11 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn app(name: &str, prefs: Prefs) -> PlayerApp {
-    PlayerApp::new(scratch(name), prefs, Vec::new(), None, Arc::new(metrics::Metrics::new()), None, None)
+    PlayerApp::new(start(name, prefs), None)
+}
+
+fn start(name: &str, prefs: Prefs) -> Start {
+    Start { folder: scratch(name), prefs, args: Vec::new(), metrics: Arc::new(metrics::Metrics::new()), control: None, roots: None }
 }
 
 /// Um app com três faixas na playlist (a segunda selecionada, sem o motor tocar nada): os comandos de faixa

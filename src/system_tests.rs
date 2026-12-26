@@ -66,6 +66,8 @@ fn the_code_that_reaches_the_system_is_not_in_the_test_program() {
         }
         let text = std::fs::read_to_string(path).expect("a source file");
         for (n, line) in code(&text) {
+            // A table of names, which asks nothing of the system.
+            let line = &line.replace("filmcraft_hwdec::codec::taken(", "");
             // The double's updater: the lines after it give it folders of the test's.
             let double = name == "system/double.rs" && line.contains("Updater::new(");
             found.extend(REACHES.iter().filter(|what| line.contains(**what) && !double).map(|what| format!("{name}:{n}: {what}")));
@@ -92,6 +94,33 @@ fn the_code_that_reaches_the_system_is_not_in_the_test_program() {
         (1, 1),
         "the double's updater has the real folders"
     );
+}
+
+/// The variable of the control token leaves the environment in one place, at the top of `main`, where the process has one
+/// thread; and no line for stderr can take the app down (`say!`).
+#[test]
+fn the_environment_changes_in_one_place_and_a_closed_stderr_harms_nothing() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rs_files(&src, &mut files);
+    let (mut changes, mut panics) = (Vec::new(), Vec::new());
+    for path in &files {
+        let name = path.strip_prefix(&src).expect("inside src").to_string_lossy().replace('\\', "/");
+        if ["system_tests.rs", "scratch.rs"].contains(&name.as_str()) {
+            continue;
+        }
+        let text = std::fs::read_to_string(path).expect("a source file");
+        for (n, line) in code(&text) {
+            if line.contains("remove_var(") || line.contains("set_var(") {
+                changes.push(name.clone());
+            }
+            if line.contains("eprint") || line.contains("println!") || line.contains("print!(") {
+                panics.push(format!("{name}:{n}: {line}"));
+            }
+        }
+    }
+    assert_eq!(changes, ["main.rs"], "the environment changes with other threads running");
+    assert!(panics.is_empty(), "these panic when nobody reads:\n{}", panics.join("\n"));
 }
 
 /// The tests that run the program itself do it in one place, away from every folder of the person's.

@@ -90,7 +90,7 @@ pub fn configure_decode_threads() {
     filmcraft_codecs::gop::set_decode_pool_threads(n);
     filmcraft_codecs::set_decoder_threads(n);
     let mode = if n == 0 { "auto (todos os nucleos)".to_string() } else { format!("limite de {n} thread(s)") };
-    eprintln!("decode: pool e codecs {mode}");
+    say!("decode: pool e codecs {mode}");
 }
 
 /// Comandos da UI para o motor.
@@ -630,7 +630,7 @@ fn handle_command(cmd: Cmd, st: &mut EngineState, tx: &Sender<Event>, clock: &Ar
             let _ = tx.send(Event::DurationKnown(duration.unwrap_or(0.0)));
             let _ = tx.send(Event::State(st.transport));
             if let Some(detail) = seek_warning {
-                eprintln!("engine: seek inicial recusado: {detail} (começando em {start_at:.3}s)");
+                say!("engine: seek inicial recusado: {detail} (começando em {start_at:.3}s)");
                 let _ = tx.send(Event::SeekFailed { position: start_at });
             }
         }
@@ -668,7 +668,7 @@ fn handle_command(cmd: Cmd, st: &mut EngineState, tx: &Sender<Event>, clock: &Ar
                         s.ring.flush(secs_to_frames(outcome.position, s.rate));
                     }
                     if let Some(detail) = outcome.warning {
-                        eprintln!("engine: seek para {secs:.3}s recusado: {detail} (faixa segue em {:.3}s)", outcome.position);
+                        say!("engine: seek para {secs:.3}s recusado: {detail} (faixa segue em {:.3}s)", outcome.position);
                         // Aviso não-fatal: a playlist NÃO anda e a faixa continua.
                         let _ = tx.send(Event::SeekFailed { position: outcome.position });
                     }
@@ -706,12 +706,12 @@ fn switch_audio_stream(st: &mut EngineState, tx: &Sender<Event>, clock: &Arc<Clo
     let source = match catch_unwind(AssertUnwindSafe(|| video::MediaAudio::open(media, stream, rate, duration))) {
         Ok(Ok(source)) => source,
         Ok(Err(e)) => {
-            eprintln!("engine: faixa de áudio {stream}: {e}");
+            say!("engine: faixa de áudio {stream}: {e}");
             let _ = tx.send(Event::Error(e));
             return;
         }
         Err(_) => {
-            eprintln!("engine: faixa de áudio {stream}: decoder panicked while opening");
+            say!("engine: faixa de áudio {stream}: decoder panicked while opening");
             return;
         }
     };
@@ -720,7 +720,7 @@ fn switch_audio_stream(st: &mut EngineState, tx: &Sender<Event>, clock: &Arc<Clo
     track.audio = Some(part);
     st.pending.reset();
     session.ring.flush(secs_to_frames(outcome.position, rate));
-    eprintln!("engine: faixa de áudio {}/{} em {:.3}s", stream + 1, track.audio_tracks.len(), outcome.position);
+    say!("engine: faixa de áudio {}/{} em {:.3}s", stream + 1, track.audio_tracks.len(), outcome.position);
     let _ = tx.send(Event::AudioTracks { path: track.path.clone(), tracks: track.audio_tracks.clone(), active: stream });
 }
 

@@ -101,7 +101,7 @@ pub fn probe(path: &str) -> Result<ProbeReport, EngineError> {
         })
         .collect();
     let hwdec = match info.video.as_ref() {
-        Some(v) => hwdec_line(&v.codec, v.width, v.height, &v.pixel_format),
+        Some(v) => crate::system::hardware_decoding(&v.codec, v.width, v.height, &v.pixel_format),
         None => "n/a (sem vídeo)".into(),
     };
     // Legendas embutidas: um chip próprio (o hub não as põe no MediaInfo).
@@ -111,7 +111,7 @@ pub fn probe(path: &str) -> Result<ProbeReport, EngineError> {
             .map(|t| ProbeSubtitle { language: t.language, codec: t.codec.name().to_owned(), name: t.name, supported: t.codec.is_supported() })
             .collect(),
         Err(e) => {
-            eprintln!("probe: legendas: {e}");
+            say!("probe: legendas: {e}");
             Vec::new()
         }
     };
@@ -126,19 +126,6 @@ pub fn probe(path: &str) -> Result<ProbeReport, EngineError> {
         subtitles,
         hwdec,
     })
-}
-
-/// O que dá para afirmar sobre o hwdec antes de abrir um decoder: a família e o
-/// bit depth do stream e o backend existir (Windows: o MFT e o perfil DXVA na
-/// GPU; Linux: o driver VA-API aceitar uma configuração, ou o NVDEC registrado).
-/// "Provável" de propósito: o perfil/tamanho exatos ainda têm a palavra final na
-/// abertura.
-fn hwdec_line(codec: &str, width: u32, height: u32, pixel_format: &str) -> String {
-    let p = filmcraft_hwdec::probe(codec, width, height, pixel_format);
-    match p.choice {
-        filmcraft_hwdec::Choice::Hardware => format!("provável ({})", p.reason),
-        filmcraft_hwdec::Choice::Software => format!("não ({})", p.reason),
-    }
 }
 
 /// Um trecho de 10 s de tempo de mídia no benchmark (revela "estabilizou

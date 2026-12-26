@@ -162,7 +162,7 @@ impl Subtitles {
             Format::Srt => srt::parse(&text, false),
         };
         for warning in &parsed.warnings {
-            eprintln!("engine: legenda: {}: {warning}", path.display());
+            say!("engine: legenda: {}: {warning}", path.display());
         }
         if parsed.cues.is_empty() {
             return Err(format!("{}: nenhuma legenda válida", path.display()));

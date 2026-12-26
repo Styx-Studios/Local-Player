@@ -39,12 +39,12 @@ pub fn load(path: &Path) -> Result<Vec<Embedded>, String> {
     for embedded in tracks {
         let track = &embedded.track;
         if !track.codec.is_supported() {
-            eprintln!("engine: legenda embutida {} ({}): codec {} não suportado", track.language, track.name, track.codec.name());
+            say!("engine: legenda embutida {} ({}): codec {} não suportado", track.language, track.name, track.codec.name());
             continue;
         }
         match from_payloads(track, &embedded.samples) {
             Ok(mut subs) => {
-                eprintln!(
+                say!(
                     "engine: legenda embutida {} ({}){}: {} cues",
                     track.language,
                     track.codec.name(),
@@ -54,7 +54,7 @@ pub fn load(path: &Path) -> Result<Vec<Embedded>, String> {
                 subs.path = path.display().to_string();
                 out.push(Embedded { subs: Arc::new(subs), language: track.language.clone(), codec: track.codec.name().to_owned() });
             }
-            Err(e) => eprintln!("engine: legenda embutida {} ({}): {e}", track.language, track.name),
+            Err(e) => say!("engine: legenda embutida {} ({}): {e}", track.language, track.name),
         }
     }
     Ok(out)

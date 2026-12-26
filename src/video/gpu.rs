@@ -17,6 +17,13 @@
 //! `TEXTURE_FORMAT_16BIT_NORM` — pedida no arranque (src/main.rs); num device
 //! que não a tenha o upload cai para `R8Unorm` (high byte da amostra), sem
 //! quebrar o playback. O overlay da tecla D mostra o caminho em uso.
+//!
+//! ## Where it runs
+//!
+//! The window may be on DirectX 12 (a GPU, or WARP, the software one) or on OpenGL (`craft_platform::graphics`), and
+//! nothing here asks for more than the least of them has: one uniform of 96 bytes, three textures and a sampler in one
+//! group, no vertex buffer, textures up to the device's own limit. `gpu_tests.rs` draws on WARP and compares with the
+//! same arithmetic on the CPU; OpenGL has no test without a window.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -177,11 +184,27 @@ fn downconvert(planes: &Planes) -> [Arc<Vec<u8>>; 3] {
 }
 
 impl VideoGpu {
-    /// Cria pipeline/texturas no device do eframe. `None` se o app não roda em wgpu.
+    /// The video's pipeline on the window's device. `None` when the device refuses it (an OpenGL driver whose compiler
+    /// does not take the shader): the app then plays the sound and says so, where the error alone, which nobody would
+    /// catch, takes the whole app down.
     pub fn new(render_state: &eframe::egui_wgpu::RenderState) -> Option<Self> {
-        let device = &render_state.device;
-        let queue = &render_state.queue;
-        let format = render_state.target_format;
+        let made = Self::on(&render_state.device, &render_state.queue, render_state.target_format);
+        if let Err(why) = &made {
+            say!("video: the graphics refused the shader or its pipeline: {why}");
+        }
+        made.ok()
+    }
+
+    /// [`Self::new`] on `device`, drawing into targets of `format`.
+    fn on(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Result<Self, String> {
+        let scopes = [wgpu::ErrorFilter::Validation, wgpu::ErrorFilter::Internal].map(|filter| device.push_error_scope(filter));
+        let made = Self::build(device, queue, format);
+        // The last one in is the first one out.
+        let errors: Vec<String> = scopes.into_iter().rev().filter_map(|scope| pollster::block_on(scope.pop())).map(|e| e.to_string()).collect();
+        if errors.is_empty() { Ok(made) } else { Err(errors.join("; ")) }
+    }
+
+    fn build(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("video-yuv-shader"),
             source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("yuv.wgsl"))),
@@ -278,7 +301,7 @@ impl VideoGpu {
         });
         let max_side = device.limits().max_texture_dimension_2d.min(super::MAX_DIMENSION);
         let unorm16 = device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
-        Some(Self {
+        Self {
             inner: Arc::new(Mutex::new(Inner {
                 device: device.clone(),
                 queue: queue.clone(),
@@ -301,7 +324,7 @@ impl VideoGpu {
                 max_side,
             })),
             aspect: Arc::new(Mutex::new(1.0)),
-        })
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -430,6 +453,10 @@ impl CallbackTrait for VideoCallback {
         pass.draw(0..3, 0..1);
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "gpu_tests.rs"]
+mod drawn;
 
 #[cfg(test)]
 mod tests {

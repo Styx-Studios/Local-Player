@@ -115,7 +115,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
 
 /// Executa o que o CLI pediu. `None` = sem comando de diagnóstico (segue para
 /// a janela). `Some(código)` = o processo deve sair com esse código.
-pub fn run(args: &[String]) -> Option<i32> {
+pub fn run(args: &[String]) -> Option<u8> {
     let command = match parse(args) {
         Ok(c) => c,
         Err(e) => {

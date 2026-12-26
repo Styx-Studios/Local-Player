@@ -51,6 +51,19 @@ pub fn register_hardware_decoders() -> String {
     format!("{:?}", filmcraft_hwdec::register())
 }
 
+/// O que dá para afirmar sobre o hwdec antes de abrir um decoder: a família e o
+/// bit depth do stream e o backend existir (Windows: o MFT e o perfil DXVA na
+/// GPU; Linux: o driver VA-API aceitar uma configuração, ou o NVDEC registrado).
+/// "Provável" de propósito: o perfil/tamanho exatos ainda têm a palavra final na
+/// abertura.
+pub fn hardware_decoding(codec: &str, width: u32, height: u32, pixel_format: &str) -> String {
+    let p = filmcraft_hwdec::probe(codec, width, height, pixel_format);
+    match p.choice {
+        filmcraft_hwdec::Choice::Hardware => format!("provável ({})", p.reason),
+        filmcraft_hwdec::Choice::Software => format!("não ({})", p.reason),
+    }
+}
+
 /// Shows a native dialog and waits for its answer (in the thread of `pickers.rs`); `None` when it was cancelled.
 pub fn pick(asked: Dialog) -> Option<PathBuf> {
     let mut dialog = rfd::AsyncFileDialog::new();

@@ -563,11 +563,11 @@ fn open_log(path: &std::path::Path, now: Instant) -> Option<Log> {
             let mut file = BufWriter::new(f);
             let _ = writeln!(file, "{}", Snapshot::CSV_HEADER);
             let _ = file.flush();
-            eprintln!("stats: gravando em {}", path.display());
+            say!("stats: gravando em {}", path.display());
             Some(Log { file, last: now })
         }
         Err(e) => {
-            eprintln!("stats: nao consegui abrir {}: {e}", path.display());
+            say!("stats: nao consegui abrir {}: {e}", path.display());
             None
         }
     }

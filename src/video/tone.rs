@@ -3,8 +3,8 @@
 //! O shader (`yuv.wgsl`) faz a conta por pixel; este módulo existe para (a)
 //! decidir **se** e **com que pico** tonemapar a partir do [`ColorInfo`] do
 //! container, (b) escolher o **operador** e (c) ter a mesma matemática em CPU,
-//! testável com os valores da spec — o WGSL só é validado pelo `naga`, não
-//! executa em teste.
+//! testável com os valores da spec (`gpu_tests.rs` compara com ela o que o shader
+//! desenha, no Windows).
 //!
 //! ## Operadores
 //!
