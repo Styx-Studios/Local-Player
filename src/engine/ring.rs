@@ -8,6 +8,8 @@
 //! - The window flushes too, at the moment of a seek, and the engine again once it has done it. The mark only goes up: a
 //!   flush of the window that comes late does not bring back what the engine already left out.
 //! - `epoch` counts the flushes, and tells the end of this stretch from that of another.
+//! - The ring has twice the room of one stretch: until the callback comes, what a flush left out is still there, and the new
+//!   stretch goes after it.
 //!
 //! What is in the ring is always **interleaved stereo f32 at the rate of the device**. How much was heard since `from` is
 //! the master clock: it only goes on when the callback takes something, so a pause stops it.
@@ -34,6 +36,8 @@ pub(super) struct SampleRing {
     data: Box<[AtomicU32]>,
     /// Capacidade em frames (potência de 2 → máscara no índice).
     cap: usize,
+    /// The most frames of one stretch that wait to be heard.
+    room: usize,
     /// Total de frames já publicados (monotônico).
     write: AtomicU64,
     /// Total de frames já consumidos (monotônico).
@@ -58,10 +62,12 @@ pub(super) struct SampleRing {
 
 impl SampleRing {
     pub(super) fn new(rate: u32, cap_frames: usize) -> Self {
-        let cap = cap_frames.max(2).next_power_of_two();
+        let room = cap_frames.max(2).next_power_of_two();
+        let cap = room * 2;
         Self {
             data: (0..cap * 2).map(|_| AtomicU32::new(0)).collect::<Vec<_>>().into_boxed_slice(),
             cap,
+            room,
             write: AtomicU64::new(0),
             read: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
@@ -86,8 +92,10 @@ impl SampleRing {
         while done < total {
             let r = self.read.load(Ordering::Acquire);
             let w = self.write.load(Ordering::Relaxed);
+            // Of this stretch, and of all that the callback has not gone past: it may still be taking what was left out.
+            let waiting = w.saturating_sub(r.max(self.from.load(Ordering::Acquire))) as usize;
             let used = w.saturating_sub(r) as usize;
-            let free = self.cap.saturating_sub(used);
+            let free = self.room.saturating_sub(waiting).min(self.cap.saturating_sub(used));
             if free == 0 {
                 break;
             }
@@ -297,11 +305,30 @@ mod tests {
         assert!((ring.position_secs() - (1.0 + 10.0 / 48_000.0)).abs() < 1e-12);
     }
 
+    /// The ring was full when the person sought: what comes next does not wait for the callback to make room. With only the
+    /// start of it in, the callback would play that and then nothing, until the engine woke up.
+    #[test]
+    fn a_flush_makes_room_at_once() {
+        let ring = SampleRing::new(48_000, 64);
+        ring.set_paused(false);
+        ring.push(&stereo(64, 0.0));
+        ring.flush(0);
+        let new = stereo(64, 1000.0);
+        assert_eq!(ring.push(&new), 64);
+        assert_eq!(ring.push(&new), 0, "no more than it holds");
+        let mut out = vec![0.0; 128];
+        assert_eq!(ring.fill(&mut out), 64);
+        assert_eq!(out, new);
+    }
+
     /// A pause does not keep what a flush left out: its space is needed for what comes next.
     #[test]
     fn a_flush_in_a_pause_makes_room() {
         let ring = SampleRing::new(48_000, 64);
         ring.push(&stereo(64, 0.0));
+        ring.flush(0);
+        ring.push(&stereo(64, 500.0));
+        // Twice before the callback comes: there is no room for a third.
         ring.flush(0);
         assert_eq!(ring.push(&stereo(64, 1000.0)), 0);
         assert_eq!(ring.fill(&mut [0.0; 20]), 0);
