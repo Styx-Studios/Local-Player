@@ -969,13 +969,15 @@ mod tests {
         assert!(pipeline.try_recv().is_none());
         film.set_clock(32.0);
         pipeline.watch(true, 32.0);
-        match next_message(&pipeline) {
-            VideoMsg::Frame { frame, generation } => {
-                assert_eq!(generation, pipeline.generation);
-                assert!((frame.pts - 32.0).abs() < 1e-9, "{}", frame.pts);
+        // Between the two commands of `watch` it may decode one of the place before, which the window leaves out.
+        let shown = loop {
+            match next_message(&pipeline) {
+                VideoMsg::Frame { frame, generation } if generation == pipeline.generation => break frame.pts,
+                VideoMsg::Frame { .. } => {}
+                other => panic!("{other:?}"),
             }
-            other => panic!("{other:?}"),
-        }
+        };
+        assert!((shown - 32.0).abs() < 1e-9, "{shown}");
     }
 
     /// With no sound, the end of the film is the thread's to say, also when nobody sees it.
