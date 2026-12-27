@@ -400,6 +400,8 @@ struct PlayerApp {
     /// The engine opened the current file: `position` is a place in it. Until then it is only where it was asked to
     /// start, and is not to be remembered.
     opened: bool,
+    /// The engine was asked for a file, and has not said yet that it opened, nor that it didn't.
+    opening: bool,
     /// The window is minimized: there is nobody to show a picture to.
     hidden: bool,
     /// The keys that went down while the player had the keyboard, and are still down.
@@ -531,6 +533,7 @@ impl PlayerApp {
             error_streak: 0,
             last_resume_save: Instant::now(),
             opened: false,
+            opening: false,
             hidden: false,
             keys_held: HashSet::new(),
             save_failed: false,
@@ -593,14 +596,19 @@ impl PlayerApp {
         self.status_warn = false;
         self.position = start;
         self.duration = 0.0;
-        self.opened = false;
         self.scrubbing = false;
         // A key held since the previous file is not for this one.
         self.keys_held.clear();
         self.last_resume_save = Instant::now();
         self.drop_video();
         self.last_video_pts = start;
-        self.engine.play(&path, start, &self.audio_language);
+        self.open(&path, start);
+    }
+
+    fn open(&mut self, path: &str, start: f64) {
+        self.opened = false;
+        self.opening = true;
+        self.engine.play(path, start, &self.audio_language);
     }
 
     /// Lembra a posição da faixa atual (memória; persistir é com `save_positions`).
@@ -791,8 +799,7 @@ impl PlayerApp {
                     // "pula a playlist" (falhas anteriores não bloqueiam).
                     self.error_streak = 0;
                     let start = self.position.max(0.0);
-                    self.opened = false;
-                    self.engine.play(&path, start, &self.audio_language);
+                    self.open(&path, start);
                 }
             }
         }
@@ -802,6 +809,7 @@ impl PlayerApp {
         self.remember_current();
         self.save_positions();
         self.engine.stop();
+        self.opening = false;
         self.drop_video();
         self.transport = engine::Transport::Stopped;
         self.position = 0.0;
@@ -827,8 +835,7 @@ impl PlayerApp {
                     self.error_streak = 0;
                     self.position = point;
                     self.last_video_pts = point;
-                    self.opened = false;
-                    self.engine.play(&path, point, &self.audio_language);
+                    self.open(&path, point);
                 }
             }
             _ => self.seek_to(point),
@@ -893,6 +900,7 @@ impl PlayerApp {
     /// The track is over, and the playlist goes on by itself. One that played to its `ended` starts again the next time;
     /// one that failed (it didn't open, the disk is gone, a frame was refused) keeps the position it had.
     fn on_track_over(&mut self, ended: bool) {
+        self.opening = false;
         let Some(i) = self.idx else { return };
         if ended && let Some(path) = self.playlist.files.get(i) {
             self.resume.remember(path, 0.0);
@@ -928,6 +936,7 @@ impl PlayerApp {
             engine::Event::DurationKnown(d) => {
                 self.duration = d;
                 self.opened = true;
+                self.opening = false;
                 self.error_streak = 0;
                 // Sessão de reprodução: linha com data/arquivo/codec/res/fps no
                 // log automático (os metadados chegam pelo `Metrics` do motor).
@@ -972,6 +981,7 @@ impl PlayerApp {
                 // Thread do motor morta = anomalia no log automático.
                 if e.kind() == engine::ErrorKind::Engine {
                     self.session.engine_dead(&e.to_string());
+                    self.opening = false;
                 }
                 // Busca recusada não passa por aqui: vem como `SeekFailed` e
                 // não conta para o "pula a playlist" (a faixa continua).
@@ -1953,8 +1963,7 @@ impl PlayerApp {
         // (não a 120 Hz fixos: repaint à toa compete com o decode pela CPU e
         // pela GPU — H3). Áudio puro a 10 Hz basta para a barra de seek.
         if self.hidden {
-            let playing = self.transport.is_playing() || self.idx.is_some() && !self.opened;
-            if playing {
+            if self.transport.is_playing() || self.opening {
                 // The next track starts as soon as with the window on the screen.
                 ctx.request_repaint_after(Duration::from_millis(100));
             } else if self.idx.is_some() {

@@ -27,6 +27,30 @@ fn the_list_goes_on_with_the_window_minimized() {
     assert_eq!(saved_position(&folder, FILM), Some(0.0));
 }
 
+/// Minimized, it wakes ten times a second only while something goes on: not for ever after the last file didn't open.
+#[test]
+fn a_minimized_window_rests_when_nothing_plays() {
+    let wakes_after = |app: &PlayerApp| {
+        let ctx = egui::Context::default();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        ctx.set_request_repaint_callback(move |info| seen.lock().unwrap().push(info.delay));
+        app.wake_again(&ctx);
+        asked.lock().unwrap().iter().min().map(std::time::Duration::as_millis)
+    };
+    let mut app = playing(&scratch("minimized-rest"), FILM, 1200.0);
+    app.hidden = true;
+    assert_eq!(wakes_after(&app), Some(100));
+    app.select(0);
+    app.transport = Transport::Stopped;
+    assert_eq!(wakes_after(&app), Some(100), "it is opening");
+    app.handle_engine_event(Event::Error(EngineError::Open("a test".into())));
+    app.handle_engine_event(Event::State(Transport::Stopped));
+    app.handle_engine_event(Event::TrackFailed);
+    assert!(!app.opened);
+    assert_eq!(wakes_after(&app), Some(1000));
+}
+
 fn picture(pts: f64) -> crate::video::Frame {
     crate::video::Frame {
         width: 2,

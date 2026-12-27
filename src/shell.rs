@@ -273,6 +273,7 @@ impl PlayerApp {
         self.status_warn = false;
         self.resume_at = None;
         self.engine.stop();
+        self.opening = false;
         self.transport = engine::Transport::Stopped;
         self.position = 0.0;
         self.duration = 0.0;
