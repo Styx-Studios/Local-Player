@@ -571,6 +571,9 @@ impl PlayerApp {
         self.duration = 0.0;
         self.opened = false;
         self.scrubbing = false;
+        // A key held since the previous file is not for this one.
+        self.keys_held.clear();
+        self.last_resume_save = Instant::now();
         self.drop_video();
         self.last_video_pts = start;
         self.engine.play(&path, start, &self.audio_language);
@@ -586,9 +589,9 @@ impl PlayerApp {
         }
         let Some(i) = self.idx else { return };
         let Some(path) = self.playlist.files.get(i) else { return };
-        // Perto do fim (ou terminada) a próxima sessão recomeça do zero.
-        let pos = if self.duration > 0.0 && self.position > self.duration - 3.0 { 0.0 } else { self.position };
-        self.resume.remember(path, pos);
+        if let Some(position) = place_to_remember(self.position, self.duration, self.resume.of(path)) {
+            self.resume.remember(path, position);
+        }
     }
 
     /// Writes the positions that changed, now. (The frames of the playback leave it to the thread: `save_soon`.)
@@ -2177,6 +2180,17 @@ fn fmt_time(secs: f64) -> String {
 
 /// The bar's clock: the position padded to the width of the duration, so it never jumps while it
 /// plays and takes no more room than the duration needs (the old fixed 8-column padding left a wide
+/// What to save for a file that is at `position`, when `saved` is what it has. Near the end (or past it) the next time
+/// starts again. In the first seconds, too few to be offered back, a place already saved stays: opening a film and
+/// stopping at once, or a disk that goes away as it opens, is not watching it from the start again.
+fn place_to_remember(position: f64, duration: f64, saved: Option<f64>) -> Option<f64> {
+    if duration > 0.0 && position > duration - 3.0 {
+        return Some(0.0);
+    }
+    let kept = position < RESUME_MIN_SECS && saved.is_some_and(|saved| saved >= RESUME_MIN_SECS);
+    (!kept).then_some(position)
+}
+
 /// gap that the audio-track button needs at the narrowest window).
 fn clock_text(position: f64, duration: f64) -> String {
     let total = fmt_time(duration);
@@ -2527,6 +2541,18 @@ mod tests {
         assert_eq!(window_video_px(1920, 1080, (1, 1), 0), (1920, 1080));
         assert_eq!(window_video_px(1920, 1080, (0, 0), 0), (1920, 1080));
         // Girado 90°/270°: a janela fica retrato.
+    /// The first seconds of a file say nothing of where the person was in it; its end does.
+    #[test]
+    fn the_first_seconds_do_not_replace_a_saved_place() {
+        assert_eq!(place_to_remember(2.0, 3600.0, Some(1200.0)), None);
+        assert_eq!(place_to_remember(9.9, 0.0, Some(1200.0)), None);
+        assert_eq!(place_to_remember(10.0, 3600.0, Some(1200.0)), Some(10.0));
+        assert_eq!(place_to_remember(2.0, 3600.0, None), Some(2.0));
+        assert_eq!(place_to_remember(2.0, 3600.0, Some(4.0)), Some(2.0));
+        assert_eq!(place_to_remember(3598.0, 3600.0, Some(1200.0)), Some(0.0));
+        assert_eq!(place_to_remember(4.0, 5.0, Some(1200.0)), Some(0.0), "a short file that ended");
+    }
+
         assert_eq!(window_video_px(1920, 1080, (1, 1), 1), (1080, 1920));
         assert_eq!(window_video_px(1920, 1080, (1, 1), 3), (1080, 1920));
         // 180° não troca eixos.

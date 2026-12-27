@@ -278,6 +278,36 @@ fn a_file_that_does_not_open_keeps_its_position() {
     assert_eq!(saved_position(&folder, FILM), Some(0.0));
 }
 
+/// The film fails, or is stopped, a moment after it opens: the place saved before is worth more than that moment.
+#[test]
+fn the_first_seconds_keep_the_saved_position() {
+    for fails in [true, false] {
+        let folder = scratch("first-seconds");
+        drop(playing(&folder, FILM, 1200.0));
+        let mut app = playing(&folder, FILM, 2.0);
+        if fails {
+            app.handle_engine_event(Event::Error(EngineError::Decode("a test".into())));
+            app.handle_engine_event(Event::State(Transport::Stopped));
+            app.handle_engine_event(Event::TrackFailed);
+        } else {
+            app.stop_playback();
+        }
+        drop(app);
+        assert_eq!(saved_position(&folder, FILM), Some(1200.0), "failed: {fails}");
+    }
+}
+
+/// The save of every few seconds counts from the file that opened, not from the one before it.
+#[test]
+fn the_periodic_save_starts_again_with_each_file() {
+    let mut app = playing(&scratch("periodic-again"), FILM, 77.0);
+    let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(6)) else { return };
+    app.last_resume_save = long_ago;
+    app.playlist.files.push(OTHER.into());
+    app.select(1);
+    assert!(app.last_resume_save.elapsed() < Duration::from_secs(5));
+}
+
 /// The disk is gone, or the file is damaged, halfway: the place where it was stays, and the list goes on.
 #[test]
 fn a_file_that_fails_halfway_keeps_its_position() {
