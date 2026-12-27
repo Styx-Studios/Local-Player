@@ -2,7 +2,7 @@
 
 use super::closing::{FILM, OTHER, playing, saved_position};
 use super::*;
-use crate::engine::{Event, PlayerEngine, Transport, VideoInfo, VideoMsg, VideoPipeline};
+use crate::engine::{EngineError, ErrorKind, Event, PlayerEngine, Transport, VideoInfo, VideoMsg, VideoPipeline};
 
 /// One turn of `App::logic` as `eframe` calls it, with the window minimized or back on the screen.
 fn logic(app: &mut PlayerApp, minimized: bool) {
@@ -37,6 +37,22 @@ fn picture(pts: f64) -> crate::video::Frame {
         color: Default::default(),
         pts,
     }
+}
+
+/// The list goes on past a file the player has no format for, and still says which and why.
+#[test]
+fn the_reason_stays_when_the_list_goes_on() {
+    let mut app = playing(&scratch("unsupported"), FILM, 0.0);
+    app.playlist.files.push(OTHER.into());
+    app.handle_engine_event(Event::Error(EngineError::Unsupported("a test".into())));
+    app.handle_engine_event(Event::TrackFailed);
+    assert_eq!(app.idx, Some(1));
+    let said = app.error_text(ErrorKind::Unsupported);
+    assert_eq!(app.status, format!("{}: {said}", file_name(FILM)));
+    assert_ne!(said, app.error_text(ErrorKind::Open));
+    app.handle_engine_event(Event::TrackEnded);
+    app.select(0);
+    assert!(app.status.is_empty());
 }
 
 /// The file was opening at a saved place, and the person asked for the start: the picture goes there with the sound.

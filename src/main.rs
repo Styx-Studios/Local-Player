@@ -863,7 +863,15 @@ impl PlayerApp {
             return;
         }
         match queue::next_index(len, i) {
-            Some(n) => self.select(n),
+            Some(n) => {
+                // The next one would take the reason away before it was read.
+                let why = (!ended && self.status_warn).then(|| format!("{}: {}", self.now, self.status));
+                self.select(n);
+                if let Some(why) = why {
+                    self.status = why;
+                    self.status_warn = true;
+                }
+            }
             None => {
                 self.transport = engine::Transport::Stopped;
                 self.position = 0.0;
