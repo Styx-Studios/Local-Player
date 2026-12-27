@@ -99,7 +99,8 @@ changing anything:** the rules below are the summary, not the whole.
   `Query` and again in `Ending`, and stops nothing: another app may cancel. It opens no dialog and must not panic
 - Keyboard: under a modal (`top_modal_layer()`: the update card, the Settings) the app reads no key and `Ctrl+K` opens
   nothing. A new shortcut goes after that check, in `handle_shortcuts`, and into `src/ui_tests/keys.rs`. A key held down
-  acts once, except `KEYS_THAT_REPEAT` (arrows, `Z`, `X`), and those only if they went down with nothing in front
+  acts once, except `KEYS_THAT_REPEAT` (arrows, `Z`, `X`), and those only if they went down
+  with nothing in front and during the same file
 - stderr: `say!` (`src/main.rs`), never `eprintln!`, which panics when nobody reads
 - Suite shell = `src/shell.rs` + craft-icons + craft-palette + craft-desktop-theme
   (mirrors of local-libs)

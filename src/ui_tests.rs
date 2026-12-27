@@ -262,9 +262,17 @@ fn track_and_video_commands_follow_the_player_state() {
     {
         assert!(!off(&empty, id), "{id} deveria estar ligado");
     }
-    let tracks = app_with_tracks("tracks", Prefs::new("en", ThemeMode::System));
-    for id in ["playback.toggle", "playback.stop", "playback.previous", "playback.next", "playback.back", "playback.forward", "playlist.clear"] {
+    let mut tracks = app_with_tracks("tracks", Prefs::new("en", ThemeMode::System));
+    for id in ["playback.toggle", "playback.stop", "playback.previous", "playback.next", "playlist.clear"] {
         assert!(!off(&tracks, id), "{id} deveria estar ligado com faixa");
+    }
+    // A step of 5 s needs a file that is open and not stopped.
+    for id in ["playback.back", "playback.forward"] {
+        assert!(off(&tracks, id), "{id} with the file stopped");
+    }
+    (tracks.opened, tracks.transport) = (true, crate::engine::Transport::Paused);
+    for id in ["playback.back", "playback.forward"] {
+        assert!(!off(&tracks, id), "{id} with the file open");
     }
     // Áudio puro: ainda sem vídeo nem legenda.
     assert!(off(&tracks, "video.rotate_cw"));
@@ -360,7 +368,9 @@ fn exit_in_the_palette_asks_to_quit() {
 /// A paleta fechada não rouba as teclas do player: M muda o mudo e a seta seeka, sem abrir nada.
 #[test]
 fn player_keys_still_work_with_the_palette_closed() {
-    let mut harness = harness(app_with_tracks("keys", Prefs::new("en", ThemeMode::Light)));
+    let mut app = app_with_tracks("keys", Prefs::new("en", ThemeMode::Light));
+    (app.opened, app.transport) = (true, crate::engine::Transport::Paused);
+    let mut harness = harness(app);
     harness.run_steps(2);
     press(&mut harness, egui::Key::M, egui::Modifiers::NONE);
     assert!(harness.state().muted);
@@ -372,7 +382,9 @@ fn player_keys_still_work_with_the_palette_closed() {
 /// Com as Configurações ou a paleta abertas, as teclas do player ficam quietas (Esc, setas e M são delas).
 #[test]
 fn player_keys_stay_quiet_while_an_overlay_is_open() {
-    let mut harness = harness(app_with_tracks("quiet", Prefs::new("en", ThemeMode::Light)));
+    let mut app = app_with_tracks("quiet", Prefs::new("en", ThemeMode::Light));
+    (app.opened, app.transport) = (true, crate::engine::Transport::Paused);
+    let mut harness = harness(app);
     harness.run_steps(2);
     click_bar(&mut harness, SEARCH);
     assert!(harness.state().palette.is_open());

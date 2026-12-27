@@ -154,6 +154,7 @@ impl PlayerApp {
         let (playlist, playback, audio, video, subtitles, settings, help, app) =
             (tr("Playlist"), tr("Playback"), tr("Audio"), tr("Video"), tr("Subtitles"), tr("Settings"), tr("Help"), "Local Player");
         let has_track = self.idx.is_some();
+        let can_step = self.can_step();
         let has_video = self.video.is_some();
         let has_subtitles = self.subtitles.is_some();
         let mut list = vec![
@@ -164,8 +165,8 @@ impl PlayerApp {
             Command::new("playback.stop", tr("Stop"), playback).enabled(has_track),
             Command::new("playback.previous", tr("Previous track"), playback).enabled(has_track),
             Command::new("playback.next", tr("Next track"), playback).enabled(has_track),
-            Command::new("playback.back", tr("Seek back 5 s"), playback).shortcut("Left").enabled(has_track),
-            Command::new("playback.forward", tr("Seek forward 5 s"), playback).shortcut("Right").enabled(has_track),
+            Command::new("playback.back", tr("Seek back 5 s"), playback).shortcut("Left").enabled(can_step),
+            Command::new("playback.forward", tr("Seek forward 5 s"), playback).shortcut("Right").enabled(can_step),
             Command::new("playback.resume", tr("Resume from last position"), playback).enabled(self.resume_point().is_some()),
             Command::new("audio.volume_up", tr("Volume up"), audio),
             Command::new("audio.volume_down", tr("Volume down"), audio),
@@ -205,8 +206,8 @@ impl PlayerApp {
             "playback.stop" => self.stop_playback(),
             "playback.previous" => self.play_prev(),
             "playback.next" => self.play_next(),
-            "playback.back" => self.seek_relative(-5.0),
-            "playback.forward" => self.seek_relative(5.0),
+            "playback.back" => self.seek_relative(-5.0, false),
+            "playback.forward" => self.seek_relative(5.0, false),
             "playback.resume" => {
                 if let Some(point) = self.resume_point() {
                     self.resume_playback(point);

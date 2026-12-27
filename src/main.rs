@@ -795,10 +795,26 @@ impl PlayerApp {
         self.seek_preview_until = Some(Instant::now() + Duration::from_millis(800));
     }
 
-    fn seek_relative(&mut self, delta: f64) {
-        if self.idx.is_some() {
-            self.seek_to(self.position + delta);
+    /// There is a place to seek from: the engine opened the file, and it is playing or paused.
+    fn can_step(&self) -> bool {
+        self.idx.is_some() && self.opened && self.transport != engine::Transport::Stopped
+    }
+
+    /// `delta` seconds from here. `held` is the repeat of a key still down: it stops a step short of the end, and
+    /// never ends the track. A new press past the end does, and the file counts as watched.
+    fn seek_relative(&mut self, delta: f64, held: bool) {
+        if !self.can_step() {
+            return;
         }
+        let mut to = self.position + delta;
+        if held && delta > 0.0 && self.duration > 0.0 {
+            let last = (self.duration - delta).max(0.0);
+            if self.position >= last {
+                return;
+            }
+            to = to.min(last);
+        }
+        self.seek_to(to);
     }
 
     fn play_prev(&mut self) {
@@ -1124,7 +1140,7 @@ impl PlayerApp {
             return;
         }
         let shift = ctx.input(|i| i.modifiers.shift);
-        for key in self.keys_pressed(ctx) {
+        for (key, held) in self.keys_pressed(ctx) {
             match key {
                 egui::Key::F => self.toggle_fullscreen(ctx),
                 egui::Key::Escape if self.fullscreen => self.set_fullscreen(ctx, false),
@@ -1141,17 +1157,17 @@ impl PlayerApp {
                 egui::Key::A => self.cycle_audio_track(),
                 egui::Key::Z => self.adjust_subtitle_delay(-0.5),
                 egui::Key::X => self.adjust_subtitle_delay(0.5),
-                egui::Key::ArrowLeft => self.seek_relative(-5.0),
-                egui::Key::ArrowRight => self.seek_relative(5.0),
+                egui::Key::ArrowLeft => self.seek_relative(-5.0, held),
+                egui::Key::ArrowRight => self.seek_relative(5.0, held),
                 _ => {}
             }
         }
     }
 
-    /// The keys that act in this pass, each once. The repeats of a key held down count only for [`KEYS_THAT_REPEAT`],
+    /// The keys that act in this pass, each once, and whether it is by being held. The repeats of a key held down count only for [`KEYS_THAT_REPEAT`],
     /// and only if the player had the keyboard when it went down.
-    fn keys_pressed(&mut self, ctx: &egui::Context) -> Vec<egui::Key> {
-        let mut acting = Vec::new();
+    fn keys_pressed(&mut self, ctx: &egui::Context) -> Vec<(egui::Key, bool)> {
+        let mut acting: Vec<(egui::Key, bool)> = Vec::new();
         ctx.input(|i| {
             for event in &i.events {
                 let egui::Event::Key { key, pressed, repeat, .. } = event else { continue };
@@ -1163,8 +1179,13 @@ impl PlayerApp {
                     self.keys_held.insert(*key);
                 }
                 let ours = !repeat || KEYS_THAT_REPEAT.contains(key) && self.keys_held.contains(key);
-                if ours && !acting.contains(key) {
-                    acting.push(*key);
+                if !ours {
+                    continue;
+                }
+                match acting.iter_mut().find(|(other, _)| other == key) {
+                    // Pressed anew in the same pass: the press counts, not the repeat.
+                    Some((_, held)) => *held &= *repeat,
+                    None => acting.push((*key, *repeat)),
                 }
             }
         });
@@ -2159,6 +2180,17 @@ fn resumable(saved: f64, duration: f64) -> Option<f64> {
     (saved >= RESUME_MIN_SECS && saved <= duration - RESUME_END_SECS).then_some(saved)
 }
 
+/// What to save for a file that is at `position`, when `saved` is what it has. Near the end (or past it) the next time
+/// starts again. In the first seconds, too few to be offered back, a place already saved stays: opening a film and
+/// stopping at once, or a disk that goes away as it opens, is not watching it from the start again.
+fn place_to_remember(position: f64, duration: f64, saved: Option<f64>) -> Option<f64> {
+    if duration > 0.0 && position > duration - 3.0 {
+        return Some(0.0);
+    }
+    let kept = position < RESUME_MIN_SECS && saved.is_some_and(|saved| saved >= RESUME_MIN_SECS);
+    (!kept).then_some(position)
+}
+
 /// Onde o play abre a faixa: **sempre do começo** por padrão — retomar é uma
 /// ação explícita (`use_resume`) e só vale se a posição salva for `resumable`.
 fn open_position(use_resume: bool, saved: Option<f64>, duration: f64) -> f64 {
@@ -2180,17 +2212,6 @@ fn fmt_time(secs: f64) -> String {
 
 /// The bar's clock: the position padded to the width of the duration, so it never jumps while it
 /// plays and takes no more room than the duration needs (the old fixed 8-column padding left a wide
-/// What to save for a file that is at `position`, when `saved` is what it has. Near the end (or past it) the next time
-/// starts again. In the first seconds, too few to be offered back, a place already saved stays: opening a film and
-/// stopping at once, or a disk that goes away as it opens, is not watching it from the start again.
-fn place_to_remember(position: f64, duration: f64, saved: Option<f64>) -> Option<f64> {
-    if duration > 0.0 && position > duration - 3.0 {
-        return Some(0.0);
-    }
-    let kept = position < RESUME_MIN_SECS && saved.is_some_and(|saved| saved >= RESUME_MIN_SECS);
-    (!kept).then_some(position)
-}
-
 /// gap that the audio-track button needs at the narrowest window).
 fn clock_text(position: f64, duration: f64) -> String {
     let total = fmt_time(duration);
@@ -2520,6 +2541,18 @@ mod tests {
         assert_eq!(resumable(11.0, 40.0), None);
     }
 
+    /// The first seconds of a file say nothing of where the person was in it; its end does.
+    #[test]
+    fn the_first_seconds_do_not_replace_a_saved_place() {
+        assert_eq!(place_to_remember(2.0, 3600.0, Some(1200.0)), None);
+        assert_eq!(place_to_remember(9.9, 0.0, Some(1200.0)), None);
+        assert_eq!(place_to_remember(10.0, 3600.0, Some(1200.0)), Some(10.0));
+        assert_eq!(place_to_remember(2.0, 3600.0, None), Some(2.0));
+        assert_eq!(place_to_remember(2.0, 3600.0, Some(4.0)), Some(2.0));
+        assert_eq!(place_to_remember(3598.0, 3600.0, Some(1200.0)), Some(0.0));
+        assert_eq!(place_to_remember(4.0, 5.0, Some(1200.0)), Some(0.0), "a short file that ended");
+    }
+
     /// Play sem o botão "Retomar" começa SEMPRE do zero; só o pedido explícito
     /// (e válido) abre na posição salva.
     #[test]
@@ -2541,18 +2574,6 @@ mod tests {
         assert_eq!(window_video_px(1920, 1080, (1, 1), 0), (1920, 1080));
         assert_eq!(window_video_px(1920, 1080, (0, 0), 0), (1920, 1080));
         // Girado 90°/270°: a janela fica retrato.
-    /// The first seconds of a file say nothing of where the person was in it; its end does.
-    #[test]
-    fn the_first_seconds_do_not_replace_a_saved_place() {
-        assert_eq!(place_to_remember(2.0, 3600.0, Some(1200.0)), None);
-        assert_eq!(place_to_remember(9.9, 0.0, Some(1200.0)), None);
-        assert_eq!(place_to_remember(10.0, 3600.0, Some(1200.0)), Some(10.0));
-        assert_eq!(place_to_remember(2.0, 3600.0, None), Some(2.0));
-        assert_eq!(place_to_remember(2.0, 3600.0, Some(4.0)), Some(2.0));
-        assert_eq!(place_to_remember(3598.0, 3600.0, Some(1200.0)), Some(0.0));
-        assert_eq!(place_to_remember(4.0, 5.0, Some(1200.0)), Some(0.0), "a short file that ended");
-    }
-
         assert_eq!(window_video_px(1920, 1080, (1, 1), 1), (1080, 1920));
         assert_eq!(window_video_px(1920, 1080, (1, 1), 3), (1080, 1920));
         // 180° não troca eixos.

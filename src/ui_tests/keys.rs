@@ -4,7 +4,14 @@ use egui::{Key, Modifiers};
 
 use super::closing::a_release;
 use super::*;
+use crate::engine::Transport;
 use crate::subtitle::{Embedded, Subtitles};
+
+/// The space opens again what is stopped, which shows here; playing, it only tells the engine to pause. Any other key
+/// has a file playing.
+fn ready_for(harness: &mut Harness<'_, PlayerApp>, key: Key) {
+    harness.state_mut().transport = if key == Key::Space { Transport::Stopped } else { Transport::Playing };
+}
 
 /// Every key of the player, with what holds it.
 const SHORTCUTS: [(Key, Modifiers); 14] = [
@@ -68,7 +75,7 @@ fn everything(name: &str) -> PlayerApp {
     let track = |language: &str| Embedded { subs: subs.clone(), language: language.into(), codec: "subrip".into() };
     app.embedded = vec![track("eng"), track("por")];
     app.subtitles = Some(subs.clone());
-    (app.duration, app.position, app.opened) = (3600.0, 100.0, true);
+    (app.duration, app.position, app.opened, app.transport) = (3600.0, 100.0, true, Transport::Playing);
     app
 }
 
@@ -110,6 +117,7 @@ fn offer(harness: &mut Harness<'_, PlayerApp>) {
 fn the_keys_act_on_the_player() {
     for (key, modifiers) in SHORTCUTS {
         let mut harness = player("keys-free");
+        ready_for(&mut harness, key);
         harness.state_mut().fullscreen = key == Key::Escape;
         let before = seen(&harness);
         press(&mut harness, key, modifiers);
@@ -125,6 +133,7 @@ fn no_key_acts_under_a_modal() {
     for (key, modifiers) in SHORTCUTS.into_iter().chain([(Key::K, Modifiers::COMMAND)]) {
         for (what, make) in [("the update card", with_the_card as fn(&str) -> _), ("another modal", under_another_modal)] {
             let mut harness = make("keys-modal");
+            ready_for(&mut harness, key);
             harness.state_mut().fullscreen = key == Key::Escape;
             let before = seen(&harness);
             press(&mut harness, key, modifiers);
@@ -183,6 +192,7 @@ fn only_the_keys_that_step_repeat() {
         let mut harness = player("held");
         // What acts only once is undone, so that a second time would show.
         let undo = |harness: &mut Harness<'_, PlayerApp>| {
+            ready_for(harness, held);
             let app = harness.state_mut();
             (app.opened, app.audio_requested) = (true, None);
             app.fullscreen |= held == Key::Escape;
@@ -223,6 +233,59 @@ fn a_key_held_since_a_modal_does_not_step() {
             key(&mut harness, held, true);
             assert_ne!(seen(&harness), still, "{held:?} pressed again did nothing");
         }
+    }
+}
+
+/// Held near the end, → stays a step short of it and lets the film play on; only a new press goes past.
+#[test]
+fn the_arrow_held_stops_short_of_the_end() {
+    let mut harness = player("held-end");
+    harness.state_mut().position = 3590.0;
+    key(&mut harness, Key::ArrowRight, true);
+    assert_eq!(harness.state().position, 3595.0);
+    for _ in 0..5 {
+        key(&mut harness, Key::ArrowRight, true);
+        assert_eq!(harness.state().position, 3595.0, "the repeat went on");
+    }
+    harness.state_mut().position = 3592.0;
+    key(&mut harness, Key::ArrowRight, true);
+    assert_eq!(harness.state().position, 3595.0, "the last repeat goes as far as it may");
+    key(&mut harness, Key::ArrowLeft, true);
+    assert_eq!(harness.state().position, 3590.0);
+    harness.state_mut().position = 3595.0;
+    key(&mut harness, Key::ArrowRight, false);
+    key(&mut harness, Key::ArrowRight, true);
+    assert_eq!(harness.state().position, 3600.0, "a new press ends it");
+}
+
+/// The key that was held when the film ended does nothing to the next one until it is pressed again.
+#[test]
+fn the_arrow_held_does_not_go_into_the_next_file() {
+    let mut harness = player("held-next");
+    key(&mut harness, Key::ArrowRight, true);
+    let app = harness.state_mut();
+    app.on_track_over(true);
+    assert_eq!(app.idx, Some(2));
+    (app.duration, app.position, app.opened, app.transport) = (3600.0, 0.0, true, Transport::Playing);
+    key(&mut harness, Key::ArrowRight, true);
+    assert_eq!(harness.state().position, 0.0, "the repeat went into the next file");
+    key(&mut harness, Key::ArrowRight, false);
+    key(&mut harness, Key::ArrowRight, true);
+    assert_eq!(harness.state().position, 5.0);
+}
+
+/// Stopped, or before the engine opens the file, there is no place to go from.
+#[test]
+fn the_arrows_do_nothing_with_nothing_playing() {
+    for (opened, transport) in [(true, Transport::Stopped), (false, Transport::Playing), (false, Transport::Stopped)] {
+        let mut harness = player("arrows-stopped");
+        (harness.state_mut().opened, harness.state_mut().transport) = (opened, transport);
+        for arrow in [Key::ArrowLeft, Key::ArrowRight] {
+            press(&mut harness, arrow, Modifiers::NONE);
+            assert_eq!(harness.state().position, 100.0, "{arrow:?}, opened: {opened}, {transport:?}");
+        }
+        let commands = harness.state().commands();
+        assert!(commands.iter().filter(|c| ["playback.back", "playback.forward"].contains(&c.id.as_str())).all(|c| !c.enabled));
     }
 }
 
