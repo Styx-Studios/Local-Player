@@ -36,8 +36,9 @@ the picture skips and the sound goes on.
 
 ## What it plays
 
-- **Video containers:** MP4, M4V, MOV, MKV, WebM, MPEG-TS (`.ts`, `.mpg`). What is inside decides how a file is read,
-  whatever its extension says.
+- **Video containers:** MP4, M4V, MOV, MKV, WebM, MPEG transport stream (`.ts`), MPEG program stream
+  and MPEG video with no container (`.mpg`, `.mpeg`). What is inside decides how a file is read, whatever its
+  extension says.
 - **Video codecs:** H.264 (progressive), HEVC (Main and Main 10), AV1, VP8, VP9, MPEG-2.
 - **HDR:** HEVC Main 10 with PQ or HLG, kept at 10 or 12 bits all the way to the GPU and tone-mapped
   to SDR with ITU-R BT.2390 (the peak comes from the file's MaxCLL or mastering metadata).
