@@ -365,6 +365,23 @@ mod tests {
         assert_eq!(given_up, 6, "two tries");
     }
 
+    /// An hour with none to leave out, and then a part of the film that has some: it is not another hour until it is found.
+    #[test]
+    fn a_film_that_changes_is_tried_again_soon() {
+        let mut catch_up = at_sixty();
+        let skips_after = |catch_up: &mut CatchUp, left_out: u64| {
+            let ask = catch_up.next(1.0, 1.5, STEP, None, unknown);
+            catch_up.decoded(ask, Work { decoded: 2, left_out: left_out.min(ask.skipped as u64) }, Duration::from_millis(33));
+            ask.skipped > 0
+        };
+        for _ in 0..200_000 {
+            skips_after(&mut catch_up, 0);
+        }
+        let first = (1..).find(|_| skips_after(&mut catch_up, 1));
+        assert!(first.is_some_and(|asked| asked <= 480), "after {first:?} pictures");
+        assert!((0..100).all(|_| skips_after(&mut catch_up, 1)), "and it goes on");
+    }
+
     /// One picture in two can be left out, and the decoder only has time to skip one: it starts from the wrong one of the
     /// pair, where all are decoded all the same, and finds the right one.
     #[test]

@@ -947,6 +947,99 @@ mod tests {
         assert!(shown.last().is_some_and(|(pts, _)| *pts > 110.0), "{:?}", shown.last());
     }
 
+    /// The pictures of [`Coded`], one byte each: 1 for one that no other needs.
+    struct Samples {
+        needed: usize,
+        count: usize,
+        picture: VideoFrame,
+        clock: Arc<Clock>,
+    }
+
+    impl filmcraft_codecs::gop::VideoSamples for Samples {
+        fn count(&self) -> usize {
+            self.count
+        }
+        fn pts(&self, i: usize) -> i64 {
+            i as i64
+        }
+        fn sync_before(&self, _: usize) -> usize {
+            0
+        }
+        fn sample_at(&self, t: i64) -> Option<usize> {
+            usize::try_from(t).ok().filter(|i| *i < self.count)
+        }
+        fn read(&self, i: usize) -> filmcraft_codecs::Result<Vec<u8>> {
+            Ok(vec![u8::from(!i.is_multiple_of(self.needed))])
+        }
+        fn make_decoder(&self) -> filmcraft_codecs::Result<Box<dyn filmcraft_codecs::VideoDecoder>> {
+            Ok(Box::new(TwentyASecond { picture: self.picture.clone(), clock: self.clock.clone() }))
+        }
+    }
+
+    struct TwentyASecond {
+        picture: VideoFrame,
+        clock: Arc<Clock>,
+    }
+
+    impl filmcraft_codecs::VideoDecoder for TwentyASecond {
+        fn decode(&mut self, _: &[u8], pts: i64) -> filmcraft_codecs::Result<Vec<filmcraft_codecs::DecodedFrame>> {
+            self.clock.publish(self.clock.position() + 1.0 / 20.0);
+            Ok(vec![filmcraft_codecs::DecodedFrame { pts, frame: self.picture.clone(), draft: false }])
+        }
+        fn flush(&mut self) -> Vec<filmcraft_codecs::DecodedFrame> {
+            Vec::new()
+        }
+        fn reset(&mut self) {}
+        fn name(&self) -> &str {
+            "twenty a second"
+        }
+        fn is_disposable(&self, sample: &[u8]) -> bool {
+            sample == [1]
+        }
+    }
+
+    /// A film that goes through the decoding of the fork, whose counters tell what was left out.
+    struct Coded {
+        info: filmcraft_media::MediaInfo,
+        pictures: filmcraft_codecs::gop::GopCache,
+        samples: Samples,
+    }
+
+    impl filmcraft_media::MediaSource for Coded {
+        fn info(&self) -> &filmcraft_media::MediaInfo {
+            &self.info
+        }
+        fn video_frame(&self, request: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
+            let n = (request.time.seconds() * Film::FPS + 0.01) as i64;
+            let late = filmcraft_media::cancel::catch_up().map(|_| n);
+            self.pictures.frame_late(&self.samples, n, late).map_err(|e| MediaError::Decode(e.to_string()))
+        }
+        fn audio(&self, _: i64, _: usize, _: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
+            Err(MediaError::NoStream("audio"))
+        }
+    }
+
+    /// 20 pictures a second for a film of 25, for a minute. With pictures to leave out it stays with the sound; with none it
+    /// shows what it decodes, but for the few it takes to find out.
+    #[test]
+    fn what_the_decoder_left_out_tells_whether_to_skip() {
+        for needed in [2, 1] {
+            let Film { info, picture, clock, .. } = Film::new("coded", 60.0, 0.0);
+            let samples = Samples { needed, count: 1500, picture, clock: clock.clone() };
+            let source: SharedSource = Arc::new(Coded { info, pictures: filmcraft_codecs::gop::GopCache::new(None), samples });
+            let info = VideoInfo::from_media(source.info()).expect("video");
+            let metrics = Arc::new(Metrics::new());
+            let pipeline = spawn(&source, info, true, 0.0, metrics.clone(), clock.clone()).expect("a thread");
+            pictures(&pipeline);
+            let (given_up, over) = (metrics.snapshot().dropped, clock.position());
+            if needed == 2 {
+                assert!(over < 61.0, "the film of 60 s took {over:.1}");
+            } else {
+                assert!((4..40).contains(&given_up), "{given_up} pictures were decoded and not shown");
+            }
+        }
+    }
+
     /// The window is minimized: the sound goes on and no picture is decoded. Back on the screen, the first one is that of
     /// the sound.
     #[test]
