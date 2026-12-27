@@ -92,7 +92,7 @@ fn order(head: &[u8], ext: &str) -> [Reader; 2] {
 pub(super) fn open<T>(path: &str, file: &MediaFile, with: impl FnMut(Reader) -> Result<T, EngineError>) -> Result<T, EngineError> {
     let head = file.head(HEAD).map_err(|e| EngineError::Open(format!("{path}: {e}")))?;
     let ext = extension(path);
-    if is_missing(&head) && !is_container(&head) {
+    if is_missing(&head) && !is_container(&head) && !is_sound(&head) {
         return Err(EngineError::Unsupported(format!("{path}: AC-3, DTS, TrueHD or ASF")));
     }
     open_known(&head, &ext, with).map_err(|why| match why {

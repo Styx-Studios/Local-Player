@@ -1835,6 +1835,14 @@ mod tests {
         assert_eq!(opened("whole.ts", &transport_stream(&[tables[0], tables[1], data].repeat(4))).err(), Some(ErrorKind::Unsupported));
     }
 
+    /// A WAV has its size where TrueHD has its mark: that of 41 s in the quality of a CD is the same.
+    #[test]
+    fn a_wav_of_any_size_is_a_wav() {
+        let mut wav = decoder::tests::wav_pcm16();
+        wav[4..8].copy_from_slice(&[0xF8, 0x72, 0x6F, 0x00]);
+        assert!(opened("a.wav", &wav).is_ok_and(|track| track.audio.is_some()));
+    }
+
     /// AC-3, DTS, TrueHD and ASF have a mark, and are told by it before the sound reader finds MPEG audio in the middle of them.
     #[test]
     fn a_format_that_is_missing_is_told_by_its_mark() {
