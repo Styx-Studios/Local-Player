@@ -715,7 +715,8 @@ fn run(rx: Receiver<(Asked, Cmd)>, mut events: Events, clock: Arc<Clock>, metric
         }
 
         if ended && let Some(track) = st.track.as_ref() {
-            fail = fail.or_else(|| cut_short(track, clock.position()));
+            // Not by the clock of the window: a seek asked for just now has moved it, and the engine is still here.
+            fail = fail.or_else(|| cut_short(track, st.position()));
         }
         fail = fail.and_then(|why| go_on_silent(&mut st, &clock, &events, why));
         if fail.is_some() || ended {
@@ -726,7 +727,7 @@ fn run(rx: Receiver<(Asked, Cmd)>, mut events: Events, clock: Arc<Clock>, metric
             st.last_hint = Instant::now();
             if let Some(t) = st.track.as_ref() {
                 let duration = t.duration.unwrap_or(0.0);
-                events.send(Event::PositionHint { position: clock.position(), duration });
+                events.send(Event::PositionHint { position: st.position(), duration });
             }
         }
     }
