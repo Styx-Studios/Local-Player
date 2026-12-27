@@ -43,6 +43,37 @@ fn is_sound(head: &[u8]) -> bool {
     [&b"ID3"[..], b"fLaC", b"OggS", b"FORM", b"RIFF"].iter().any(|mark| head.starts_with(mark)) && !is_container(head)
 }
 
+/// The extensions of films. What has one and no mark goes to [`Reader::Container`].
+const FILMS: [&str; 11] = ["mp4", "m4v", "mov", "mkv", "webm", "avi", "m2ts", "mts", "ts", "mpg", "mpeg"];
+
+/// The mark of a format that no reader has: AC-3 and E-AC-3, DTS (four ways to write it), TrueHD, ASF (WMV and WMA).
+fn is_missing(head: &[u8]) -> bool {
+    let ac3 = head.starts_with(&[0x0B, 0x77]) && head.get(5).is_some_and(|b| b >> 3 <= 16);
+    let marks: [&[u8]; 5] =
+        [&[0x7F, 0xFE, 0x80, 0x01], &[0xFE, 0x7F, 0x01, 0x80], &[0x1F, 0xFF, 0xE8, 0x00], &[0xFF, 0x1F, 0x00, 0xE8], &[0x30, 0x26, 0xB2, 0x75]];
+    ac3 || marks.iter().any(|mark| head.starts_with(mark)) || head.get(4..7) == Some(&[0xF8, 0x72, 0x6F])
+}
+
+/// A packet that starts a piece of picture or of sound, in the start of a transport stream.
+fn has_a_piece(head: &[u8]) -> bool {
+    (0..head.len()).filter(|&at| head[at] == 0x47).any(|at| {
+        let Some(&[flags, _, control]) = head.get(at + 1..at + 4) else { return false };
+        let adaptation = if control & 0x20 != 0 { head.get(at + 4).map_or(0, |size| usize::from(*size) + 1) } else { 0 };
+        flags & 0x40 != 0 && control & 0x10 != 0 && head.get(at + 4 + adaptation..).is_some_and(|piece| piece.starts_with(&[0, 0, 1]))
+    })
+}
+
+/// A file that a reader refused as unsupported, for `why`, is damaged instead: nothing in it says what it is, though its
+/// name is of something that plays, or it was cut before the first picture.
+fn is_damaged(head: &[u8], ext: &str, why: &str) -> bool {
+    if is_container(head) {
+        // What the two readers say of a file with nothing in it. The second says it too when it knows none of what is there.
+        why.ends_with("no playable tracks") || why.ends_with("no video or audio streams") && !has_a_piece(head)
+    } else {
+        !mp4::sniff(head) && !is_sound(head) && (head.is_empty() || crate::MEDIA_EXTS.contains(&ext) || FILMS.contains(&ext))
+    }
+}
+
 /// The reader to try first, and the other one.
 fn order(head: &[u8], ext: &str) -> [Reader; 2] {
     let mp4 = mp4::sniff(head);
@@ -50,29 +81,39 @@ fn order(head: &[u8], ext: &str) -> [Reader; 2] {
         // The same container for both: the sound reader has the ALAC that the other one lacks.
         !matches!(ext, "m4a" | "m4b")
     } else {
-        is_container(head)
-            || !is_sound(head) && matches!(ext, "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "m2ts" | "mts" | "ts" | "mpg" | "mpeg")
+        is_container(head) || !is_sound(head) && FILMS.contains(&ext)
     };
     if container { [Reader::Container, Reader::Sound] } else { [Reader::Sound, Reader::Container] }
 }
 
 /// Opens `file` with the reader its content asks for and, when that one can't, with the other (AAC in 5.1 in an `.m4a`,
 /// ALAC in an `.mp4`). When neither can, the reason is the first one's, unless that one only looked for something it knows
-/// and found nothing.
-pub(super) fn open<T>(path: &str, file: &MediaFile, mut with: impl FnMut(Reader) -> Result<T, EngineError>) -> Result<T, EngineError> {
+/// and found nothing. That the format is missing is only said of a file that has the mark of one, or that a reader knew.
+pub(super) fn open<T>(path: &str, file: &MediaFile, with: impl FnMut(Reader) -> Result<T, EngineError>) -> Result<T, EngineError> {
     let head = file.head(HEAD).map_err(|e| EngineError::Open(format!("{path}: {e}")))?;
-    let [first, other] = order(&head, &extension(path));
+    let ext = extension(path);
+    if is_missing(&head) && !is_container(&head) {
+        return Err(EngineError::Unsupported(format!("{path}: AC-3, DTS, TrueHD or ASF")));
+    }
+    open_known(&head, &ext, with).map_err(|why| match why {
+        EngineError::Unsupported(why) if is_damaged(&head, &ext, &why) => EngineError::Open(why),
+        why => why,
+    })
+}
+
+fn open_known<T>(head: &[u8], ext: &str, mut with: impl FnMut(Reader) -> Result<T, EngineError>) -> Result<T, EngineError> {
+    let [first, other] = order(head, ext);
     let why = match with(first) {
         Err(why @ (EngineError::Open(_) | EngineError::Unsupported(_))) => why,
         done => return done,
     };
     // The sound reader looks for MPEG audio anywhere in a file, and finds what looks like it inside a film, also in one whose
     // start was lost.
-    if is_container(&head) || first == Reader::Container && !mp4::sniff(&head) && !decoder::starts_with_a_frame(&head) {
+    if is_container(head) || first == Reader::Container && !mp4::sniff(head) && !decoder::starts_with_a_frame(head) {
         return Err(why);
     }
     with(other).map_err(|no| match no {
-        EngineError::Unsupported(_) if first == Reader::Sound && !head.is_empty() && !is_sound(&head) => no,
+        EngineError::Unsupported(_) if first == Reader::Sound && !is_sound(head) => no,
         _ => why,
     })
 }
@@ -175,6 +216,8 @@ mod tests {
             said.expect_err("refused").kind()
         };
         assert_eq!(kind("a.ac3", &[0x0B, 0x77, 1, 2, 3, 4]), ErrorKind::Unsupported);
+        assert_eq!(kind("a.ape", b"MAC \x96\x0F\0\0"), ErrorKind::Unsupported);
+        assert_eq!(kind("a.mp3", &[0; 100]), ErrorKind::Open, "it says nothing of what it is");
         assert_eq!(kind("a.flac", b"fLaC\0\0\0\x22"), ErrorKind::Open, "it is one, and it was cut");
         assert_eq!(kind("a.mp3", b""), ErrorKind::Open);
     }

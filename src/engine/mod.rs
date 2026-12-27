@@ -1697,6 +1697,55 @@ mod tests {
         }
     }
 
+    /// Packets of a transport stream, 188 bytes each, on the PID that comes with them.
+    fn transport_stream(packets: &[(u16, &[u8])]) -> Vec<u8> {
+        let packet = |(pid, payload): &(u16, &[u8])| {
+            let mut packet = vec![0x47, 0x40 | (pid >> 8) as u8, *pid as u8, 0x10];
+            packet.extend_from_slice(payload);
+            packet.resize(188, 0xFF);
+            packet
+        };
+        packets.iter().flat_map(packet).collect()
+    }
+
+    /// A file that was cut or lost its start is damaged; one in a format the player lacks is whole. The message says which.
+    #[test]
+    fn a_damaged_file_is_not_a_format_that_is_missing() {
+        let zeroed = vec![0; 70_000];
+        for name in ["a.mp3", "a.aac", "a.flac", "a.wav", "a.m4a", "a.opus", "a.mkv", "a.mp4", "a.ts"] {
+            assert_eq!(opened(name, &zeroed).err(), Some(ErrorKind::Open), "{name}");
+        }
+        // A Matroska with no track yet, and a transport stream that says what it has and has none of it.
+        let mkv = b"\x1A\x45\xDF\xA3\x8B\x42\x82\x88matroska\x18\x53\x80\x67\x01\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x16\x54\xAE\x6B\x80";
+        assert_eq!(opened("cut.mkv", mkv).err(), Some(ErrorKind::Open));
+        let pat = b"\0\0\xB0\x0D\0\x01\xC1\0\0\0\x01\xE1\0\0\0\0\0";
+        let pmt = b"\0\x02\xB0\x12\0\x01\xC1\0\0\xE1\x01\xF0\0\x9F\xE1\x01\xF0\0\0\0\0\0";
+        let tables = [(0, &pat[..]), (0x100, &pmt[..])];
+        assert_eq!(opened("cut.ts", &transport_stream(&tables.repeat(4))).err(), Some(ErrorKind::Open));
+        // With pictures or sound in it, of a kind that nobody here knows, it is whole.
+        let data = (0x101, &b"\0\0\x01\xBD\0\x20\x80\x80\x05\x21\0\x01\0\x01some data"[..]);
+        assert_eq!(opened("whole.ts", &transport_stream(&[tables[0], tables[1], data].repeat(4))).err(), Some(ErrorKind::Unsupported));
+    }
+
+    /// AC-3, DTS, TrueHD and ASF have a mark, and are told by it before the sound reader finds MPEG audio in the middle of them.
+    #[test]
+    fn a_format_that_is_missing_is_told_by_its_mark() {
+        let marks: [&[u8]; 6] = [
+            &[0x0B, 0x77, 0x11, 0xE1, 0x1E, 0x40],
+            &[0x0B, 0x77, 0x01, 0xFF, 0x3F, 0x86],
+            &[0x7F, 0xFE, 0x80, 0x01, 0xFC, 0x3C],
+            &[0xFE, 0x7F, 0x01, 0x80, 0x3C, 0xFC],
+            &[0x22, 0x38, 0x44, 0x67, 0xF8, 0x72, 0x6F, 0xBA],
+            &[0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11],
+        ];
+        for mark in marks {
+            let file = [mark, &[0; 500], &mpeg_audio()].concat();
+            for name in ["a.ac3", "a.mp3", "a.mkv", "a"] {
+                assert_eq!(opened(name, &file).err(), Some(ErrorKind::Unsupported), "{mark:x?} as {name}");
+            }
+        }
+    }
+
     /// The sound of a file that declares 10 s, heard to the last sample there is of it.
     #[test]
     fn a_sound_that_stops_half_way_fails_and_a_whole_one_ends() {
