@@ -24,6 +24,7 @@ use filmcraft_time::{FrameRate, Tick};
 
 use crate::audio::{PacketDecoder, decode_pcm};
 use crate::gop::{GopCache, VideoSamples};
+use crate::in_band::{InBand, is_annexb, length_prefixed};
 use crate::stream_color::ColorCodes;
 use crate::video::VideoDecoder;
 use crate::{CodecError, make_video_decoder};
@@ -57,6 +58,8 @@ pub struct MkvSource {
     vtrack: Option<usize>,
     /// Video codec as an ISO-BMFF sample entry (for the decoder factories).
     ventry: Option<SampleEntry>,
+    /// // fork local-player-rs: `ventry` was made from the stream, whose samples are Annex B.
+    in_band: bool,
     video: GopCache,
     /// The alpha layer of a VP8 / VP9 track with `AlphaMode` 1 (WebM transparency, #402).
     alpha: Option<Arc<crate::webm_alpha::AlphaLayer>>,
@@ -391,6 +394,7 @@ impl MkvSource {
         };
         let mut explicit_color = None;
         let mut ventry = None;
+        let mut in_band = false;
         // display rotation from the track's Projection (portrait phone video is stored landscape)
         let rotation = vtrack.and_then(|i| file.tracks[i].video.as_ref()).and_then(|v| v.display_rotation()).unwrap_or(0);
         let video = vtrack.map(|i| {
@@ -412,6 +416,17 @@ impl MkvSource {
                 }
             };
             ventry = sample_entry(&t.codec, &t.codec_private, t.video.as_ref(), w as u16, h as u16);
+            // // fork local-player-rs: no `avcC` / `hvcC` in the container.
+            let codec = match t.codec {
+                Codec::Avc { .. } => Some(InBand::Avc),
+                Codec::Hevc { .. } => Some(InBand::Hevc),
+                _ => None,
+            };
+            let codec = codec.filter(|_| ventry.is_none() || is_annexb(&t.codec_private));
+            if let Some(entry) = codec.and_then(|c| c.entry(&t.codec_private, |k| file.read_sample(&bytes, i, k).ok(), w as u16, h as u16)) {
+                ventry = Some(entry);
+                in_band = true;
+            }
             let (color, explicit) = color_of(&v, w, h, ventry.as_ref().and_then(|e| crate::stream_color::from_codec_config(&e.codec)));
             if explicit {
                 explicit_color = Some(color);
@@ -469,7 +484,7 @@ impl MkvSource {
                 && t.samples.iter().any(|s| s.addition.is_some())
         });
         let alpha = alpha.map(|t| Arc::new(crate::webm_alpha::AlphaLayer::new(bytes.clone(), t.samples.iter().map(|s| (s.pts, s.addition)))));
-        Ok(Self { info, bytes, file, vtrack, ventry, video: GopCache::new(explicit_color).with_rotation(rotation), alpha, audios })
+        Ok(Self { info, bytes, file, vtrack, ventry, in_band, video: GopCache::new(explicit_color).with_rotation(rotation), alpha, audios })
     }
 
     fn read(&self, track: usize, i: usize) -> crate::Result<Vec<u8>> {
@@ -603,7 +618,8 @@ impl VideoSamples for MkvVideo<'_> {
         Some(k)
     }
     fn read(&self, i: usize) -> crate::Result<Vec<u8>> {
-        self.src.read(self.track, i)
+        let sample = self.src.read(self.track, i)?;
+        Ok(if self.src.in_band { length_prefixed(sample) } else { sample })
     }
     fn make_decoder(&self) -> crate::Result<Box<dyn VideoDecoder>> {
         let Some(e) = &self.src.ventry else {

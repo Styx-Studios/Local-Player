@@ -249,6 +249,16 @@ consumiu a amostra quando devolve o erro (o de H.264 por quadros pode estar fala
 **O preço.** Os quadros que dependem do perdido saem com a referência que houver (o H.264 e o HEVC do fork já a aproximam),
 então pode haver mancha até o próximo keyframe, como nos outros players. Sem PR.
 
+## Divergência 8 - H.264 e HEVC sem `CodecPrivate` no Matroska (`crates/codecs/src/in_band.rs`, novo, e `mkv.rs`)
+
+**O que muda.** Quando a faixa não tem `avcC`/`hvcC` e as amostras são Annex B, `MkvSource` monta o registro com o
+VPS/SPS/PPS do próprio fluxo (as 8 primeiras amostras, ou o `CodecPrivate` quando ele é Annex B) e passa cada amostra lida
+para a forma com tamanho na frente. Daí em diante é o caminho de sempre: software, hardware (`NalStreamInfo`) e cor. Testes:
+`crates/codecs/src/in_band_tests.rs`.
+
+**Por quê.** O `MediaRecorder` do Chrome grava MKV com H.264 assim, e o arquivo dava "no decoder for H.264 video". Uma
+faixa com as amostras já com tamanho e sem registro continua recusada: não há de onde tirar os parâmetros. Sem PR.
+
 ## Fora do fork (nem divergência, nem patch)
 
 - **Prioridade da thread de decode.** O app baixa a prioridade da própria thread `video-decode`

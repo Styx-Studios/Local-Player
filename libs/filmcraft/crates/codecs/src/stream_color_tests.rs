@@ -19,7 +19,7 @@ use crate::stream_color::{ColorCodes, from_codec_config, resolve};
 /// The video signal description of a VUI: (colour_primaries, transfer_characteristics,
 /// matrix_coefficients) when `colour_description_present_flag` is set, and the range flag.
 #[derive(Clone, Copy)]
-struct Signal {
+pub(crate) struct Signal {
     codes: Option<(u8, u8, u8)>,
     full_range: bool,
 }
@@ -42,7 +42,7 @@ fn signal(w: &mut BitWriter, s: Signal) {
 
 /// A Baseline H.264 SPS NAL unit (ITU-T H.264 §7.3.2.1.1, VUI per Annex E.1.1) of
 /// `mbs_w`×`mbs_h` macroblocks, with a VUI carrying `vui` (no VUI when `None`).
-fn h264_sps(mbs_w: u32, mbs_h: u32, vui: Option<Signal>) -> Vec<u8> {
+pub(crate) fn h264_sps(mbs_w: u32, mbs_h: u32, vui: Option<Signal>) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.write_bits(66, 8); // profile_idc: Baseline
     w.write_bits(0, 8); // constraint flags
@@ -75,7 +75,7 @@ fn h264_sps(mbs_w: u32, mbs_h: u32, vui: Option<Signal>) -> Vec<u8> {
 
 /// A Main 10 HEVC SPS NAL unit (ITU-T H.265 §7.3.2.2, VUI per Annex E.2.1) of `width`×`height`
 /// (multiples of 8), with a VUI carrying `vui` (no VUI when `None`).
-fn hevc_sps(width: u32, height: u32, vui: Option<Signal>) -> Vec<u8> {
+pub(crate) fn hevc_sps(width: u32, height: u32, vui: Option<Signal>) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.write_bits(0, 4); // sps_video_parameter_set_id
     w.write_bits(0, 3); // sps_max_sub_layers_minus1
