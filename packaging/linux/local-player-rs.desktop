@@ -11,4 +11,4 @@ Terminal=false
 # O runner nativo não completa o handshake de startup-notification (igual ao local-image).
 StartupNotify=false
 StartupWMClass=local-player-rs
-MimeType=video/mp4;video/x-m4v;video/quicktime;video/x-matroska;video/webm;audio/mpeg;audio/flac;audio/ogg;audio/x-opus+ogg;audio/x-wav;audio/mp4;audio/aac;
+MimeType=video/mp4;video/x-m4v;video/quicktime;video/x-matroska;video/webm;audio/mpeg;audio/flac;audio/ogg;audio/x-opus+ogg;audio/x-wav;audio/mp4;audio/aac;audio/x-aiff;video/mp2t;video/mpeg;

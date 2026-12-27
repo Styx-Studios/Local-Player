@@ -11,13 +11,22 @@ decisions that govern the app.
 
 ## Known open items
 
-- **AVI, MPEG-TS and AIFF** — the vendored readers know them, but the player does not offer them: no real file of these
-  formats was tried yet. They enter `MEDIA_EXTS`, the installers and the README together, each with a file that plays.
+- **Formats that are not offered** — a format enters `MEDIA_EXTS`, the installers and the README together, with a real file
+  that plays. What each missing one takes:
+  - Bare `.ac3` and `.eac3`: small. The decoder is there, a reader of frames with no container is not.
+  - AVI: the container is read, with H.264 and Motion JPEG inside, but most real files are MPEG-4 Part 2.
+  - `.m2ts` and `.mts`: read as `.ts` is, but cameras and discs often carry interlaced H.264.
+  - Interlaced H.264 (fields and MBAFF): large, in the vendored decoder. The hardware decoders could do it sooner.
+  - MPEG-4 Part 2 (DivX, Xvid): large, a new decoder. DTS: large, a new decoder; TrueHD, another.
+  - WMV: very large, a container (ASF), a family of video decoders (WMV, VC-1) and one of sound (WMA).
+  - 3GP of old phones (H.263 with AMR), IMA ADPCM in AIFC and AVI: two small decoders and a medium one, for few files.
 - **Covered window** — minimized, the player decodes no video; behind another window it still does, as winit does not
   report it on Windows.
 - **Slow decoding** — when the decoder cannot keep up, pictures are skipped and the sound goes on. In a film with no
   pictures that can be left out (no B-frames: phones, screen recorders) the delay is limited only by the distance between
-  keyframes, which the vendored `MediaSource` does not tell the player.
+  keyframes. The vendored `MediaSource` does not tell where the next keyframe is, so the player cannot aim at it.
+- **Bits of a film before its first picture** — the vendored Matroska, AVI and MPEG readers leave `pixel_format` empty. The
+  player learns of 10 bits from the first decoded picture, and `--probe` decodes one to say it.
 - **4K HEVC hwdec** — MF/DXVA covers Main/Main 10 and VP9/AV1; real 4K HEVC on
   hardware is still to be validated (SW may not hold up alone, and the GPU→CPU readback grows
   with the resolution).
@@ -28,7 +37,8 @@ decisions that govern the app.
   ignored (warnings on stderr); no line collision and no automatic wrapping.
 - **Surround output and unnamed layouts** — sound is always sent to two channels. A few streams do not say which
   speaker is which where the player reads them: AAC with 8 channels (configurations 7 and 12 look alike), AC-3 with 4,
-  PCM with 3, 4, 5 or 7. Of these only the first two channels play (`src/engine/channels.rs`).
+  PCM with 3, 4, 5 or 7. Of these only the first two channels play (`src/engine/channels.rs`). The vendored AC-3 and AAC
+  decoders know the layout, and do not expose it.
 - **Audio device hot-swap** — changing the output requires reopening the track/app.
 - **Gapless** — the playlist's auto-advance works, but without gapless outside MP3.
 - **Embedded subtitles** — text is supported (SRT/VTT/ASS from MKV and tx3g from MP4). Bitmap

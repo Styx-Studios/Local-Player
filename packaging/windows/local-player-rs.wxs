@@ -108,6 +108,11 @@
         <RegistryValue Root="HKMU" Key="Software\Classes\.wav\OpenWithProgids" Name="LocalPlayerRs.Media" Value="" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\.m4a\OpenWithProgids" Name="LocalPlayerRs.Media" Value="" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\.aac\OpenWithProgids" Name="LocalPlayerRs.Media" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\.aif\OpenWithProgids" Name="LocalPlayerRs.Media" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\.aiff\OpenWithProgids" Name="LocalPlayerRs.Media" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\.ts\OpenWithProgids" Name="LocalPlayerRs.Media" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\.mpg\OpenWithProgids" Name="LocalPlayerRs.Media" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\.mpeg\OpenWithProgids" Name="LocalPlayerRs.Media" Value="" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\Applications\local-player-rs.exe" Name="FriendlyAppName" Value="Local Player" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\Applications\local-player-rs.exe\shell\open\command" Value="&quot;[#LocalPlayerRsExe]&quot; &quot;%1&quot;" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\Applications\local-player-rs.exe\SupportedTypes" Name=".mp4" Value="" Type="string" />
@@ -122,6 +127,11 @@
         <RegistryValue Root="HKMU" Key="Software\Classes\Applications\local-player-rs.exe\SupportedTypes" Name=".wav" Value="" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\Applications\local-player-rs.exe\SupportedTypes" Name=".m4a" Value="" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\Applications\local-player-rs.exe\SupportedTypes" Name=".aac" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\local-player-rs.exe\SupportedTypes" Name=".aif" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\local-player-rs.exe\SupportedTypes" Name=".aiff" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\local-player-rs.exe\SupportedTypes" Name=".ts" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\local-player-rs.exe\SupportedTypes" Name=".mpg" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\local-player-rs.exe\SupportedTypes" Name=".mpeg" Value="" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\LocalPlayerRs\Capabilities" Name="ApplicationName" Value="Local Player" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\LocalPlayerRs\Capabilities" Name="ApplicationDescription" Value="Audio and video player" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\LocalPlayerRs\Capabilities" Name="ApplicationIcon" Value="[#LocalPlayerRsExe],0" Type="string" />
@@ -137,6 +147,11 @@
         <RegistryValue Root="HKMU" Key="Software\LocalPlayerRs\Capabilities\FileAssociations" Name=".wav" Value="LocalPlayerRs.Media" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\LocalPlayerRs\Capabilities\FileAssociations" Name=".m4a" Value="LocalPlayerRs.Media" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\LocalPlayerRs\Capabilities\FileAssociations" Name=".aac" Value="LocalPlayerRs.Media" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\LocalPlayerRs\Capabilities\FileAssociations" Name=".aif" Value="LocalPlayerRs.Media" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\LocalPlayerRs\Capabilities\FileAssociations" Name=".aiff" Value="LocalPlayerRs.Media" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\LocalPlayerRs\Capabilities\FileAssociations" Name=".ts" Value="LocalPlayerRs.Media" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\LocalPlayerRs\Capabilities\FileAssociations" Name=".mpg" Value="LocalPlayerRs.Media" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\LocalPlayerRs\Capabilities\FileAssociations" Name=".mpeg" Value="LocalPlayerRs.Media" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\RegisteredApplications" Name="LocalPlayerRs" Value="Software\LocalPlayerRs\Capabilities" Type="string" />
       </Component>
     </ComponentGroup>

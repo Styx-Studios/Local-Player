@@ -12,6 +12,10 @@ pub enum ErrorKind {
     NoDevice,
     /// O arquivo não abriu (formato desconhecido, corrompido, sem faixa).
     Open,
+    /// The file is whole, for all we know, in a format (or with a picture in a format) that the player doesn't have.
+    Unsupported,
+    /// The same of the sound of a film, which plays without it.
+    UnsupportedSound,
     /// O arquivo abriu mas a decodificação falhou no meio.
     Decode,
     /// O formato não permite seek (ou o seek falhou).
@@ -29,6 +33,10 @@ pub enum EngineError {
     NoDevice(String),
     #[error("could not open the file: {0}")]
     Open(String),
+    #[error("this player does not have the format: {0}")]
+    Unsupported(String),
+    #[error("this player does not have the format of the sound: {0}")]
+    UnsupportedSound(String),
     #[error("decoding failed: {0}")]
     Decode(String),
     #[error("media dimensions are too large: {0}")]
@@ -42,6 +50,8 @@ impl EngineError {
         match self {
             Self::NoDevice(_) => ErrorKind::NoDevice,
             Self::Open(_) => ErrorKind::Open,
+            Self::Unsupported(_) => ErrorKind::Unsupported,
+            Self::UnsupportedSound(_) => ErrorKind::UnsupportedSound,
             Self::Decode(_) => ErrorKind::Decode,
             Self::TooLarge(_) => ErrorKind::TooLarge,
             Self::EngineStopped(_) => ErrorKind::Engine,
@@ -54,6 +64,8 @@ impl fmt::Display for ErrorKind {
         f.write_str(match self {
             Self::NoDevice => "no device",
             Self::Open => "open",
+            Self::Unsupported => "unsupported",
+            Self::UnsupportedSound => "unsupported sound",
             Self::Decode => "decode",
             Self::Seek => "seek",
             Self::TooLarge => "too large",

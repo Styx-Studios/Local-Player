@@ -60,6 +60,9 @@
     <mediatype>audio/x-wav</mediatype>
     <mediatype>audio/mp4</mediatype>
     <mediatype>audio/aac</mediatype>
+    <mediatype>audio/x-aiff</mediatype>
+    <mediatype>video/mp2t</mediatype>
+    <mediatype>video/mpeg</mediatype>
   </provides>
   <releases>
     <release version="@VERSION@" date="@DATE@"/>

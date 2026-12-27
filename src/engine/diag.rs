@@ -87,7 +87,7 @@ pub fn probe(path: &str) -> Result<ProbeReport, EngineError> {
 
 /// A file of sound alone: what the first piece of it says, as no container says more.
 fn probe_sound(path: &str, file: &MediaFile) -> Result<ProbeReport, EngineError> {
-    let mut source = decoder::open(path, file).map_err(EngineError::Open)?;
+    let mut source = decoder::open(path, file)?;
     let first = source.next_chunk().map_err(EngineError::Open)?.ok_or_else(|| EngineError::Open(format!("{path}: no sound")))?;
     let duration = source.duration().unwrap_or(0.0);
     let channels = first.layout.count() as u32;
@@ -221,14 +221,84 @@ pub struct BenchReport {
     pub decoder: String,
 }
 
+/// What `--bench` says of a track of sound: that it decodes, and that it is not silence.
+#[derive(Clone, Debug)]
+pub struct BenchSound {
+    pub codec: String,
+    pub channels: usize,
+    pub secs: f64,
+    pub peak: f32,
+    pub error: Option<String>,
+}
+
+/// Decodes up to [`SOUND_SECS`] of each track of sound of `path`.
+pub fn bench_sound(path: &str, seconds: Option<f64>) -> Result<Vec<BenchSound>, EngineError> {
+    const SOUND_SECS: f64 = 10.0;
+    const RATE: u32 = 48_000;
+    let limit = seconds.unwrap_or(SOUND_SECS).min(SOUND_SECS);
+    let file = video::open_file(path, Wanted::default())?;
+    formats::open(path, &file, |reader| match reader {
+        Reader::Sound => {
+            let mut source = decoder::open(path, &file)?;
+            Ok(vec![listen(source.codec().to_owned(), source.as_mut(), limit)])
+        }
+        Reader::Container => {
+            let source = video::open_media(path, &file)?;
+            let info = source.info();
+            let tracks = info.audio_streams.iter().enumerate();
+            Ok(tracks
+                .map(|(n, stream)| match video::MediaAudio::open(source.clone(), n, RATE, info.duration.seconds()) {
+                    Ok(mut sound) => listen(stream.codec.clone(), sound.as_mut(), limit),
+                    Err(e) => BenchSound {
+                        codec: stream.codec.clone(),
+                        channels: stream.channels as usize,
+                        secs: 0.0,
+                        peak: 0.0,
+                        error: Some(e.to_string()),
+                    },
+                })
+                .collect())
+        }
+    })
+}
+
+fn listen(codec: String, source: &mut dyn decoder::AudioSource, limit: f64) -> BenchSound {
+    let mut heard = BenchSound { codec, channels: 0, secs: 0.0, peak: 0.0, error: None };
+    while heard.secs < limit {
+        match catch_unwind(AssertUnwindSafe(|| source.next_chunk())) {
+            Ok(Ok(Some(chunk))) => {
+                heard.channels = chunk.layout.count();
+                heard.secs += (chunk.samples.len() / heard.channels.max(1)) as f64 / f64::from(chunk.rate.max(1));
+                heard.peak = chunk.samples.iter().fold(heard.peak, |peak, sample| peak.max(sample.abs()));
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(why)) => {
+                heard.error = Some(why);
+                break;
+            }
+            Err(_) => {
+                heard.error = Some("decoder panicked".into());
+                break;
+            }
+        }
+    }
+    heard
+}
+
 /// Decodifica `seconds` segundos (ou a faixa inteira, se `None`) o mais rápido
-/// possível e mede o decode por frame.
-pub fn bench(path: &str, seconds: Option<f64>) -> Result<BenchReport, EngineError> {
-    let source = video::open_media(path, &video::open_file(path, Wanted::default())?)?;
+/// possível e mede o decode por frame. `None`: a file with no picture.
+pub fn bench(path: &str, seconds: Option<f64>) -> Result<Option<BenchReport>, EngineError> {
+    let file = video::open_file(path, Wanted::default())?;
+    formats::open(path, &file, |reader| match reader {
+        Reader::Container => bench_video(path, &file, seconds),
+        Reader::Sound => decoder::open(path, &file).map(|_| None),
+    })
+}
+
+fn bench_video(path: &str, file: &MediaFile, seconds: Option<f64>) -> Result<Option<BenchReport>, EngineError> {
+    let source = video::open_media(path, file)?;
     let info = source.info();
-    let Some(vinfo) = VideoInfo::from_media(info) else {
-        return Err(EngineError::Open(format!("{path}: a faixa nao tem video (o bench mede decode de video)")));
-    };
+    let Some(vinfo) = VideoInfo::from_media(info) else { return Ok(None) };
     if !(vinfo.fps.is_finite() && vinfo.fps > 0.0) {
         return Err(EngineError::Open(format!("{path}: frame rate invalido ({})", vinfo.fps)));
     }
@@ -309,7 +379,7 @@ pub fn bench(path: &str, seconds: Option<f64>) -> Result<BenchReport, EngineErro
     let p95 = percentile(&sorted, 0.95);
     let max = sorted.last().map_or(0.0, |v| f64::from(*v) / 1e3);
 
-    Ok(BenchReport {
+    Ok(Some(BenchReport {
         path: path.to_string(),
         codec: info.video.as_ref().map(|v| v.codec.clone()).unwrap_or_default(),
         width: vinfo.width,
@@ -333,7 +403,7 @@ pub fn bench(path: &str, seconds: Option<f64>) -> Result<BenchReport, EngineErro
         rss_peak_mb,
         hwdec: hwdec_policy_label(),
         decoder: decoder_label(&hw, codec_label),
-    })
+    }))
 }
 
 /// A política de hwdec em vigor para o `--bench`.
@@ -396,7 +466,8 @@ mod tests {
         let notes = folder.join("notes.txt").display().to_string();
         assert!(probe(&notes).expect_err("no file").to_string().contains("notes.txt"));
         std::fs::write(&notes, "not a film").unwrap();
-        assert!(matches!(probe(&notes), Err(EngineError::Open(_))));
+        assert!(matches!(probe(&notes), Err(EngineError::Unsupported(_))));
+        assert!(matches!(bench(&notes, Some(1.0)), Err(EngineError::Unsupported(_))));
     }
 
     #[test]
@@ -408,6 +479,18 @@ mod tests {
         let [audio] = &report.audio[..] else { panic!("one track: {:?}", report.audio) };
         assert_eq!((audio.codec.as_str(), audio.sample_rate, audio.channels), ("pcm_s16le", 8_000, 1));
         assert_eq!(report.container, "wav");
+    }
+
+    #[test]
+    fn bench_listens_to_the_sound() {
+        let path = crate::scratch::folder("bench-sound").join("four.wav");
+        std::fs::write(&path, decoder::tests::wav_pcm16()).unwrap();
+        let path = path.display().to_string();
+        assert!(matches!(bench(&path, Some(1.0)), Ok(None)), "it has no picture, and that is no error");
+        let heard = bench_sound(&path, Some(1.0)).expect("a WAV");
+        let [sound] = &heard[..] else { panic!("one track: {heard:?}") };
+        assert_eq!((sound.codec.as_str(), sound.channels, sound.error.as_deref()), ("pcm_s16le", 1, None));
+        assert!((sound.secs - 4.0 / 8000.0).abs() < 1e-9 && (sound.peak - 0.5).abs() < 1e-3, "{sound:?}");
     }
 
     /// The first picture of 10 bits is what says so when the container doesn't.

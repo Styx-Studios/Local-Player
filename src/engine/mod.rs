@@ -46,9 +46,10 @@ mod transport;
 mod video;
 
 pub use audio_tracks::AudioTrackInfo;
-pub use diag::{BenchReport, ProbeReport, bench, probe};
+pub use diag::{BenchReport, BenchSound, ProbeReport, bench, bench_sound, probe};
 pub use error::{EngineError, ErrorKind};
 pub use file::{MediaFile, Wanted};
+pub use formats::is_transport_stream;
 pub use transport::Transport;
 pub use video::{VideoInfo, VideoMsg, VideoPipeline};
 
@@ -616,6 +617,8 @@ struct OpenedTrack {
     audio_tracks: Vec<AudioTrackInfo>,
     /// Stream index of `audio` among `audio_tracks`.
     audio_active: usize,
+    /// Why a film with sound plays without it.
+    silent: Option<EngineError>,
 }
 
 /// Estado mutável da thread do motor (o que o loop toca a cada tick).
@@ -784,7 +787,10 @@ fn handle_command(cmd: Cmd, st: &mut EngineState, events: &Events, clock: &Arc<C
                         return;
                     }
                 };
-            let OpenedTrack { audio, video, duration, media, audio_tracks, audio_active } = opened;
+            let OpenedTrack { audio, video, duration, media, audio_tracks, audio_active, silent } = opened;
+            if let Some(why) = silent {
+                events.send(Event::Error(why));
+            }
             let mut audio = audio;
             // Sem saída de áudio: vídeo continua mudo; só áudio é fatal.
             if audio.is_some() && st.session.is_none() {
@@ -978,9 +984,11 @@ fn open_with(
         let source = video::open_media(path, file)?;
         let info = source.info();
         let duration = info.duration.seconds();
-        let has_audio = info.has_audio();
+        let audio_tracks = audio_tracks::from_media(info);
+        let (sound, silent) = open_sound(&source, &audio_tracks, audio_language, rate, duration)?;
+        let has_audio = sound.is_some();
         if !has_audio && info.video.is_none() {
-            return Err(EngineError::Open(format!("{path}: no track this player can play")));
+            return Err(EngineError::Unsupported(format!("{path}: no track this player can play")));
         }
         metrics.set_track(TrackInfo::from_media(info));
         let video = match VideoInfo::from_media(info) {
@@ -992,12 +1000,10 @@ fn open_with(
             }
             None => None,
         };
-        let audio_tracks = audio_tracks::from_media(info);
-        let audio_active = audio_tracks::choose(&audio_tracks, audio_language);
-        let audio = if has_audio { Some(video::MediaAudio::open(source.clone(), audio_active, rate, duration)?) } else { None };
-        Ok(OpenedTrack { audio, video, duration: (duration > 0.0).then_some(duration), media: Some(source), audio_tracks, audio_active })
+        let (audio, audio_active) = sound.map_or((None, 0), |(audio, active)| (Some(audio), active));
+        Ok(OpenedTrack { audio, video, duration: (duration > 0.0).then_some(duration), media: Some(source), audio_tracks, audio_active, silent })
     } else {
-        let source = decoder::open(path, file).map_err(EngineError::Open)?;
+        let source = decoder::open(path, file)?;
         let duration = source.duration();
         metrics.set_track(TrackInfo {
             container: formats::extension(path),
@@ -1011,8 +1017,34 @@ fn open_with(
             bitrate: crate::metrics::estimate_bitrate(Some(file.len()), duration.unwrap_or(0.0)),
             file_size: Some(file.len()),
         });
-        Ok(OpenedTrack { audio: Some(source), video: None, duration, media: None, audio_tracks: Vec::new(), audio_active: 0 })
+        Ok(OpenedTrack { audio: Some(source), video: None, duration, media: None, audio_tracks: Vec::new(), audio_active: 0, silent: None })
     }
+}
+
+type Sound = (Box<dyn decoder::AudioSource>, usize);
+
+/// The sound of a container: the track in `language`, or another one when there is no decoder for that. A film whose sound
+/// has none (DTS) plays all the same, with the reason.
+fn open_sound(
+    source: &filmcraft_media::SharedSource,
+    tracks: &[AudioTrackInfo],
+    language: &str,
+    rate: u32,
+    duration: f64,
+) -> Result<(Option<Sound>, Option<EngineError>), EngineError> {
+    let mut silent = None;
+    let first = audio_tracks::choose(tracks, language);
+    for stream in std::iter::once(first).chain((0..tracks.len()).filter(|n| *n != first)).take(tracks.len()) {
+        match video::MediaAudio::open(source.clone(), stream, rate, duration) {
+            Ok(sound) => return Ok((Some((sound, stream)), None)),
+            Err(why @ EngineError::UnsupportedSound(_)) => {
+                say!("engine: faixa de áudio {stream}: {why}");
+                silent = silent.or(Some(why));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((None, silent))
 }
 
 fn decode_step(track: &mut Track) -> Result<Option<decoder::Chunk>, EngineError> {
@@ -1252,6 +1284,62 @@ mod tests {
         assert!(matches!(engine.poll()[..], [Event::SeekFailed { .. }]));
         engine.play("b.mkv", 0.0, "");
         assert!(!engine.sought());
+    }
+
+    /// A film with `sounds` tracks, of which the player has no decoder for the ones in `unknown`.
+    struct Sounds {
+        info: filmcraft_media::MediaInfo,
+        unknown: Vec<usize>,
+    }
+
+    impl filmcraft_media::MediaSource for Sounds {
+        fn info(&self) -> &filmcraft_media::MediaInfo {
+            &self.info
+        }
+
+        fn video_frame(&self, _: filmcraft_media::FrameRequest) -> filmcraft_media::Result<Arc<filmcraft_frame::VideoFrame>> {
+            Err(filmcraft_media::MediaError::NoStream("video"))
+        }
+
+        fn audio(&self, start: i64, frames: usize, rate: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
+            self.audio_stream(0, start, frames, rate)
+        }
+
+        fn audio_stream(&self, stream: usize, _: i64, frames: usize, rate: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
+            if self.unknown.contains(&stream) {
+                return Err(filmcraft_media::MediaError::Unsupported("DTS audio".into()));
+            }
+            Ok(filmcraft_frame::AudioBuffer::silence(rate, 2, frames))
+        }
+    }
+
+    /// The film was given up at its first sound: it plays with another track, or with none.
+    #[test]
+    fn a_film_whose_sound_has_no_decoder_still_opens() {
+        let stream = filmcraft_media::AudioStreamInfo {
+            label: Default::default(),
+            sample_rate: 48_000,
+            channels: 2,
+            codec: "DTS".into(),
+            bits_per_sample: None,
+        };
+        for (unknown, plays, tells) in [(vec![], Some(0), false), (vec![0], Some(1), false), (vec![0, 1], None, true)] {
+            let info = filmcraft_media::MediaInfo {
+                name: "film".into(),
+                kind: filmcraft_media::MediaKind::Movie,
+                duration: filmcraft_time::Tick::from_seconds_f64(10.0),
+                video: None,
+                audio_streams: vec![stream.clone(), stream.clone()],
+                container: "a test".into(),
+                start_timecode: None,
+                file_size: None,
+            };
+            let tracks = audio_tracks::from_media(&info);
+            let source: filmcraft_media::SharedSource = Arc::new(Sounds { info, unknown });
+            let (sound, silent) = open_sound(&source, &tracks, "", 48_000, 10.0).expect("it opens");
+            assert_eq!(sound.map(|(_, stream)| stream), plays);
+            assert_eq!(silent.is_some_and(|why| why.kind() == ErrorKind::UnsupportedSound), tells);
+        }
     }
 
     /// What piled up while the engine was busy, by kind and number.

@@ -94,3 +94,5 @@
 	the file is read-only	el archivo es de solo lectura
 	another window is writing the settings	otra ventana está guardando los ajustes
 	a file was left out: its name is not valid text	un archivo quedó fuera: su nombre no es texto válido
+	Local Player does not play this file format	Local Player no reproduce este formato de archivo
+	Local Player does not play the sound format of this file	Local Player no reproduce el formato de sonido de este archivo

@@ -37,7 +37,7 @@ use super::Clock;
 use super::catch_up::{Ask, CatchUp};
 use super::channels::Layout;
 use super::decoder::{AudioSource, Chunk, Seeked};
-use super::error::EngineError;
+use super::error::{EngineError, ErrorKind};
 use super::file::{MediaFile, Wanted};
 
 /// Maior lado aceito no decode/render (igual ao limite do render).
@@ -103,7 +103,10 @@ const WHOLE_FILE: u64 = 64 * 1024 * 1024;
 /// samples quando pedidos — não carrega o arquivo inteiro na memória).
 pub(super) fn open_media(path: &str, file: &MediaFile) -> Result<SharedSource, EngineError> {
     filmcraft_media::reader::open_reader_within(path, file.reader(), &filmcraft_codecs::reader_openers(), &filmcraft_codecs::openers(), WHOLE_FILE)
-        .map_err(|e| EngineError::Open(e.to_string()))
+        .map_err(|e| match e {
+            MediaError::Unsupported(_) => EngineError::Unsupported(e.to_string()),
+            _ => EngineError::Open(e.to_string()),
+        })
 }
 
 /// The file at `path`, to be read while it is `wanted`.
@@ -131,12 +134,16 @@ pub(super) struct MediaAudio {
 }
 
 impl MediaAudio {
+    /// [`EngineError::UnsupportedSound`] when there is no decoder for the track: containers list it all the same.
     pub(super) fn open(source: SharedSource, stream: usize, rate: u32, duration: f64) -> Result<Box<dyn AudioSource>, EngineError> {
         if source.info().audio_streams.get(stream).is_none() {
             return Err(EngineError::Open("no audio track".into()));
         }
         if rate == 0 {
             return Err(EngineError::NoDevice("device sample rate is zero".into()));
+        }
+        if let Err(why @ MediaError::Unsupported(_)) = source.audio_stream(stream, 0, 1, rate) {
+            return Err(EngineError::UnsupportedSound(why.to_string()));
         }
         let total = if duration.is_finite() && duration > 0.0 { (duration * f64::from(rate)) as i64 } else { i64::MAX };
         Ok(Box::new(Self { source, stream, rate, total: total.max(1), pos: 0 }))
@@ -214,6 +221,7 @@ pub enum VideoMsg {
     /// Falha de decode/seek: a UI mostra o erro e pula a faixa.
     Error {
         generation: u64,
+        kind: ErrorKind,
         detail: String,
     },
 }
@@ -504,7 +512,8 @@ fn worker(source: SharedSource, info: VideoInfo, has_audio: bool, start: f64, io
                 });
                 let limit = if shown { REFUSED_SECS } else { REFUSED_AT_FIRST_SECS };
                 if is_final || ask.at - since >= limit {
-                    let _ = tx.send(VideoMsg::Error { generation: state.generation, detail: format!("{name}: {why}") });
+                    let kind = if is_final { ErrorKind::Unsupported } else { ErrorKind::Decode };
+                    let _ = tx.send(VideoMsg::Error { generation: state.generation, kind, detail: format!("{name}: {why}") });
                     return;
                 }
                 metrics.note_dropped(ask.skipped as u64 + 1, ask.skipped as u64);
@@ -517,7 +526,8 @@ fn worker(source: SharedSource, info: VideoInfo, has_audio: bool, start: f64, io
             }
             Err(_) => {
                 // Panic de biblioteca (arquivo corrompido) não mata a UI: vira erro.
-                let _ = tx.send(VideoMsg::Error { generation: state.generation, detail: format!("{name}: decoder panicked") });
+                let _ =
+                    tx.send(VideoMsg::Error { generation: state.generation, kind: ErrorKind::Decode, detail: format!("{name}: decoder panicked") });
                 return;
             }
         };

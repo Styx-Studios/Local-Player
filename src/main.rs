@@ -89,10 +89,16 @@ static APP: craft_update::App = craft_update::App {
 const ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
 
 /// Extensões aceitas na playlist (o filtro do diálogo, do drag-drop e dos args).
-const MEDIA_EXTS: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "mp3", "flac", "opus", "ogg", "wav", "m4a", "aac"];
+const MEDIA_EXTS: &[&str] =
+    &["mp4", "m4v", "mov", "mkv", "webm", "mp3", "flac", "opus", "ogg", "wav", "m4a", "aac", "aif", "aiff", "ts", "mpg", "mpeg"];
 
 fn is_media(p: &std::path::Path) -> bool {
     p.extension().and_then(|x| x.to_str()).map(|x| MEDIA_EXTS.contains(&x.to_ascii_lowercase().as_str())).unwrap_or(false)
+}
+
+/// A file the person chose, which is neither media nor a subtitle. A folder, or a file with no extension, is not told.
+fn is_unknown_format(p: &std::path::Path) -> bool {
+    p.extension().is_some() && !is_media(p) && !subtitle::is_subtitle(p) && !p.is_dir()
 }
 
 fn main() -> ExitCode {
@@ -451,6 +457,7 @@ impl PlayerApp {
         let mut playlist = playlist_store.saved().clone();
         let mut first_arg: Option<String> = None;
         let mut left_out = false;
+        let unknown = args.iter().any(|a| is_unknown_format(std::path::Path::new(a)));
         for a in &args {
             if !is_media(std::path::Path::new(a)) {
                 continue;
@@ -550,6 +557,9 @@ impl PlayerApp {
         }
         if left_out {
             app.status = tr("a file was left out: its name is not valid text").into();
+            app.status_warn = true;
+        } else if unknown {
+            app.status = app.error_text(engine::ErrorKind::Unsupported).to_owned();
             app.status_warn = true;
         }
         app
@@ -1397,9 +1407,9 @@ impl PlayerApp {
                     }
                 }
                 engine::VideoMsg::End { generation: g } => ended = ended || g == generation,
-                engine::VideoMsg::Error { generation: g, detail } => {
+                engine::VideoMsg::Error { generation: g, kind, detail } => {
                     if g == generation && failure.is_none() {
-                        failure = Some((engine::ErrorKind::Decode, detail));
+                        failure = Some((kind, detail));
                     }
                 }
             }
@@ -1731,6 +1741,8 @@ impl PlayerApp {
         match kind {
             engine::ErrorKind::NoDevice => tr("No audio output device"),
             engine::ErrorKind::Open => tr("Could not open this file"),
+            engine::ErrorKind::Unsupported => tr("Local Player does not play this file format"),
+            engine::ErrorKind::UnsupportedSound => tr("Local Player does not play the sound format of this file"),
             engine::ErrorKind::Decode => tr("Decoding failed"),
             engine::ErrorKind::Seek => tr("This file cannot be seeked"),
             engine::ErrorKind::TooLarge => tr("This video is too large to play (over 8K)"),
@@ -1932,6 +1944,10 @@ impl PlayerApp {
                 if subtitle::is_subtitle(std::path::Path::new(&f)) && self.video.is_some() {
                     self.load_subtitle_file(std::path::Path::new(&f));
                     continue;
+                }
+                if is_unknown_format(std::path::Path::new(&f)) {
+                    self.status = self.error_text(engine::ErrorKind::Unsupported).to_owned();
+                    self.status_warn = true;
                 }
                 if is_media(std::path::Path::new(&f)) && !self.playlist.files.contains(&f) {
                     self.playlist.files.push(f);
@@ -2432,6 +2448,7 @@ fn list_media(dir: &str) -> Result<Vec<String>, String> {
         .map_err(|e| e.to_string())?
         .flatten()
         .filter(|e| is_media(&e.path()))
+        .filter(|e| !e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("ts")) || engine::is_transport_stream(&e.path()))
         .map(|e| e.path().display().to_string())
         .collect();
     files.sort_by_key(|f| f.to_lowercase());

@@ -36,11 +36,12 @@ the picture skips and the sound goes on.
 
 ## What it plays
 
-- **Video containers:** MP4, M4V, MOV, MKV, WebM. What is inside decides how a file is read, whatever its extension says.
-- **Video codecs:** H.264, HEVC (Main and Main 10), AV1, VP8, VP9.
+- **Video containers:** MP4, M4V, MOV, MKV, WebM, MPEG-TS (`.ts`, `.mpg`). What is inside decides how a file is read,
+  whatever its extension says.
+- **Video codecs:** H.264 (progressive), HEVC (Main and Main 10), AV1, VP8, VP9, MPEG-2.
 - **HDR:** HEVC Main 10 with PQ or HLG, kept at 10 or 12 bits all the way to the GPU and tone-mapped
   to SDR with ITU-R BT.2390 (the peak comes from the file's MaxCLL or mastering metadata).
-- **Audio files:** MP3, FLAC, Opus, Vorbis, WAV, AAC, M4A (AAC, ALAC).
+- **Audio files:** MP3, FLAC, Opus, Vorbis, WAV, AIFF, AAC, M4A (AAC, ALAC).
 - **Audio inside video:** AAC, MP3, Opus, AC-3, E-AC-3, FLAC, Vorbis, PCM.
 - **Surround sound** is mixed down to two speakers: the centre and the surrounds go in 3 dB under the fronts, the
   LFE stays out (ITU-R BS.775), and the whole is lowered so that it never clips.
@@ -49,8 +50,12 @@ the picture skips and the sound goes on.
 - **Several audio tracks** (dual audio in MKV and MP4): switch while it plays.
 - **Playlist** kept between sessions; open files or a whole folder, or drop them on the window.
 
+Local Player says so, and goes on to the next file, when it does not play a format: AVI, WMV and 3GP files, MPEG-4 Part 2
+(DivX, Xvid), VC-1, interlaced H.264 (camcorders, broadcasts), and bare `.ac3`, `.dts` and `.thd` files. A film whose sound
+is DTS or TrueHD plays its picture with no sound, or with another audio track when it has one.
+
 What is missing or partial (bitmap subtitles such as PGS, gapless playback, variable frame rate, the
-BT.2020 color gamut, advanced ASS effects, older codecs like MPEG-4 Part 2 or VC-1) is tracked in the
+BT.2020 color gamut, advanced ASS effects, more formats) is tracked in the
 [roadmap](ROADMAP.md). It plays local files only: no network streams, discs or online services.
 
 ## Subtitles and audio tracks

@@ -179,15 +179,20 @@ pub fn run(args: &[OsString], files: &[OsString]) -> Result<Vec<OsString>, u8> {
             // Política do hwdec: `auto` deixa o decoder do SO na frente dos SW;
             // `off` mede o baseline pure-Rust no mesmo binário.
             filmcraft_codecs::hw::set_hardware_decoding(hw != HwPolicy::Off);
-            match engine::bench(&path, seconds) {
-                Ok(report) => {
-                    let _ = print_bench(&mut out, &report);
-                    0
-                }
-                Err(e) => {
+            // Each on its own: a film whose picture is refused may have a sound that isn't.
+            let (film, sounds) = (engine::bench(&path, seconds), engine::bench_sound(&path, seconds));
+            if let Ok(Some(report)) = &film {
+                let _ = print_bench(&mut out, report);
+            }
+            if let Ok(sounds) = &sounds {
+                let _ = print_sounds(&mut out, sounds);
+            }
+            match film.err().or(sounds.err()) {
+                Some(e) => {
                     let _ = writeln!(out, "bench: {e}");
                     1
                 }
+                None => 0,
             }
         }
     })
@@ -202,7 +207,7 @@ fn print_help(out: &mut dyn Write) {
          \x20 local-player-rs [--] [arquivo...]             abre a janela; depois de -- tudo é arquivo\n\
          \x20 local-player-rs --probe <arquivo>              metadados do container e sai\n\
          \x20 local-player-rs --bench <arquivo> [--seconds N] [--hw auto|off]\n\
-         \x20                                                decode puro (sem UI/áudio/GPU)\n\
+         \x20                                                decode puro de vídeo e som (sem UI/alto-falante/GPU)\n\
          \x20 local-player-rs --version | --help\n\
          \x20 local-player-rs mcp | run | commands --help    automação (em inglês)\n\
          \n\
@@ -306,6 +311,14 @@ fn print_bench(out: &mut dyn Write, r: &engine::BenchReport) -> std::io::Result<
     writeln!(out, "cache      hits {}  misses {}  seeks {}  evicted {}", r.cache_hits, r.cache_misses, r.seeks, r.evicted)?;
     writeln!(out, "decoder    {:.3} ms/sample   cache {:.1} MB", r.decoder_ms_per_sample, r.cache_mb)?;
     writeln!(out, "rss        {:.1} MB (pico {:.1} MB)", r.rss_mb, r.rss_peak_mb)?;
+    Ok(())
+}
+
+fn print_sounds(out: &mut dyn Write, sounds: &[engine::BenchSound]) -> std::io::Result<()> {
+    for s in sounds {
+        let why = s.error.as_ref().map(|why| format!("  ({why})")).unwrap_or_default();
+        writeln!(out, "sound      {} {} ch  {:.2} s  peak {:.2}{why}", s.codec, s.channels, s.secs, s.peak)?;
+    }
     Ok(())
 }
 

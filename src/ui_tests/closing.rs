@@ -326,9 +326,9 @@ fn a_file_that_fails_halfway_keeps_its_position() {
 /// The same when it is the picture that fails, and the end of a film with no sound, which the picture tells.
 #[test]
 fn only_the_end_of_the_picture_sets_the_position_back() {
-    use crate::engine::{VideoInfo, VideoMsg, VideoPipeline};
+    use crate::engine::{ErrorKind, VideoInfo, VideoMsg, VideoPipeline};
     let info = VideoInfo { width: 64, height: 36, fps: 25.0, duration: 3600.0, par: (1, 1), hdr_peak_nits: None };
-    let refused = || VideoMsg::Error { generation: 0, detail: "a test".into() };
+    let refused = || VideoMsg::Error { generation: 0, kind: ErrorKind::Decode, detail: "a test".into() };
     for (says, has_audio, at, saved) in
         [(refused(), true, 1200.0, 1200.0), (refused(), false, 1200.0, 1200.0), (VideoMsg::End { generation: 0 }, false, 3500.0, 0.0)]
     {

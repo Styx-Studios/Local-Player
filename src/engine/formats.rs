@@ -1,5 +1,6 @@
 //! Which reader a file goes to. The content decides; its name is only a hint, for what the content doesn't tell.
 
+use std::io::Read;
 use std::path::Path;
 
 use filmcraft_codecs::{apv, avi, mkv, mp4, mpeg, mxf, y4m};
@@ -24,6 +25,13 @@ pub(super) fn extension(path: &str) -> String {
     Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
 }
 
+/// A `.ts` is a transport stream or a TypeScript source, and a folder of the second is no folder of films.
+pub fn is_transport_stream(path: &Path) -> bool {
+    let mut head = Vec::new();
+    let read = std::fs::File::open(path).and_then(|file| file.take(4096).read_to_end(&mut head));
+    read.is_ok() && mpeg::sniff(&head)
+}
+
 /// The reader to try first, and the other one.
 fn order(head: &[u8], ext: &str) -> [Reader; 2] {
     let mp4 = mp4::sniff(head);
@@ -37,7 +45,7 @@ fn order(head: &[u8], ext: &str) -> [Reader; 2] {
         // The same container for both: the sound reader has the ALAC that the other one lacks.
         !matches!(ext, "m4a" | "m4b")
     } else {
-        container || !sound && matches!(ext, "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "m2ts" | "mts" | "ts")
+        container || !sound && matches!(ext, "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "m2ts" | "mts" | "ts" | "mpg" | "mpeg")
     };
     if container { [Reader::Container, Reader::Sound] } else { [Reader::Sound, Reader::Container] }
 }
@@ -48,7 +56,7 @@ pub(super) fn open<T>(path: &str, file: &MediaFile, mut with: impl FnMut(Reader)
     let head = file.head(HEAD).map_err(|e| EngineError::Open(format!("{path}: {e}")))?;
     let [first, other] = order(&head, &extension(path));
     match with(first) {
-        Err(why @ EngineError::Open(_)) => with(other).map_err(|_| why),
+        Err(why @ (EngineError::Open(_) | EngineError::Unsupported(_))) => with(other).map_err(|_| why),
         done => done,
     }
 }
@@ -91,6 +99,16 @@ mod tests {
             assert_eq!(tried, first, "{ext:?}");
             assert_ne!(other, tried);
         }
+    }
+
+    #[test]
+    fn a_ts_may_be_a_source_file() {
+        let folder = crate::scratch::folder("ts");
+        let (film, source) = (folder.join("film.ts"), folder.join("main.ts"));
+        std::fs::write(&film, transport_stream()).unwrap();
+        std::fs::write(&source, "export const answer = 42;\n".repeat(200)).unwrap();
+        assert!(is_transport_stream(&film));
+        assert!(!is_transport_stream(&source) && !is_transport_stream(&folder.join("none.ts")));
     }
 
     #[test]

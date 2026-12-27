@@ -132,7 +132,7 @@ pub fn add_file(playlist: &mut impl Playlist, roots: Option<&Roots>, path: &str)
     check(roots, &asked, Access::Read)?;
     let real = resolve(&asked)?;
     if !crate::is_media(&real) {
-        return Err(format!("`{}` is not a media file this player lists (mp4, mkv, webm, mp3, flac, opus, ogg, wav, m4a, aac)", display(&real)));
+        return Err(format!("`{}` is not a media file this player lists ({})", display(&real), crate::MEDIA_EXTS.join(", ")));
     }
     let file = display(&real);
     let mut files = playlist.files().to_vec();

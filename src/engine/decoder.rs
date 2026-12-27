@@ -28,6 +28,7 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
 use super::channels::Layout;
+use super::error::EngineError;
 use super::file::MediaFile;
 use super::formats::extension;
 
@@ -69,10 +70,22 @@ pub(super) trait AudioSource {
 }
 
 /// Abre `path` no backend adequado.
-pub(super) fn open(path: &str, file: &MediaFile) -> Result<Box<dyn AudioSource>, String> {
-    let head = file.head(4096).map_err(|e| e.to_string())?;
+pub(super) fn open(path: &str, file: &MediaFile) -> Result<Box<dyn AudioSource>, EngineError> {
+    let head = file.head(4096).map_err(|e| EngineError::Open(e.to_string()))?;
     let opus = head.starts_with(b"OggS") && head.windows(8).any(|w| w == b"OpusHead");
-    if opus { Ok(Box::new(OggOpusSource::open(path, file)?)) } else { Ok(Box::new(SymphoniaSource::open(file, &extension(path))?)) }
+    if opus {
+        Ok(Box::new(OggOpusSource::open(path, file).map_err(EngineError::Open)?))
+    } else {
+        Ok(Box::new(SymphoniaSource::open(file, &extension(path))?))
+    }
+}
+
+/// Why symphonia did not open a file.
+fn refused(e: SymphoniaError) -> EngineError {
+    match e {
+        SymphoniaError::Unsupported(_) => EngineError::Unsupported(e.to_string()),
+        _ => EngineError::Open(e.to_string()),
+    }
 }
 
 // ── symphonia ────────────────────────────────────────────────────────────
@@ -92,7 +105,7 @@ struct SymphoniaSource {
 }
 
 impl SymphoniaSource {
-    fn open(file: &MediaFile, ext: &str) -> Result<Self, String> {
+    fn open(file: &MediaFile, ext: &str) -> Result<Self, EngineError> {
         let stream = MediaSourceStream::new(Box::new(file.stream()), Default::default());
         let mut hint = Hint::new();
         hint.with_extension(ext);
@@ -101,12 +114,12 @@ impl SymphoniaSource {
         // próprio demuxer. Um Xing/Info com contagem ZERADA (o que um ffmpeg
         // escrevendo em pipe/corte deixa) faz o symphonia calcular
         // `0 - delay - padding` e estourar: nesse caso o gapless fica de fora.
-        let head = file.head(12).map_err(|e| e.to_string())?;
+        let head = file.head(12).map_err(|e| EngineError::Open(e.to_string()))?;
         let mpeg = ext == "mp3" || head.starts_with(b"ID3") || MpegFrame::parse(&head).is_some();
         let tagged = if mpeg { mp3_frames_declared(file) } else { None };
         let gapless = mpeg && tagged != Some(0);
         let opts = FormatOptions { enable_gapless: gapless, ..FormatOptions::default() };
-        let probed = symphonia::default::get_probe().format(&hint, stream, &opts, &MetadataOptions::default()).map_err(|e| e.to_string())?;
+        let probed = symphonia::default::get_probe().format(&hint, stream, &opts, &MetadataOptions::default()).map_err(refused)?;
         let format = probed.format;
         // Primeira faixa que declara taxa de amostragem é a faixa de áudio: o
         // "default track" de um mp4 é o vídeo, e a fase 2 toca só o áudio.
@@ -117,10 +130,10 @@ impl SymphoniaSource {
             .iter()
             .find(|t| t.codec_params.sample_rate.is_some())
             .or_else(|| format.default_track())
-            .ok_or_else(|| "no audio track".to_string())?;
+            .ok_or_else(|| EngineError::Open("no audio track".into()))?;
         let track_id = track.id;
         let params = track.codec_params.clone();
-        let rate = params.sample_rate.ok_or_else(|| "unknown sample rate".to_string())?;
+        let rate = params.sample_rate.ok_or_else(|| EngineError::Open("unknown sample rate".into()))?;
         let mpeg = matches!(params.codec, CODEC_TYPE_MP1 | CODEC_TYPE_MP2 | CODEC_TYPE_MP3);
         let declared = params.n_frames.map(|n| n as f64 / f64::from(rate));
         // A WAV written to a pipe: whoever wrote it never knew the size, and left the largest there is.
@@ -136,7 +149,7 @@ impl SymphoniaSource {
         // arrasto pra frente vira um seek para o infinito. Os outros formatos
         // mantêm a duração do container (não têm o defeito do Xing).
         let duration = if mpeg { if declared_ok { declared } else { scan_mpeg_audio_duration(file) } } else { declared };
-        let decoder = symphonia::default::get_codecs().make(&params, &DecoderOptions::default()).map_err(|e| e.to_string())?;
+        let decoder = symphonia::default::get_codecs().make(&params, &DecoderOptions::default()).map_err(refused)?;
         let codec = symphonia::default::get_codecs().get_codec(params.codec).map_or("", |codec| codec.short_name);
         Ok(Self { format, decoder, track_id, rate, codec, duration, exact, last_pos: 0.0 })
     }
@@ -550,7 +563,7 @@ pub(super) mod tests {
 
     /// Decodifica a faixa inteira (taxa declarada, canais, samples, duração).
     fn decode_all(path: &str) -> Result<(u32, usize, Vec<f32>, Option<f64>), String> {
-        let mut src = open(path, &file(path))?;
+        let mut src = open(path, &file(path)).map_err(|e| e.to_string())?;
         let rate = src.sample_rate();
         let duration = src.duration();
         let mut channels = 0;
