@@ -260,6 +260,21 @@ fn the_arrow_held_stops_short_of_the_end() {
     assert_eq!(harness.state().position, 3600.0, "a new press ends it");
 }
 
+/// Held in a file that doesn't say how long it is, → went past the end unseen and on to the next file.
+#[test]
+fn the_arrow_held_does_not_look_for_an_end_that_is_not_known() {
+    let mut harness = player("held-unknown");
+    harness.state_mut().duration = 0.0;
+    for _ in 0..3 {
+        key(&mut harness, Key::ArrowRight, true);
+        assert_eq!(harness.state().position, 105.0, "the press, and no repeat");
+    }
+    for back in [100.0, 95.0] {
+        key(&mut harness, Key::ArrowLeft, true);
+        assert_eq!(harness.state().position, back);
+    }
+}
+
 /// The key that was held when the film ended does nothing to the next one until it is pressed again.
 #[test]
 fn the_arrow_held_does_not_go_into_the_next_file() {

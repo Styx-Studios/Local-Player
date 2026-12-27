@@ -188,7 +188,7 @@ to finish; use `cmd /c "local-player-rs --bench film.mkv"` in scripts.
 | Key | Action |
 |---|---|
 | `Space` | play / pause |
-| `←` / `→` | back / forward 5 s; held, `→` stops 5 s short of the end |
+| `←` / `→` | back / forward 5 s; held, `→` stops 5 s short of the end, and does not repeat in a file that does not say its length |
 | `F`, `Esc` | full screen / leave full screen |
 | `R` / `Shift+R` | rotate 90° clockwise / counterclockwise |
 | `M` | mute |

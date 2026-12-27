@@ -863,13 +863,14 @@ impl PlayerApp {
     }
 
     /// `delta` seconds from here. `held` is the repeat of a key still down: it stops a step short of the end, and
-    /// never ends the track. A new press past the end does, and the file counts as watched.
+    /// never ends the track. Of a file that doesn't say how long it is, the end is not known, and holding the key does
+    /// nothing. A new press past the end does end it, and the file counts as watched.
     fn seek_relative(&mut self, delta: f64, held: bool) {
         if !self.can_step() {
             return;
         }
         let mut to = self.position + delta;
-        if held && delta > 0.0 && self.duration > 0.0 {
+        if held && delta > 0.0 {
             let last = (self.duration - delta).max(0.0);
             if self.position >= last {
                 return;
