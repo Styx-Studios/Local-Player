@@ -739,7 +739,8 @@ fn feed(st: &mut EngineState, events: &Events, clock: &Clock, mut command: impl 
 /// is room for another.
 fn feed_a_piece(st: &mut EngineState, events: &Events, clock: &Clock) -> bool {
     let mut fail: Option<EngineError> = None;
-    let mut ended = false;
+    // Where the sound ended.
+    let mut ended = None;
     let mut more = false;
     if let Some(s) = st.session.as_ref()
         && let Some(t) = st.track.as_mut()
@@ -763,16 +764,17 @@ fn feed_a_piece(st: &mut EngineState, events: &Events, clock: &Clock) -> bool {
         more = !st.fed;
         // The end of the place a seek is about to leave is not the end of the track.
         if s.ring.take_ended() {
-            ended = !clock.leaping();
+            // In this order: a seek between the two would have moved the ring, and the track would seem cut short there.
+            let at = s.ring.position_secs();
+            ended = (!clock.leaping()).then_some(at);
         }
     }
 
-    if ended && let Some(track) = st.track.as_ref() {
-        // Not by the clock of the window: a seek asked for just now has moved it, and the engine is still here.
-        fail = fail.or_else(|| cut_short(track, st.position()));
+    if let (Some(at), Some(track)) = (ended, st.track.as_ref()) {
+        fail = fail.or_else(|| cut_short(track, at));
     }
     fail = fail.and_then(|why| go_on_silent(st, clock, events, why));
-    if fail.is_some() || ended {
+    if fail.is_some() || ended.is_some() {
         end_track(st, clock, events, fail);
         return false;
     }
