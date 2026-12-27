@@ -619,10 +619,13 @@ fn to_unorm16(plane: &[u16], bits: u32, range: filmcraft_color::Range) -> Vec<u8
         filmcraft_color::Range::Full => ((1u32 << bits) - 1) as f32,
     };
     let scale = 65535.0 / denom;
-    let mut out = Vec::with_capacity(plane.len() * 2);
-    for &v in plane {
-        let s = ((f32::from(v) * scale).round().clamp(0.0, 65535.0)) as u16;
-        out.extend_from_slice(&s.to_le_bytes());
+    // The sums are done once for each code there is, and not for each sample: `round` alone is a call. What is over the
+    // last code is as white as it is.
+    let last = u16::MAX >> (16 - bits);
+    let samples: Vec<[u8; 2]> = (0..=last).map(|v| ((f32::from(v) * scale).round().clamp(0.0, 65535.0) as u16).to_le_bytes()).collect();
+    let mut out = vec![0; plane.len() * 2];
+    for (sample, &v) in out.as_chunks_mut::<2>().0.iter_mut().zip(plane) {
+        *sample = samples[usize::from(v.min(last))];
     }
     out
 }
@@ -689,6 +692,26 @@ mod tests {
         let out = to_unorm16(&[0, 128, 255], 8, filmcraft_color::Range::Limited);
         for i in 0..3 {
             assert!((sample(&out, i) - [0.0f32, 128.0 / 255.0, 1.0][i]).abs() < 1e-5);
+        }
+    }
+
+    /// Every value there is, at every depth and in both ranges, against the sum done for each sample.
+    #[test]
+    fn every_code_has_the_sample_of_its_own_sum() {
+        let codes: Vec<u16> = (0..=u16::MAX).collect();
+        for bits in 8..=16 {
+            for range in [filmcraft_color::Range::Limited, filmcraft_color::Range::Full] {
+                let white = match range {
+                    filmcraft_color::Range::Limited => 255.0 * (1u32 << (bits - 8)) as f32,
+                    filmcraft_color::Range::Full => ((1u32 << bits) - 1) as f32,
+                };
+                let out = to_unorm16(&codes, bits, range);
+                assert_eq!(out.len(), codes.len() * 2);
+                for (&code, sample) in codes.iter().zip(out.chunks_exact(2)) {
+                    let sum = (f32::from(code) * (65535.0 / white)).round().clamp(0.0, 65535.0) as u16;
+                    assert_eq!(u16::from_le_bytes([sample[0], sample[1]]), sum, "code {code} of {bits} bits, {range:?}");
+                }
+            }
         }
     }
 
