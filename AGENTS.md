@@ -103,7 +103,8 @@ changing anything:** the rules below are the summary, not the whole.
   being played, for whatever reason, reads it through `MediaFile` with `PlayerEngine::wanted`
 - A position is remembered only while the engine has the file open (`PlayerApp::opened`): a file that does not open, and
   a window closed after a stop, leave the saved one alone. Only `Event::TrackEnded` (and the `End` of a film with no
-  sound) sets it back to 0; a track that fails is `Event::TrackFailed`, and keeps the position it had. In the first
+  sound) sets it back to 0; a track that fails is `Event::TrackFailed`, and keeps the position it had; so is a file of
+  sound that ends well before the length it declares (`cut_short`). In the first
   seconds of a file (`RESUME_MIN_SECS`) the position already saved stays (`place_to_remember`). Each `play` and
   `stop` has a number that the engine's events carry (`Sent`), and `poll` leaves out those of the file before: a late
   `DurationKnown` would open the next one

@@ -636,6 +636,9 @@ fn run(rx: Receiver<(u64, Cmd)>, mut events: Events, clock: Arc<Clock>, metrics:
             }
         }
 
+        if ended && let Some(track) = st.track.as_ref() {
+            fail = fail.or_else(|| cut_short(track, clock.position()));
+        }
         if fail.is_some() || ended {
             end_track(&mut st, &clock, &events, fail);
         }
@@ -841,6 +844,15 @@ fn switch_audio_stream(st: &mut EngineState, events: &Events, clock: &Arc<Clock>
     events.send(Event::AudioTracks { path: track.path.clone(), tracks: track.audio_tracks.clone(), active: stream });
 }
 
+/// The sound ended at `position`, well before the length the file declares: a download or a copy that stopped half way.
+/// All there was has been heard, and the file has not been played to its end.
+fn cut_short(track: &Track, position: f64) -> Option<EngineError> {
+    let declared = track.audio.as_ref()?.source.declared()?;
+    // The end of a file is seldom exact: encoder padding, a tag counted as sound.
+    let slack = (declared * 0.01).max(2.0);
+    (position < declared - slack).then(|| EngineError::Decode(format!("{}: it ends at {position:.1} s of {declared:.1}", track.path)))
+}
+
 /// The track is over: it played to its end or, with `why`, it can't go on. The UI goes to the next one.
 fn end_track(st: &mut EngineState, clock: &Clock, events: &Events, why: Option<EngineError>) {
     stop_track(st, clock);
@@ -883,6 +895,9 @@ fn open_with(
         let info = source.info();
         let duration = info.duration.seconds();
         let has_audio = info.has_audio();
+        if !has_audio && info.video.is_none() {
+            return Err(EngineError::Open(format!("{path}: no track this player can play")));
+        }
         metrics.set_track(TrackInfo::from_media(info));
         let video = match VideoInfo::from_media(info) {
             Some(v) => {
@@ -895,9 +910,6 @@ fn open_with(
         };
         let audio_tracks = audio_tracks::from_media(info);
         let audio_active = audio_tracks::choose(&audio_tracks, audio_language);
-        if !has_audio && info.video.is_none() {
-            return Err(EngineError::Open(format!("{path}: no track this player can play")));
-        }
         let audio = if has_audio { Some(video::MediaAudio::open(source.clone(), audio_active, rate, duration)?) } else { None };
         Ok(OpenedTrack { audio, video, duration: (duration > 0.0).then_some(duration), media: Some(source), audio_tracks, audio_active })
     } else {
@@ -967,6 +979,21 @@ mod tests {
         fn sample_rate(&self) -> u32 {
             44_100
         }
+
+        fn declared(&self) -> Option<f64> {
+            Some(10.0)
+        }
+    }
+
+    /// A file that was cut is not a file that was played to its end: it keeps the position, and the window says so.
+    #[test]
+    fn a_file_cut_short_has_not_ended() {
+        let track = state_with_fake_track().track.expect("a track");
+        assert!(matches!(cut_short(&track, 5.0), Some(EngineError::Decode(_))));
+        assert!(cut_short(&track, 9.9).is_none());
+        assert!(cut_short(&track, 8.5).is_none(), "a little less than declared is common");
+        let silent = Track { audio: None, ..track };
+        assert!(cut_short(&silent, 5.0).is_none());
     }
 
     fn events() -> (Events, Receiver<Sent>) {
