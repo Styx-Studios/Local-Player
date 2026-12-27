@@ -1752,10 +1752,17 @@ mod tests {
         let (mut st, _ring, decoded) = state_with_short_pieces(Duration::ZERO);
         let (events, _rx) = events();
         let mut calls = 0;
-        let came = feed(&mut st, &events, &Clock::default(), || {
+        let mut command = || {
             calls += 1;
             (calls == 3).then_some((Asked { of: 1, leap: 7 }, Cmd::Pause))
-        });
+        };
+        let came = loop {
+            let came = feed(&mut st, &events, &Clock::default(), &mut command);
+            // Stopped by the time it took: this thread may have lost its turn.
+            if came.is_some() || !st.hungry {
+                break came;
+            }
+        };
         assert!(matches!(came, Some((Asked { of: 1, leap: 7 }, Cmd::Pause))));
         assert_eq!(decoded.load(Ordering::Relaxed), 3);
     }
