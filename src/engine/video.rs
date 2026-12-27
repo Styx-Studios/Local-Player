@@ -430,18 +430,6 @@ fn pace(clock: &Clock, rx: &Receiver<VideoCmd>, state: &mut Playback) -> Pace {
     }
 }
 
-/// Windows: decode abaixo da UI na prioridade da thread (sem isso o decode,
-/// que satura os cores, esfomeia o event loop da janela).
-#[cfg(windows)]
-fn lower_thread_priority() {
-    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-    // SAFETY: pseudo-handle da thread atual, sempre válido no contexto chamado.
-    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-}
-
-#[cfg(not(windows))]
-fn lower_thread_priority() {}
-
 /// Canal da UI + instrumentação e relógio: o que o worker precisa além do
 /// source e da faixa.
 struct Iface {
@@ -454,9 +442,10 @@ struct Iface {
     clock: Arc<Clock>,
 }
 
+/// It runs at the normal priority. The work of the decoders is done by the threads of their own pools, which are at that one
+/// too: below it, this one would hold nothing back, and with the processor taken it would never get its turn.
 fn worker(source: SharedSource, info: VideoInfo, start: f64, io: Iface) {
     let Iface { rx, cancel, heard, tx, name, metrics, clock } = io;
-    lower_thread_priority();
     let step = if info.fps.is_finite() && info.fps > 0.0 { 1.0 / info.fps } else { 1.0 / 30.0 };
     let repeat_limit = (UNKNOWN_DURATION_REPEAT_SECS / step).ceil().max(1.0) as usize;
     // The last picture starts a step before the end.
@@ -1079,6 +1068,34 @@ mod tests {
             assert!(Instant::now() < deadline, "the thread is still decoding");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Below the normal priority the thread never runs while other programs keep every processor busy: the sound went on with
+    /// no picture at all.
+    #[cfg(windows)]
+    #[test]
+    fn the_thread_of_the_pictures_has_the_normal_priority() {
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_NORMAL};
+        struct Watched(Film, Mutex<Vec<i32>>);
+        impl filmcraft_media::MediaSource for Watched {
+            fn info(&self) -> &filmcraft_media::MediaInfo {
+                self.0.info()
+            }
+            fn video_frame(&self, request: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
+                // SAFETY: the pseudo-handle of the current thread is always valid.
+                self.1.lock().unwrap().push(unsafe { GetThreadPriority(GetCurrentThread()) });
+                self.0.video_frame(request)
+            }
+            fn audio(&self, _: i64, _: usize, _: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
+                Err(MediaError::NoStream("audio"))
+            }
+        }
+        let film = Arc::new(Watched(Film::new("priority", 10.0, 0.0), Mutex::default()));
+        let source: SharedSource = film.clone();
+        let info = VideoInfo::from_media(film.info()).expect("video");
+        let pipeline = spawn(&source, info, true, 0.0, Arc::new(Metrics::new()), film.0.clock.clone()).expect("a thread");
+        assert!(matches!(next_message(&pipeline), VideoMsg::Frame { .. }));
+        assert_eq!(film.1.lock().unwrap().first(), Some(&THREAD_PRIORITY_NORMAL.0));
     }
 
     /// After a seek the first picture is the one that was asked for, with the clock already past it and past a keyframe.
