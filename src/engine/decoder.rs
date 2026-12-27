@@ -121,6 +121,8 @@ struct SymphoniaSource {
     duration: Option<f64>,
     /// `duration` is what the file declares, and exact.
     exact: bool,
+    /// Seconds in one unit of the packets' timestamps.
+    tick: f64,
     /// Timestamp do último pacote decodificado (o ponto para onde voltar se um
     /// seek falhar).
     last_pos: f64,
@@ -157,7 +159,8 @@ impl SymphoniaSource {
         let params = track.codec_params.clone();
         let rate = params.sample_rate.ok_or_else(|| EngineError::Open("unknown sample rate".into()))?;
         let mpeg = matches!(params.codec, CODEC_TYPE_MP1 | CODEC_TYPE_MP2 | CODEC_TYPE_MP3);
-        let declared = params.n_frames.map(|n| n as f64 / f64::from(rate));
+        let tick = tick(&params, rate);
+        let declared = params.n_frames.map(|n| n as f64 * tick);
         // A WAV written to a pipe: whoever wrote it never knew the size, and left the largest there is.
         let endless = (head.starts_with(b"RIFF")).then(|| endless_wav(&params, file.len())).flatten();
         let declared = endless.or(declared);
@@ -173,7 +176,7 @@ impl SymphoniaSource {
         let duration = if mpeg { if declared_ok { declared } else { scan_mpeg_audio_duration(file) } } else { declared };
         let decoder = symphonia::default::get_codecs().make(&params, &DecoderOptions::default()).map_err(refused)?;
         let codec = symphonia::default::get_codecs().get_codec(params.codec).map_or("", |codec| codec.short_name);
-        Ok(Self { format, decoder, track_id, rate, codec, duration, exact, last_pos: 0.0 })
+        Ok(Self { format, decoder, track_id, rate, codec, duration, exact, tick, last_pos: 0.0 })
     }
 
     /// Alvo efetivo: finito, ≥ 0 e com folga do fim conhecido (pedir a
@@ -227,10 +230,8 @@ impl AudioSource for SymphoniaSource {
                     sb.copy_interleaved_ref(buf);
                     let samples = sb.samples().to_vec();
                     self.rate = spec.rate;
-                    if spec.rate > 0 {
-                        // Ponto de retorno se um seek futuro for recusado.
-                        self.last_pos = packet_ts as f64 / f64::from(spec.rate);
-                    }
+                    // Ponto de retorno se um seek futuro for recusado.
+                    self.last_pos = packet_ts as f64 * self.tick;
                     return Ok(Some(Chunk { rate: spec.rate, layout: Layout::from_symphonia(spec.channels), samples }));
                 }
                 Err(SymphoniaError::DecodeError(_)) => {
@@ -281,13 +282,26 @@ impl AudioSource for SymphoniaSource {
     }
 }
 
-/// The length of a WAV whose header says 4 GB because nobody knew: what the file has. `None` for any other.
+/// Seconds in one unit of the lengths and times of a track. In an M4A it is the container's, and not always one sample of
+/// what is heard: that of an HE-AAC is of the core, at half the rate.
+fn tick(params: &CodecParameters, rate: u32) -> f64 {
+    match params.time_base {
+        Some(base) if base.numer > 0 && base.denom > 0 => f64::from(base.numer) / f64::from(base.denom),
+        _ => 1.0 / f64::from(rate.max(1)),
+    }
+}
+
+/// The least of the sizes that a program writes when it doesn't know: the largest there is, with or without sign, less
+/// some headers.
+const NOBODY_KNOWS: u64 = 0x7FFF_0000;
+
+/// The length of a WAV whose header says 2 or 4 GB because nobody knew: what the file has. `None` for any other.
 fn endless_wav(params: &CodecParameters, file_len: u64) -> Option<f64> {
     let bits = params.bits_per_coded_sample.or(params.bits_per_sample)?;
     let frame = u64::from(bits.div_ceil(8)) * params.channels?.count() as u64;
     let said = params.n_frames?.checked_mul(frame)?;
     let rate = params.sample_rate.filter(|rate| *rate > 0)?;
-    (said > file_len && said > u64::from(u32::MAX) - 64 * 1024).then(|| (file_len / frame) as f64 / f64::from(rate))
+    (said > file_len && said >= NOBODY_KNOWS).then(|| (file_len / frame) as f64 / f64::from(rate))
 }
 
 // ── Ogg Opus (filmcraft) ─────────────────────────────────────────────────
@@ -693,10 +707,22 @@ pub(super) mod tests {
         };
         // 10 s in the header, 1 s in the file.
         assert_eq!(declared("wav", &wav_that_says(160_000, 8_000)), (Some(10.0), Some(10.0)));
-        let (_, length) = declared("wav", &wav_that_says(u32::MAX, 16_000));
-        assert!(length.is_some_and(|secs| (secs - 2.0).abs() < 0.01), "written to a pipe: {length:?}");
+        for said in [u32::MAX, 0x7FFF_FFFF, 0x7FFF_FFFF - 36, 0x7FFF_F000] {
+            let (_, length) = declared("wav", &wav_that_says(said, 16_000));
+            assert!(length.is_some_and(|secs| (secs - 2.0).abs() < 0.01), "written to a pipe, {said:#x}: {length:?}");
+        }
         let (exact, length) = declared("mp3", &mp3_sintetico(80));
         assert!(exact.is_none() && length.is_some(), "counted here, not declared: {exact:?} {length:?}");
+    }
+
+    /// An HE-AAC in an M4A was half as long as it is: the container counts at the rate of the core, 24 kHz for 48.
+    #[test]
+    fn a_length_is_in_the_units_of_the_container() {
+        let mut params = CodecParameters::new();
+        params.with_sample_rate(48_000).with_n_frames(240_000);
+        assert!((240_000.0 * tick(&params, 48_000) - 5.0).abs() < 1e-9);
+        params.with_time_base(symphonia::core::units::TimeBase::new(1, 24_000));
+        assert!((240_000.0 * tick(&params, 48_000) - 10.0).abs() < 1e-9);
     }
 
     /// An MP3 called `.wav`, and a WAV called `.mp3`.
