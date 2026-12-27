@@ -793,6 +793,12 @@ mod tests {
             }
         }
 
+        /// Moves the clock, not in the middle of a picture: the thread would put it back.
+        fn set_clock(&self, secs: f64) {
+            let _between_pictures = self.next.lock().unwrap();
+            self.clock.publish(secs);
+        }
+
         /// What picture `n` has in its first sample.
         fn mark(n: usize) -> u8 {
             (n % 251) as u8
@@ -937,16 +943,16 @@ mod tests {
             }
         }
         for secs in 1..=30 {
-            film.clock.publish(f64::from(secs));
+            film.set_clock(f64::from(secs));
             std::thread::sleep(Duration::from_millis(5));
         }
         // A seek of the control channel does not wake it either.
         pipeline.seek(31.0);
-        film.clock.publish(31.0);
+        film.set_clock(31.0);
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(requests(), before);
         assert!(pipeline.try_recv().is_none());
-        film.clock.publish(32.0);
+        film.set_clock(32.0);
         pipeline.watch(true, 32.0);
         match next_message(&pipeline) {
             VideoMsg::Frame { frame, generation } => {
@@ -965,7 +971,7 @@ mod tests {
         let info = VideoInfo::from_media(film.info()).expect("video");
         let mut pipeline = spawn(&source, info, false, 0.0, Arc::new(Metrics::new()), film.clock.clone()).expect("a thread");
         pipeline.watch(false, 0.0);
-        film.clock.publish(60.5);
+        film.set_clock(60.5);
         let deadline = Instant::now() + Duration::from_secs(20);
         while !matches!(next_message(&pipeline), VideoMsg::End { .. }) {
             assert!(Instant::now() < deadline);
@@ -1047,7 +1053,7 @@ mod tests {
         let mut pipeline = spawn(&source, info, true, 0.0, Arc::new(Metrics::new()), clock.clone()).expect("a thread");
         assert!(matches!(next_message(&pipeline), VideoMsg::Frame { .. }));
         for secs in [10.0, 20.0, 30.0, 50.0] {
-            clock.publish(secs);
+            slow.0.set_clock(secs);
             pipeline.seek(secs);
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -1064,7 +1070,7 @@ mod tests {
         let asked: Vec<usize> = slow.0.asked.lock().unwrap().iter().map(|(n, _)| *n).collect();
         assert!(asked.iter().all(|n| *n < 250 || *n >= 1250), "{asked:?}");
         // Closing the file does not wait for it either.
-        clock.publish(20.0);
+        slow.0.set_clock(20.0);
         pipeline.seek(20.0);
         let ended = Arc::downgrade(&slow);
         drop((pipeline, source, slow));
@@ -1083,7 +1089,7 @@ mod tests {
         let info = VideoInfo::from_media(film.info()).expect("video");
         let mut pipeline = spawn(&source, info, true, 0.0, Arc::new(Metrics::new()), film.0.clock.clone()).expect("a thread");
         assert!(matches!(next_message(&pipeline), VideoMsg::Frame { .. }));
-        film.0.clock.publish(41.0);
+        film.0.set_clock(41.0);
         pipeline.seek(30.0);
         let generation = pipeline.generation;
         let first = loop {
