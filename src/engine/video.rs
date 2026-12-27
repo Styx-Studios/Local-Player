@@ -894,10 +894,18 @@ mod tests {
         let film = Arc::new(Film::new("unseen", 60.0, 0.0));
         let (mut pipeline, _) = play(&film, 0.0);
         assert!(matches!(next_message(&pipeline), VideoMsg::Frame { .. }));
+        // What it had already asked for ends, and the thread rests: until then it may still fill the channel.
         pipeline.watch(false, 0.0);
-        std::thread::sleep(Duration::from_millis(100));
-        pipeline.drain();
-        let before = film.asked.lock().unwrap().len();
+        let requests = || film.asked.lock().unwrap().len();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (mut before, mut since) = (requests(), Instant::now());
+        while since.elapsed() < Duration::from_millis(100) {
+            assert!(Instant::now() < deadline, "it never rests");
+            std::thread::sleep(Duration::from_millis(2));
+            if pipeline.try_recv().is_some() || requests() != before {
+                (before, since) = (requests(), Instant::now());
+            }
+        }
         for secs in 1..=30 {
             film.clock.publish(f64::from(secs));
             std::thread::sleep(Duration::from_millis(5));
@@ -906,7 +914,7 @@ mod tests {
         pipeline.seek(31.0);
         film.clock.publish(31.0);
         std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(film.asked.lock().unwrap().len(), before);
+        assert_eq!(requests(), before);
         assert!(pipeline.try_recv().is_none());
         film.clock.publish(32.0);
         pipeline.watch(true, 32.0);

@@ -85,11 +85,22 @@ fn late_subtitles_are_of_no_other_film() {
     let folder = scratch("subtitles-late");
     let file = folder.join("film.srt");
     std::fs::write(&file, LINE).expect("a subtitle file");
-    let mut app = film(&folder);
-    app.load_subtitle_file(&file);
-    app.playlist.files.push(OTHER.into());
-    app.select(1);
-    std::thread::sleep(Duration::from_millis(100));
-    app.poll_subtitles(&egui::Context::default());
-    assert!(app.subtitles.is_none() && app.subtitles_rx.is_none() && app.chosen_rx.is_none());
+    let subs = || crate::subtitle::Subtitles::load(&file).expect("a subtitle");
+    for next in [false, true] {
+        let mut app = film(&folder);
+        wait(&mut app);
+        (app.subtitles, app.subtitle_source) = (None, crate::SubtitleSource::None);
+        // In the place of the threads, which end when the test says.
+        let ((tell_found, found), (tell_chosen, chosen)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        (app.subtitles_rx, app.chosen_rx) = (Some(found), Some(chosen));
+        if next {
+            app.playlist.files.push(OTHER.into());
+            app.select(1);
+        }
+        let found = tell_found.send(crate::subtitle::Found::External(subs()));
+        let chosen = tell_chosen.send(("film.srt".into(), Ok(subs())));
+        assert_eq!((found.is_err(), chosen.is_err()), (next, next), "whether they were refused");
+        app.poll_subtitles(&egui::Context::default());
+        assert_eq!(app.subtitles.is_none(), next);
+    }
 }
