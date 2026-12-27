@@ -34,7 +34,7 @@ use crate::metrics::Metrics;
 use crate::video::{Frame, Planes};
 
 use super::Clock;
-use super::catch_up::{Ask, CatchUp};
+use super::catch_up::{Ask, CatchUp, Work};
 use super::channels::Layout;
 use super::decoder::{AudioSource, Chunk, NoSound, Seeked};
 use super::error::{EngineError, ErrorKind};
@@ -497,14 +497,15 @@ fn worker(source: SharedSource, info: VideoInfo, start: f64, io: Iface) {
         };
         let late = (ask.skipped > 0).then_some(Tick::ZERO);
         let request = FrameRequest::full(Tick::from_seconds_f64(ask.at));
-        let before = filmcraft_codecs::gop_stats().decoded;
+        let before = filmcraft_codecs::gop_stats();
         let started = Instant::now();
         let decoded = with_cancel(&cancel, || with_catch_up(late, || catch_unwind(AssertUnwindSafe(|| source.video_frame(request)))));
         // The command that cancelled it is waiting. The decoder is as it was, and the same picture may be asked for again.
         if matches!(decoded, Ok(Err(MediaError::Cancelled))) {
             continue;
         }
-        state.catch_up.decoded(ask, filmcraft_codecs::gop_stats().decoded.saturating_sub(before), started.elapsed());
+        let work = filmcraft_codecs::gop_stats() - before;
+        state.catch_up.decoded(ask, Work { decoded: work.decoded, left_out: work.skipped }, started.elapsed());
         // Latência percebida do frame: pedido ao hub + planos prontos para a GPU.
         let decoded = decoded.map(|decoded| {
             decoded.map_err(|e| (is_final(&e), e.to_string())).and_then(|frame| {

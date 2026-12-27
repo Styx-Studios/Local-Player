@@ -88,7 +88,9 @@ changing anything:** the rules below are the summary, not the whole.
   failed save stays pending and goes with the next one; a choice says so in the status line, a position in the session log
 - A picture that is late: the sound never waits, and `engine/catch_up.rs` says which picture to decode next. The picture
   never stops to catch up: what is skipped at once is limited by the pace the decoder has shown, and only a keyframe that
-  the file tells of (`MediaSource::keyframe_between`) is jumped to. The first picture after a seek is always the exact one
+  the file tells of (`MediaSource::keyframe_between`) is jumped to. A skip only pays when the decoder leaves a picture out
+  (`gop_stats().skipped`); in a film with none to leave out each one skipped is decoded and not shown, so it stops after a
+  few. The first picture after a seek is always the exact one
 - Minimized: `eframe` calls `App::logic` alone. Whatever has to go on with no window (the engine's events, the playlist,
   the saves, the control channel) is in `PlayerApp::step`, and what draws or reads the person's input is in `frame`. No
   picture is decoded meanwhile (`VideoPipeline::watch`). winit does not say on Windows that a window is covered by

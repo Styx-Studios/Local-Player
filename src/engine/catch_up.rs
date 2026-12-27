@@ -26,11 +26,20 @@ const GOES_THROUGH: usize = 48;
 /// And the decoder may be this many samples ahead of the picture it gave last: one for each of its threads.
 const HELD: usize = 32;
 
-/// Skipping this many pictures at least, this many times, with every one of them decoded all the same: this film has none
-/// to leave out, and it is better to show them. Then one try each so many pictures, as another part of it may have some.
-const TELLING_SKIP: usize = 3;
-const USELESS_SKIPS: u32 = 8;
+/// This many pictures skipped in a row, and every one of them decoded all the same: this film has none to leave out, and
+/// it is better to show them. They are what is lost to find out, so they are not many: a film that has some has one in
+/// each two or three.
+const IN_VAIN: usize = 4;
+
+/// Once one was in vain, this many are skipped at a time: skipping one, from the wrong one of each pair, a film with one in
+/// two seems to have none.
+const TRY_WITH: usize = 3;
+
+/// Then one try after so many pictures, as another part of the film may have some to leave out, and twice as many each time
+/// up to so many. Even numbers, for the decoder so slow that it skips only one: the next try is then from the other one of
+/// the pair.
 const TRY_AGAIN: u32 = 120;
+const TRY_AT_LEAST: u32 = 480;
 
 /// How much what was measured before counts, at each new measure of the pace.
 const FADING: f64 = 0.9;
@@ -52,17 +61,35 @@ impl Ask {
     }
 }
 
-#[derive(Debug, Default)]
+/// What the decoder did for a picture, by the counters of the fork.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Work {
+    /// The pictures it was given.
+    pub decoded: u64,
+    /// And those that were not, because they were late and no other needed them.
+    pub left_out: u64,
+}
+
+#[derive(Debug)]
 pub(super) struct CatchUp {
     /// Seconds spent decoding, the pictures asked for and those decoded in them: the older, the less they count.
     spent: f64,
     asked: f64,
     decoded: f64,
-    useless: u32,
-    /// Pictures shown since the skips proved useless.
+    /// Pictures skipped since the decoder last left one out.
+    in_vain: usize,
+    /// Pictures asked for since the skips proved useless.
     shown: u32,
+    /// And how many of them the next try waits for.
+    wait: u32,
     /// The file called keyframe a picture that needed the ones before it: it is not believed again.
     misled: bool,
+}
+
+impl Default for CatchUp {
+    fn default() -> Self {
+        Self { spent: 0.0, asked: 0.0, decoded: 0.0, in_vain: 0, shown: 0, wait: TRY_AGAIN, misled: false }
+    }
 }
 
 impl CatchUp {
@@ -86,19 +113,17 @@ impl CatchUp {
             let skipped = ((key - pos) / step - 0.25).ceil().max(0.0) as usize;
             return Ask { at: key.max(pos + skipped as f64 * step), skipped, keyframe: true };
         }
-        if self.useless >= USELESS_SKIPS {
+        if self.in_vain >= IN_VAIN {
             self.shown += 1;
-            if self.shown < TRY_AGAIN {
+            if self.shown < self.wait {
                 return Ask::exactly(pos);
             }
-            self.shown = 0;
-            self.useless = USELESS_SKIPS - 1;
+            (self.shown, self.wait) = (0, (self.wait * 2).min(TRY_AT_LEAST));
+            self.in_vain = IN_VAIN - 1;
         }
-        // One in two when it starts to be late, one in three at twice that, and so on.
-        let mut skipped = due.min((late / LATE) as usize).min(self.at_once().saturating_sub(1));
-        if self.useless > 0 {
-            skipped = skipped.min(TELLING_SKIP);
-        }
+        // One in two when it starts to be late, one in three at twice that, and so on. In doubt, enough to tell.
+        let wanted = if self.in_vain > 0 { TRY_WITH } else { (late / LATE) as usize };
+        let skipped = due.min(wanted).min(self.at_once().saturating_sub(1));
         Ask { at: pos + skipped as f64 * step, skipped, keyframe: false }
     }
 
@@ -109,15 +134,18 @@ impl CatchUp {
         if self.spent > 0.0 { (PICTURE_EVERY * pictures / self.spent + 1e-6) as usize } else { 1 }
     }
 
-    /// `ask` took decoding `pictures` of them, in `took`.
-    pub(super) fn decoded(&mut self, ask: Ask, pictures: u64, took: Duration) {
+    /// `ask` took this `work` of the decoder, and `took` so long.
+    pub(super) fn decoded(&mut self, ask: Ask, work: Work, took: Duration) {
         self.spent = self.spent * FADING + took.as_secs_f64();
         self.asked = self.asked * FADING + 1.0;
-        self.decoded = self.decoded * FADING + pictures as f64;
+        self.decoded = self.decoded * FADING + work.decoded as f64;
         if ask.keyframe {
-            self.misled = pictures > GOES_THROUGH as u64;
-        } else if ask.skipped >= TELLING_SKIP {
-            self.useless = if pictures > ask.skipped as u64 { self.useless + 1 } else { 0 };
+            self.misled = work.decoded > GOES_THROUGH as u64;
+        } else if work.left_out > 0 {
+            (self.in_vain, self.shown, self.wait) = (0, 0, TRY_AGAIN);
+        } else if work.decoded > 1 {
+            // With one, or none, the pictures stand alone, and those that were skipped cost nothing.
+            self.in_vain += ask.skipped;
         }
     }
 }
@@ -153,6 +181,9 @@ mod tests {
         late: f64,
         frozen: f64,
         shown: usize,
+        /// Pictures given up since the start, but for the jumps to a keyframe, and those that were asked for.
+        given_up: usize,
+        asked: usize,
     }
 
     /// Plays it with `rule` choosing the pictures; `told` is whether the file says where the keyframes are.
@@ -164,7 +195,7 @@ mod tests {
             Some(key as f64 * step).filter(|at| told && *at > after)
         };
         let (mut catch_up, mut wall, mut next) = (CatchUp::default(), 0.0f64, 0usize);
-        let (mut went, mut last_shown) = (Went { late: 0.0, frozen: 0.0, shown: 0 }, 0.0f64);
+        let (mut went, mut last_shown) = (Went { late: 0.0, frozen: 0.0, shown: 0, given_up: 0, asked: 0 }, 0.0f64);
         while wall < 120.0 {
             let ask = rule(&mut catch_up, next as f64 * step, wall, &keyframe);
             let target = next + ask.skipped;
@@ -174,11 +205,15 @@ mod tests {
             let from = if key > next + GOES_THROUGH { key } else { next };
             let decoded = (from..target).filter(|n| n % needed == 0 || n % gop == 0).count() + 1;
             let took = decoded as f64 / pace;
-            catch_up.decoded(ask, decoded as u64, Duration::from_secs_f64(took));
+            let left_out = (target + 1 - from - decoded) as u64;
+            catch_up.decoded(ask, Work { decoded: decoded as u64, left_out }, Duration::from_secs_f64(took));
             wall += took;
             next = target + 1;
+            went.asked += 1;
+            went.given_up += if ask.keyframe { 0 } else { ask.skipped };
             if wall > 5.0 {
-                went = Went { late: went.late.max(wall - ask.at), frozen: went.frozen.max(wall - last_shown), shown: went.shown + 1 };
+                (went.late, went.frozen) = (went.late.max(wall - ask.at), went.frozen.max(wall - last_shown));
+                went.shown += 1;
             }
             last_shown = wall;
             // On time: the pacing waits for the clock.
@@ -242,6 +277,18 @@ mod tests {
         }
     }
 
+    /// From the first second, and however slow the decoder: a picture given up when none can be left out is one that was
+    /// decoded and not shown. At 4K, by the graphics card, the first three seconds of such a film had a third of theirs.
+    #[test]
+    fn a_film_with_nothing_to_leave_out_is_known_at_once() {
+        for case in NOTHING_TO_LEAVE_OUT.into_iter().chain([case(8.0, 60.0, 1, ONE), case(11.0, 60.0, 1, 250), case(57.0, 60.0, 1, 250)]) {
+            for told in [true, false] {
+                let now = now(case, told);
+                assert!(now.given_up <= 10 + now.asked / 120, "{case:?} {told}: {now:?}");
+            }
+        }
+    }
+
     /// A decoder that gives 50 pictures a second for a film of 60: as it was, a minute later it was 10 s late.
     #[test]
     fn a_decoder_a_little_slow_does_not_fall_behind() {
@@ -262,10 +309,15 @@ mod tests {
         assert!(went.shown >= 60 * 115, "{went:?}");
     }
 
+    /// It was given this many, and left none out.
+    const fn all(decoded: u64) -> Work {
+        Work { decoded, left_out: 0 }
+    }
+
     /// One that has shown it decodes 60 pictures a second.
     fn at_sixty() -> CatchUp {
         let mut catch_up = CatchUp::default();
-        catch_up.decoded(Ask::exactly(0.0), 60, Duration::from_secs(1));
+        catch_up.decoded(Ask::exactly(0.0), all(60), Duration::from_secs(1));
         catch_up
     }
 
@@ -288,6 +340,50 @@ mod tests {
         assert_eq!(skipped(13.0), 20);
         assert_eq!(skipped(1000.0), 20, "a third of a second of decoding, however late");
         assert_eq!(CatchUp::default().next(10.0, 13.0, 0.02, None, unknown).skipped, 0, "how fast it decodes is not known yet");
+    }
+
+    /// Pictures that stand alone are decoded one at a time, and all that is skipped is time saved.
+    #[test]
+    fn in_a_film_of_keyframes_every_skip_is_worth_it() {
+        let mut catch_up = at_sixty();
+        for n in 0..100 {
+            let ask = catch_up.next(f64::from(n), f64::from(n) + 0.5, STEP, None, unknown);
+            assert_eq!(ask.skipped, 3, "{n}");
+            catch_up.decoded(ask, all(1), Duration::from_millis(16));
+        }
+    }
+
+    /// The decoder takes them in handfuls, and gives them later: how many it was given for one picture says nothing.
+    #[test]
+    fn a_decoder_that_works_in_handfuls_is_known_all_the_same() {
+        let (mut catch_up, mut given_up) = (at_sixty(), 0);
+        for n in 0..100 {
+            let ask = catch_up.next(f64::from(n), f64::from(n) + 0.5, STEP, None, unknown);
+            given_up += ask.skipped;
+            catch_up.decoded(ask, all([3, 5][n as usize % 2]), Duration::from_millis(66));
+        }
+        assert_eq!(given_up, 6, "two tries");
+    }
+
+    /// One picture in two can be left out, and the decoder only has time to skip one: it starts from the wrong one of the
+    /// pair, where all are decoded all the same, and finds the right one.
+    #[test]
+    fn a_very_slow_decoder_finds_the_pictures_to_leave_out() {
+        let mut catch_up = CatchUp::default();
+        catch_up.decoded(Ask::exactly(0.0), all(8), Duration::from_secs(1));
+        let (mut n, mut left_out) = (2u32, 0);
+        for _ in 0..500 {
+            let at = f64::from(n) * STEP;
+            let ask = catch_up.next(at, at + 5.0, STEP, None, unknown);
+            assert!(ask.skipped <= 1, "{ask:?}");
+            let work = Work { decoded: 2, left_out: 0 };
+            // The odd ones are those that no other needs.
+            let work = if ask.skipped == 1 && n % 2 == 1 { Work { decoded: 1, left_out: 1 } } else { work };
+            catch_up.decoded(ask, work, Duration::from_millis(125 * work.decoded));
+            left_out += work.left_out;
+            n += 1 + ask.skipped as u32;
+        }
+        assert!(left_out > 300, "{left_out}");
     }
 
     /// Only one that is ahead of the picture and that the sound has reached, and never a time before it, which would be
@@ -318,10 +414,10 @@ mod tests {
         let mut catch_up = at_sixty();
         let ask = catch_up.next(0.0, 4.0, STEP, None, |_, until| Some(until));
         assert!(ask.keyframe);
-        catch_up.decoded(ask, 3, Duration::from_millis(50));
+        catch_up.decoded(ask, all(3), Duration::from_millis(50));
         let ask = catch_up.next(4.0, 8.0, STEP, None, |_, until| Some(until));
         assert!(ask.keyframe, "it was one");
-        catch_up.decoded(ask, 240, Duration::from_secs(4));
+        catch_up.decoded(ask, all(240), Duration::from_secs(4));
         assert!(!catch_up.next(8.0, 12.0, STEP, None, |_, until| Some(until)).keyframe);
     }
 
