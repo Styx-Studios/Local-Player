@@ -31,15 +31,16 @@ decoder takes over when it is not available.
 
 What that buys: no C code reads the file you open, and one toolchain builds the whole player. What
 it costs: fewer formats than FFmpeg, and software decoding that is slower than FFmpeg's hand-tuned
-assembly, so very large files (4K HEVC, for example) depend on hardware decoding.
+assembly, so very large files (4K HEVC, for example) depend on hardware decoding. When the computer cannot keep up,
+the picture skips and the sound goes on.
 
 ## What it plays
 
-- **Video containers:** MP4, M4V, MOV, MKV, WebM, AVI, MPEG-TS (`.ts`, `.m2ts`).
+- **Video containers:** MP4, M4V, MOV, MKV, WebM. What is inside decides how a file is read, whatever its extension says.
 - **Video codecs:** H.264, HEVC (Main and Main 10), AV1, VP8, VP9.
 - **HDR:** HEVC Main 10 with PQ or HLG, kept at 10 or 12 bits all the way to the GPU and tone-mapped
   to SDR with ITU-R BT.2390 (the peak comes from the file's MaxCLL or mastering metadata).
-- **Audio files:** MP3, FLAC, Opus, Vorbis, WAV, AIFF, M4A (AAC, ALAC).
+- **Audio files:** MP3, FLAC, Opus, Vorbis, WAV, AAC, M4A (AAC, ALAC).
 - **Audio inside video:** AAC, MP3, Opus, AC-3, E-AC-3, FLAC, Vorbis, PCM.
 - **Surround sound** is mixed down to two speakers: the centre and the surrounds go in 3 dB under the fronts, the
   LFE stays out (ITU-R BS.775), and the whole is lowered so that it never clips.

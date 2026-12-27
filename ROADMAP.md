@@ -11,6 +11,10 @@ decisions that govern the app.
 
 ## Known open items
 
+- **AVI, MPEG-TS and AIFF** — the vendored readers know them, but the player does not offer them: no real file of these
+  formats was tried yet. They enter `MEDIA_EXTS`, the installers and the README together, each with a file that plays.
+- **Covered window** — minimized, the player decodes no video; behind another window it still does, as winit does not
+  report it on Windows.
 - **Slow decoding** — when the decoder cannot keep up, pictures are skipped and the sound goes on. In a film with no
   pictures that can be left out (no B-frames: phones, screen recorders) the delay is limited only by the distance between
   keyframes, which the vendored `MediaSource` does not tell the player.
