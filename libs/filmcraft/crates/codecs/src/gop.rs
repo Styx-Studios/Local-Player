@@ -160,6 +160,8 @@ struct State {
     start: usize,
     /// Highest pts the running decoder has output since it started (pictures leave in pts order).
     out_max: i64,
+    /// // fork local-player-rs: the samples the decoder refused since the current run started.
+    refused: std::collections::BTreeSet<usize>,
     /// Decoded frames by presentation pts (bounded).
     frames: BTreeMap<i64, Arc<VideoFrame>>,
     /// The cached frames that were decoded in draft mode: served to draft requests only.
@@ -178,6 +180,12 @@ struct State {
 }
 
 impl State {
+    /// // fork local-player-rs: pictures leave in pts order, so one that is not out when a later one
+    /// is went with a refused sample: an error may be about a picture the decoder took before.
+    fn lost(&self, pts: i64) -> bool {
+        !self.refused.is_empty() && self.out_max > pts
+    }
+
     /// Give up the decoder (and the spare intra decoders): the next request that has to decode
     /// makes a new one and restarts at a sync sample. Returned so they are dropped off the lock.
     fn release_decoder(&mut self, pool: &Pool) -> Vec<Box<dyn VideoDecoder>> {
@@ -187,6 +195,7 @@ impl State {
             out.push(d);
         }
         self.next = usize::MAX;
+        self.refused.clear();
         out
     }
 
@@ -572,6 +581,7 @@ impl GopCache {
                 next: usize::MAX,
                 start: 0,
                 out_max: i64::MIN,
+                refused: Default::default(),
                 frames: BTreeMap::new(),
                 drafts: Default::default(),
                 bytes: 0,
@@ -781,6 +791,10 @@ impl GopCache {
     ) -> crate::Result<Arc<VideoFrame>> {
         let n = s.count();
         let mut key = decode_start(s, i);
+        // // fork local-player-rs: this run has been through it, and going on would not bring it out.
+        if st.start <= key && st.refused.contains(&i) {
+            return Err(CodecError::Decode("the decoder refused this picture".into()));
+        }
         // Continue the running decoder when it has passed the wanted sample's sync sample and
         // either has not reached the sample yet or has been fed it without outputting it yet
         // (a frame-threaded decoder holds many pictures in flight). Otherwise the frame was
@@ -808,6 +822,7 @@ impl GopCache {
             st.next = key;
             st.start = key;
             st.out_max = i64::MIN;
+            st.refused.clear();
         }
         let limit = (i.max(st.next) + 64).min(n);
         let late = late_before.unwrap_or(i64::MIN).min(want_pts);
@@ -815,6 +830,8 @@ impl GopCache {
             return Err(CodecError::Decode("no video decoder".into()));
         };
         decoder.set_draft(draft);
+        // // fork local-player-rs: the first error of a picture other than the wanted one.
+        let mut refused = None;
         while st.next < limit {
             if filmcraft_media::cancel::cancelled() {
                 // The decoder state stays consistent (`next`, `out_max`): a later request continues.
@@ -830,18 +847,36 @@ impl GopCache {
             let Some(decoder) = st.decoder.as_mut() else {
                 return Err(CodecError::Decode("no video decoder".into()));
             };
-            let out = timed(|| decoder.decode(&data, s.pts(k)))?;
+            let out = timed(|| decoder.decode(&data, s.pts(k)));
+            // // fork local-player-rs: the decoder has had the sample, whatever it made of it (a
+            // frame-threaded one may be reporting a picture it took before): feeding it again
+            // failed every request up to a keyframe more than `CONTINUE_THROUGH` samples ahead.
             st.next += 1;
             DECODED.fetch_add(1, Ordering::Relaxed);
-            self.store_output(st, out);
-            if st.cached(want_pts, draft).is_some() {
+            match out {
+                Ok(out) => self.store_output(st, out),
+                Err(e) => {
+                    st.refused.insert(k);
+                    // On the way to the wanted picture, or past it with that one still to come out: go
+                    // on. Past it only once, as nothing may be good for a long stretch.
+                    let other = k < i || (k > i && refused.is_none());
+                    if !other || !matches!(e, CodecError::Decode(_)) {
+                        return Err(e);
+                    }
+                    refused = refused.or(Some(e));
+                }
+            }
+            if st.cached(want_pts, draft).is_some() || st.lost(want_pts) {
                 break;
             }
         }
-        if st.cached(want_pts, draft).is_none() {
+        if !st.lost(want_pts) && st.cached(want_pts, draft).is_none() {
             let out = st.decoder.as_mut().map(|d| timed(|| d.flush())).unwrap_or_default();
             self.store_output(st, out);
             st.next = usize::MAX;
+        }
+        if st.cached(want_pts, draft).is_none() && (refused.is_some() || st.lost(want_pts)) {
+            return Err(refused.unwrap_or_else(|| CodecError::Decode("the decoder lost this picture".into())));
         }
         // nearest decoded frame at or before the wanted pts (robust to decoder pts quirks)
         st.at_or_before(want_pts, draft).ok_or_else(|| CodecError::Decode("frame not produced".into()))
@@ -1078,6 +1113,108 @@ mod tests {
         }
         assert_eq!(s.resets.load(Ordering::Relaxed), 1, "only the first request seeks");
         assert!(s.decodes.load(Ordering::Relaxed) <= 60 + 24 + 1);
+    }
+
+    /// // fork local-player-rs: a decoder that refuses some samples (by index).
+    struct Refusing {
+        inner: Box<dyn VideoDecoder>,
+        refuses: fn(i64) -> bool,
+        fed: Arc<Mutex<Vec<i64>>>,
+    }
+
+    impl VideoDecoder for Refusing {
+        fn decode(&mut self, sample: &[u8], pts: i64) -> crate::Result<Vec<DecodedFrame>> {
+            self.fed.lock().unwrap().push(pts / 1000);
+            if (self.refuses)(pts / 1000) {
+                return Err(CodecError::Decode(format!("sample {}", pts / 1000)));
+            }
+            self.inner.decode(sample, pts)
+        }
+        fn flush(&mut self) -> Vec<DecodedFrame> {
+            self.inner.flush()
+        }
+        fn reset(&mut self) {
+            self.inner.reset()
+        }
+        fn name(&self) -> &str {
+            "refusing"
+        }
+    }
+
+    struct Damaged {
+        inner: Samples,
+        refuses: fn(i64) -> bool,
+        fed: Arc<Mutex<Vec<i64>>>,
+    }
+
+    impl Damaged {
+        /// 300 samples, one keyframe every 250.
+        fn new(delay: usize, refuses: fn(i64) -> bool) -> Self {
+            Self { inner: samples(300, 250, delay, false), refuses, fed: Default::default() }
+        }
+        fn fed(&self) -> Vec<i64> {
+            std::mem::take(&mut self.fed.lock().unwrap())
+        }
+    }
+
+    impl VideoSamples for Damaged {
+        fn count(&self) -> usize {
+            self.inner.count()
+        }
+        fn pts(&self, i: usize) -> i64 {
+            self.inner.pts(i)
+        }
+        fn sync_before(&self, i: usize) -> usize {
+            self.inner.sync_before(i)
+        }
+        fn sample_at(&self, t: i64) -> Option<usize> {
+            self.inner.sample_at(t)
+        }
+        fn read(&self, i: usize) -> crate::Result<Vec<u8>> {
+            self.inner.read(i)
+        }
+        fn make_decoder(&self) -> crate::Result<Box<dyn VideoDecoder>> {
+            Ok(Box::new(Refusing { inner: self.inner.make_decoder()?, refuses: self.refuses, fed: self.fed.clone() }))
+        }
+    }
+
+    /// // fork local-player-rs: one bad sample costs its own picture. It was fed again for every
+    /// picture after it, so none came out until a keyframe far enough ahead.
+    #[test]
+    fn a_refused_sample_is_fed_once() {
+        for delay in [0, 3] {
+            let s = Damaged::new(delay, |i| i == 5);
+            let c = GopCache::new(None);
+            let shown: Vec<bool> = (0..12i64).map(|i| c.frame(&s, i * 1000).is_ok_and(|f| index_of(&f) == i as usize)).collect();
+            assert_eq!(shown.iter().filter(|ok| !**ok).count(), 1, "delay {delay}: {shown:?}");
+            assert_eq!(s.fed().iter().filter(|i| **i == 5).count(), 1);
+            assert_eq!(s.inner.resets.load(Ordering::Relaxed), 1, "the decoder goes on from where it is");
+        }
+    }
+
+    /// // fork local-player-rs: a seek past a bad sample still gets the picture it asked for.
+    #[test]
+    fn a_refused_sample_on_the_way_does_not_fail_the_wanted_picture() {
+        for delay in [0, 3] {
+            let s = Damaged::new(delay, |i| i == 5);
+            let c = GopCache::new(None);
+            assert_eq!(index_of(&c.frame(&s, 40_000).expect("frame")), 40);
+            assert!(matches!(c.frame(&s, 5_000), Err(CodecError::Decode(_))), "the bad one has no picture, not another's");
+        }
+    }
+
+    /// // fork local-player-rs: in a stretch with nothing good, each request costs one sample, not the
+    /// GOP again.
+    #[test]
+    fn a_damaged_stretch_is_walked_once() {
+        let s = Damaged::new(3, |i| (20..200).contains(&i));
+        let c = GopCache::new(None);
+        assert_eq!(index_of(&c.frame(&s, 10_000).expect("frame")), 10);
+        s.fed();
+        for i in 100..150i64 {
+            assert!(c.frame(&s, i * 1000).is_err());
+        }
+        assert_eq!(s.fed(), (14..150).collect::<Vec<_>>());
     }
 
     /// A decoder that, like a slice-threaded one, splits each picture's work over rayon.

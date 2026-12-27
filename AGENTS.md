@@ -130,7 +130,8 @@ changing anything:** the rules below are the summary, not the whole.
     container/codec crates used by the engine; `crates/hwdec`
     (`filmcraft-hwdec`) is the cut-down of the upstream `filmcraft-platform`: hardware
     decoders for Windows (Media Foundation/DXVA) and Linux (VA-API/NVDEC) with
-    transparent SW fallback
+    transparent SW fallback. What we changed in it is marked `// fork local-player-rs:` and listed in
+    `docs/upstream/fork-patches.md`
 - `packaging/windows/package.ps1` + `local-player-rs.wxs` — per-machine MSI (WiX v5,
   Program Files\Local Player RS) and portable zip
 - `packaging/linux/` — `package.sh` (AppImage + FHS tar + install.sh + deb/rpm),

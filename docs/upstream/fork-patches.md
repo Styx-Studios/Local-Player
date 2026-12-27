@@ -235,6 +235,20 @@ de frames; o número de threads de cada decoder é `available_parallelism` fixo.
 `set_frame_cache_budget` (global, chamado no arranque, `0` = original). Uma alternativa melhor
 para o futuro é prioridade por thread (`spawn_handler`), que não existe no upstream.
 
+## Divergência 7 - o `GopCache` segue adiante depois de uma amostra recusada (`crates/codecs/src/gop.rs`)
+
+**O que muda.** `decode_until` conta a amostra como entregue mesmo quando o decodificador a recusa, e lembra quais foram
+(`State::refused`, `State::lost`). Uma recusa antes do quadro pedido não falha o pedido; o próprio quadro recusado falha na
+hora, sem decodificar de novo. Testes: `gop::tests::a_refused_sample_is_fed_once`,
+`a_refused_sample_on_the_way_does_not_fail_the_wanted_picture` e `a_damaged_stretch_is_walked_once`.
+
+**Por quê.** Com `decode(...)?` antes de `next += 1`, a amostra ruim era entregue outra vez a cada pedido, e nenhum quadro
+saía até um keyframe a mais de `CONTINUE_THROUGH` amostras: um byte estragado apagava o resto do GOP. O decodificador já
+consumiu a amostra quando devolve o erro (o de H.264 por quadros pode estar falando de um quadro anterior, em andamento).
+
+**O preço.** Os quadros que dependem do perdido saem com a referência que houver (o H.264 e o HEVC do fork já a aproximam),
+então pode haver mancha até o próximo keyframe, como nos outros players. Sem PR.
+
 ## Fora do fork (nem divergência, nem patch)
 
 - **Prioridade da thread de decode.** O app baixa a prioridade da própria thread `video-decode`
