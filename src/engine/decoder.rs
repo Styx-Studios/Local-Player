@@ -483,6 +483,19 @@ impl MpegFrame {
     }
 }
 
+/// MPEG audio or AAC with no tag: a frame at the very start, and another right after it.
+pub(super) fn starts_with_a_frame(head: &[u8]) -> bool {
+    let adts = |at: usize| match head.get(at..at + 6) {
+        Some(&[0xFF, b1, b2, b3, b4, b5]) if b1 & 0xF6 == 0xF0 && (b2 >> 2) & 0x0F < 13 => {
+            Some(usize::from(b3 & 3) << 11 | usize::from(b4) << 3 | usize::from(b5 >> 5)).filter(|size| *size > 6)
+        }
+        _ => None,
+    };
+    let mpeg = |at: usize| head.get(at..).and_then(MpegFrame::parse).map(|frame| frame.frame_size);
+    let twice = |size: &dyn Fn(usize) -> Option<usize>| size(0).is_some_and(|next| next >= head.len() || size(next).is_some());
+    twice(&adts) || twice(&mpeg)
+}
+
 /// Primeiro frame MPEG válido do arquivo (offset + header), pulando ID3/capa.
 fn find_first_mpeg_frame(file: &MediaFile) -> Option<(u64, MpegFrame)> {
     let mut file = file.stream();

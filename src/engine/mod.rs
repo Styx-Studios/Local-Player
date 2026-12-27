@@ -1668,6 +1668,35 @@ mod tests {
         assert_eq!(st.rest(), Duration::from_millis(10));
     }
 
+    /// What the player makes of a file with these bytes, by the readers it has.
+    fn opened(name: &str, bytes: &[u8]) -> Result<OpenedTrack, ErrorKind> {
+        let path = crate::scratch::folder("opened").join(name);
+        std::fs::write(&path, bytes).expect("a file");
+        let path = path.to_string_lossy();
+        let (metrics, clock) = (Arc::new(Metrics::new()), Arc::new(Clock::default()));
+        open_track_media(&path, Wanted::default(), 0.0, 48_000, "", &metrics, &clock).map_err(|e| e.kind())
+    }
+
+    /// MPEG audio with no tag: 40 frames of silence at 128 kbps.
+    fn mpeg_audio() -> Vec<u8> {
+        let mut frame = vec![0; 417];
+        frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+        frame.repeat(40)
+    }
+
+    /// The start of a film was lost: its sound is not looked for in what is left, where the video looks like some.
+    #[test]
+    fn a_film_with_no_start_is_not_opened_as_sound() {
+        let damaged = [vec![0; 70_000], mpeg_audio()].concat();
+        for name in ["a.mkv", "a.mp4", "a.mpg", "a.ts"] {
+            assert!(opened(name, &damaged).is_err(), "{name}");
+        }
+        // A sound with the name of a film plays.
+        for name in ["a.mp4", "a.mkv", "a.mp3"] {
+            assert!(opened(name, &mpeg_audio()).is_ok_and(|track| track.audio.is_some() && track.video.is_none()), "{name}");
+        }
+    }
+
     /// The sound of a file that declares 10 s, heard to the last sample there is of it.
     #[test]
     fn a_sound_that_stops_half_way_fails_and_a_whole_one_ends() {

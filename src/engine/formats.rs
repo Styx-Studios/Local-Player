@@ -5,6 +5,7 @@ use std::path::Path;
 
 use filmcraft_codecs::{apv, avi, mkv, mp4, mpeg, mxf, y4m};
 
+use super::decoder;
 use super::error::EngineError;
 use super::file::MediaFile;
 
@@ -65,8 +66,9 @@ pub(super) fn open<T>(path: &str, file: &MediaFile, mut with: impl FnMut(Reader)
         Err(why @ (EngineError::Open(_) | EngineError::Unsupported(_))) => why,
         done => return done,
     };
-    // The sound reader looks for MPEG audio anywhere in a file, and finds what looks like it inside a film.
-    if is_container(&head) {
+    // The sound reader looks for MPEG audio anywhere in a file, and finds what looks like it inside a film, also in one whose
+    // start was lost.
+    if is_container(&head) || first == Reader::Container && !mp4::sniff(&head) && !decoder::starts_with_a_frame(&head) {
         return Err(why);
     }
     with(other).map_err(|no| match no {
