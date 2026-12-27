@@ -1624,7 +1624,7 @@ mod tests {
         let (mut st, ring, _) = state_with_short_pieces(Duration::ZERO);
         let (events, _rx) = events();
         // What is heard in 15.6 ms.
-        let (mut epoch, mut out) = (ring.epoch(), [0.0; 2 * 2995]);
+        let mut out = [0.0; 2 * 2995];
         let heard: usize = (0..640)
             .map(|_| {
                 // Stopped by the time it took, the engine does not sleep.
@@ -1632,10 +1632,118 @@ mod tests {
                     assert!(feed(&mut st, &events, &Clock::default(), || None).is_none());
                     st.hungry
                 } {}
-                ring.fill(&mut out, &mut epoch)
+                ring.fill(&mut out)
             })
             .sum();
         assert_eq!(heard, 640 * 2995, "of the 10 s");
+    }
+
+    /// Sound at 48 kHz whose every sample says which it is, in pieces of 10 ms.
+    struct Numbered {
+        next: usize,
+        frames: usize,
+    }
+
+    /// What frame `n` of [`Numbered`] has, in both channels.
+    fn number(n: usize) -> f32 {
+        (n + 1) as f32 / 1_048_576.0
+    }
+
+    impl decoder::AudioSource for Numbered {
+        fn next_chunk(&mut self) -> Result<Option<decoder::Chunk>, decoder::NoSound> {
+            let until = (self.next + 480).min(self.frames);
+            let samples: Vec<f32> = (self.next..until).flat_map(|n| [number(n); 2]).collect();
+            self.next = until;
+            Ok((!samples.is_empty()).then(|| decoder::Chunk { rate: 48_000, layout: channels::Layout::unknown(2), samples }))
+        }
+        fn seek(&mut self, secs: f64) -> decoder::Seeked {
+            self.next = (secs * 48_000.0).round() as usize;
+            decoder::Seeked { position: secs, warning: None }
+        }
+        fn duration(&self) -> Option<f64> {
+            Some(self.frames as f64 / 48_000.0)
+        }
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+    }
+
+    /// A numbered sound of so many seconds as it starts, with a sound output that already played something else.
+    fn state_with_numbered(secs: f64, clock: &Clock, events: &Events) -> (EngineState, Arc<SampleRing>) {
+        let ring = Arc::new(SampleRing::new(48_000, 48_000));
+        ring.set_paused(false);
+        ring.push(&[-1.0; 2 * 9_600]);
+        ring.fill(&mut [0.0; 2 * 480]);
+        let session = Some(output::Output { ring: ring.clone(), rate: 48_000 });
+        let mut st = EngineState { session, track: None, ..state_with_fake_track() };
+        let frames = (secs * 48_000.0) as usize;
+        let opened = OpenedTrack {
+            audio: Some(Box::new(Numbered { next: 0, frames })),
+            video: None,
+            duration: Some(secs),
+            media: None,
+            audio_tracks: Vec::new(),
+            audio_active: 0,
+            silent: None,
+        };
+        start_track(&mut st, clock, events, "numbered".into(), 0.0, opened, None);
+        (st, ring)
+    }
+
+    /// Decodes until no more fits.
+    fn feed_all(st: &mut EngineState, events: &Events, clock: &Clock) {
+        loop {
+            assert!(feed(st, events, clock, || None).is_none());
+            if !st.hungry {
+                return;
+            }
+        }
+    }
+
+    /// The ring is full before the sound output takes the first sample: what is heard is the start of the track, and that of
+    /// the place of each seek, and the clock says so.
+    #[test]
+    fn what_is_heard_first_is_where_the_clock_is() {
+        let (events, _rx) = events();
+        let (clock, metrics) = (Arc::new(Clock::default()), Arc::new(Metrics::new()));
+        let (mut st, ring) = state_with_numbered(20.0, &clock, &events);
+        let mut out = [0.0; 2 * 480];
+        for at in [0, 10, 3, 3, 15] {
+            if at > 0 {
+                clock.jump(f64::from(at));
+                // The sound output may come before the engine sees the command, or not.
+                if at % 2 == 1 {
+                    ring.fill(&mut out);
+                }
+                handle_command(Cmd::Seek(f64::from(at)), &mut st, &events, &clock, &metrics);
+                clock.landed(clock.last_leap());
+            }
+            feed_all(&mut st, &events, &clock);
+            assert_eq!(clock.position(), f64::from(at));
+            for piece in 0..3 {
+                assert_eq!(ring.fill(&mut out), 480);
+                let first = at as usize * 48_000 + piece * 480;
+                assert_eq!((out[0], out[959]), (number(first), number(first + 479)), "piece {piece} from {at} s");
+                assert!((clock.position() - (first + 480) as f64 / 48_000.0).abs() < 1e-9, "{}", clock.position());
+            }
+        }
+    }
+
+    /// All of it was decoded before the sound output came: it is heard whole, and ends once.
+    #[test]
+    fn a_very_short_sound_is_heard_whole() {
+        let (events, rx) = events();
+        let clock = Clock::default();
+        let (mut st, ring) = state_with_numbered(0.3, &clock, &events);
+        let (mut heard, mut out) = (Vec::new(), [0.0; 2 * 480]);
+        for _ in 0..60 {
+            feed_all(&mut st, &events, &clock);
+            let n = ring.fill(&mut out);
+            heard.extend(out[..n * 2].iter().step_by(2).copied());
+        }
+        assert!(heard.iter().copied().eq((0..14_400).map(number)), "{} frames of 14400", heard.len());
+        drop(events);
+        assert_eq!(rx.try_iter().filter(|sent| matches!(sent.event, Event::TrackEnded)).count(), 1);
     }
 
     /// With room for a second of sound, a command waits for one piece and not for all of them.
@@ -1776,10 +1884,10 @@ mod tests {
             let mut st = state_with_fake_track();
             st.session = Some(output::Output { ring: ring.clone(), rate: 8_000 });
             st.track.iter_mut().for_each(|track| track.audio = Some(AudioPart { source: Box::new(Seconds(seconds)), resampler: None }));
-            let (mut epoch, mut out) = (ring.epoch(), [0.0; 1_600]);
+            let mut out = [0.0; 1_600];
             for _ in 0..1_000 {
                 assert!(feed(&mut st, &events, &Clock::default(), || None).is_none());
-                ring.fill(&mut out, &mut epoch);
+                ring.fill(&mut out);
             }
             drop(events);
             let said: Vec<Event> = rx.try_iter().map(|sent| sent.event).collect();

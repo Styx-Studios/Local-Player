@@ -1,18 +1,16 @@
-//! Ring buffer SPSC decoder → callback do cpal, **sem lock no callback**.
+//! SPSC ring from the decoder to the callback of cpal, **with no lock in the callback**.
 //!
-//! Desenho:
-//! - o produtor (thread do motor) é o único que escreve `write` e as amostras
-//!   depois dele; publica com `Release`;
-//! - o consumidor (callback do cpal) é o único que mexe em `read`, consome
-//!   com `Acquire` e devolve o espaço com `Release`;
-//! - `epoch` é o "flush": o produtor incrementa depois de reposicionar o
-//!   relógio; o callback vê a mudança e descarta o que estava bufferizado
-//!   (seek/stop). Amostras novas escritas no meio do descarte podem cair
-//!   junto — no máximo um buffer de áudio, nunca desalinha o relógio.
+//! - The producer (the engine's thread) is the only one that writes `write` and the samples after it, published with
+//!   `Release`. The consumer (the callback) is the only one that moves `read`, and gives the space back with `Release`.
+//! - A flush (a new track, a seek, a stop) marks in `from` where the new stretch starts: at what was written until then.
+//!   The callback goes there before it takes anything, so what was decoded before is left out and all that came after is
+//!   heard, however much of it there is by the time the callback runs.
+//! - The window flushes too, at the moment of a seek, and the engine again once it has done it. The mark only goes up: a
+//!   flush of the window that comes late does not bring back what the engine already left out.
+//! - `epoch` counts the flushes, and tells the end of this stretch from that of another.
 //!
-//! O conteúdo do ring é sempre **stereo entrelaçado f32 na taxa do device**.
-//! `played` é o relógio mestre: só avança quando o callback consome
-//! (pausa congela a posição).
+//! What is in the ring is always **interleaved stereo f32 at the rate of the device**. How much was heard since `from` is
+//! the master clock: it only goes on when the callback takes something, so a pause stops it.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -44,8 +42,8 @@ pub(super) struct SampleRing {
     epoch: AtomicU64,
     /// Frames do ponto de origem do trecho atual (seek inicial).
     base: AtomicU64,
-    /// Frames consumidos desde o último flush (relógio mestre).
-    played: AtomicU64,
+    /// The first frame of this stretch, as `write` and `read` count them. What was heard is `read` less this.
+    from: AtomicU64,
     eof: AtomicBool,
     /// Época em que o callback sinalizou o fim (`u64::MAX` = nenhum).
     /// Carimbar a época evita um "fim" atrasado da faixa anterior chegar
@@ -68,7 +66,7 @@ impl SampleRing {
             read: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
             base: AtomicU64::new(0),
-            played: AtomicU64::new(0),
+            from: AtomicU64::new(0),
             eof: AtomicBool::new(false),
             ended_epoch: AtomicU64::new(u64::MAX),
             paused: AtomicBool::new(true),
@@ -114,21 +112,19 @@ impl SampleRing {
     /// Consome até `out.len()/2` frames para `out` (stereo entrelaçado).
     /// Retorna os frames preenchidos. Roda **no callback**: sem lock, sem
     /// alocação, sem panic (índices mascarados).
-    pub(super) fn fill(&self, out: &mut [f32], epoch: &mut u64) -> usize {
-        // Flush pendente (seek/stop): descarta o buffer velho.
-        let e = self.epoch.load(Ordering::Acquire);
-        if e != *epoch {
-            *epoch = e;
-            self.played.store(0, Ordering::Relaxed);
-            let w = self.write.load(Ordering::Acquire);
-            self.read.store(w, Ordering::Release);
-        }
+    pub(super) fn fill(&self, out: &mut [f32]) -> usize {
+        // In this order: an end that was announced comes with all the samples before it, and samples that are here come with
+        // the mark of the flush they followed.
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let eof = self.eof.load(Ordering::Acquire);
+        let w = self.write.load(Ordering::Acquire);
+        let r = self.read.load(Ordering::Relaxed).max(self.from.load(Ordering::Acquire));
+        self.read.store(r, Ordering::Release);
         if self.paused.load(Ordering::Relaxed) {
             return 0;
         }
         let want = out.len() / 2;
-        let w = self.write.load(Ordering::Acquire);
-        let r = self.read.load(Ordering::Relaxed);
+        // Nothing, when the flush came after `w` was read.
         let avail = w.saturating_sub(r) as usize;
         let n = want.min(avail);
         if n > 0 {
@@ -144,35 +140,34 @@ impl SampleRing {
                 i += take;
             }
             self.read.store(r + n as u64, Ordering::Release);
-            self.played.fetch_add(n as u64, Ordering::Relaxed);
         }
         // Fim de faixa: só quando o buffer esvaziou e o decoder sinalizou EOF.
         // O aviso leva a época observada nesta chamada: se um flush (troca de
         // faixa/seek) já aconteceu, `take_ended` não casa e o fim da faixa
         // anterior não pula a próxima.
-        if n >= avail && self.eof.load(Ordering::Acquire) && !self.paused.load(Ordering::Relaxed) {
-            self.ended_epoch.store(*epoch, Ordering::Release);
+        if n >= avail && eof && !self.paused.load(Ordering::Relaxed) {
+            self.ended_epoch.store(epoch, Ordering::Release);
         }
         n
     }
 
-    /// Novo trecho: zera relógio/EOF e manda o callback descartar o buffer.
+    /// A new stretch, from `base_frames` of the track: what is in the ring now is not heard, and what comes next is.
     pub(super) fn flush(&self, base_frames: u64) {
         self.eof.store(false, Ordering::Release);
         self.ended_epoch.store(u64::MAX, Ordering::Release);
+        // Before `base`: with it and the mark of before, the clock would jump ahead by all that was heard until now.
+        self.leave_out(self.write.load(Ordering::Acquire));
         self.base.store(base_frames, Ordering::Release);
-        self.played.store(0, Ordering::Relaxed);
         self.epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// Nothing before `frame` is heard any more. Never less than what another flush left out.
+    fn leave_out(&self, frame: u64) {
+        self.from.fetch_max(frame, Ordering::AcqRel);
     }
 
     pub(super) fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Relaxed);
-    }
-
-    /// Época atual — o callback começa a contar daqui (um flush anterior ao
-    /// primeiro callback não pode ser confundido com seek pendente).
-    pub(super) fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Acquire)
     }
 
     pub(super) fn set_volume(&self, gain: f32) {
@@ -204,9 +199,12 @@ impl SampleRing {
 
     /// Posição do relógio mestre em segundos.
     pub(super) fn position_secs(&self) -> f64 {
+        // In this order: never the base of a stretch with the mark of the one before, nor `read` past a mark not seen.
         let base = self.base.load(Ordering::Acquire);
-        let played = self.played.load(Ordering::Acquire);
-        frames_to_secs(base.saturating_add(played), self.rate)
+        let read = self.read.load(Ordering::Acquire);
+        // The callback has yet to get to the mark: nothing of this stretch was heard.
+        let heard = read.saturating_sub(self.from.load(Ordering::Acquire));
+        frames_to_secs(base.saturating_add(heard), self.rate)
     }
 
     /// Taxa do device dona deste ring (frames/segundo).
@@ -230,8 +228,7 @@ mod tests {
         let input = stereo(100, 0.0);
         assert_eq!(ring.push(&input), 100);
         let mut out = vec![0.0; 200];
-        let mut epoch = 0;
-        assert_eq!(ring.fill(&mut out, &mut epoch), 100);
+        assert_eq!(ring.fill(&mut out), 100);
         assert_eq!(out, input);
     }
 
@@ -241,12 +238,11 @@ mod tests {
         ring.set_paused(false);
         assert_eq!(ring.push(&stereo(6, 0.0)), 4);
         let mut out = vec![0.0; 8];
-        let mut epoch = ring.epoch();
-        assert_eq!(ring.fill(&mut out, &mut epoch), 4);
+        assert_eq!(ring.fill(&mut out), 4);
         // 4 lidos + 3 escritos: exercita o wrap-around do anel de 4 frames.
         let more = stereo(3, 100.0);
         assert_eq!(ring.push(&more), 3);
-        assert_eq!(ring.fill(&mut out, &mut epoch), 3);
+        assert_eq!(ring.fill(&mut out), 3);
         assert_eq!(&out[..6], &more[..]);
     }
 
@@ -257,12 +253,11 @@ mod tests {
         ring.flush(0);
         assert_eq!(ring.push(&stereo(10, 0.0)), 10);
         let mut out = vec![0.0; 20];
-        let mut epoch = ring.epoch();
-        assert_eq!(ring.fill(&mut out, &mut epoch), 10);
+        assert_eq!(ring.fill(&mut out), 10);
         assert!((ring.position_secs() - 10.0 / 48_000.0).abs() < 1e-12);
         ring.set_paused(true);
         assert_eq!(ring.push(&stereo(5, 0.0)), 5);
-        assert_eq!(ring.fill(&mut out, &mut epoch), 0);
+        assert_eq!(ring.fill(&mut out), 0);
         assert!((ring.position_secs() - 10.0 / 48_000.0).abs() < 1e-12);
     }
 
@@ -272,17 +267,91 @@ mod tests {
         ring.set_paused(false);
         ring.push(&stereo(30, 0.0));
         let mut out = vec![0.0; 60];
-        let mut epoch = 0;
-        assert_eq!(ring.fill(&mut out, &mut epoch), 30);
+        assert_eq!(ring.fill(&mut out), 30);
 
         ring.flush(48_000 * 2); // seek para 2 s
         assert!((ring.position_secs() - 2.0).abs() < 1e-9);
         // O callback descarta o que sobrou (nada aqui) e o relógio segue do base.
-        assert_eq!(ring.fill(&mut out, &mut epoch), 0);
+        assert_eq!(ring.fill(&mut out), 0);
         ring.push(&stereo(48_000, 0.0)); // só cabem 64 frames no ring de teste
         let mut out = vec![0.0; 120];
-        assert_eq!(ring.fill(&mut out, &mut epoch), 60);
+        assert_eq!(ring.fill(&mut out), 60);
         assert!((ring.position_secs() - (2.0 + 60.0 / 48_000.0)).abs() < 1e-9);
+    }
+
+    /// The engine fills the ring right after a flush, before the callback comes: only what was there before is left out.
+    #[test]
+    fn what_comes_after_a_flush_is_heard_from_its_first_sample() {
+        let ring = SampleRing::new(48_000, 64);
+        ring.set_paused(false);
+        let mut out = vec![0.0; 20];
+        assert_eq!(ring.push(&stereo(30, 0.0)), 30);
+        assert_eq!(ring.fill(&mut out), 10);
+        ring.flush(48_000);
+        assert_eq!(ring.position_secs(), 1.0);
+        let new = stereo(40, 1000.0);
+        assert_eq!(ring.push(&new), 40);
+        assert_eq!(ring.position_secs(), 1.0, "none of it was heard");
+        assert_eq!(ring.fill(&mut out), 10);
+        assert_eq!(out, new[..20]);
+        assert!((ring.position_secs() - (1.0 + 10.0 / 48_000.0)).abs() < 1e-12);
+    }
+
+    /// A pause does not keep what a flush left out: its space is needed for what comes next.
+    #[test]
+    fn a_flush_in_a_pause_makes_room() {
+        let ring = SampleRing::new(48_000, 64);
+        ring.push(&stereo(64, 0.0));
+        ring.flush(0);
+        assert_eq!(ring.push(&stereo(64, 1000.0)), 0);
+        assert_eq!(ring.fill(&mut [0.0; 20]), 0);
+        assert_eq!(ring.push(&stereo(64, 1000.0)), 64);
+        ring.set_paused(false);
+        let mut out = [0.0; 2];
+        assert_eq!(ring.fill(&mut out), 1);
+        assert_eq!(out, [1000.0, -1000.0]);
+    }
+
+    /// The window flushes when the person seeks, and the engine once it got there: with the callback in between, before or
+    /// after, only what the engine put after its own is heard.
+    #[test]
+    fn the_flush_of_the_window_and_that_of_the_engine() {
+        for callback_between in [true, false] {
+            let ring = SampleRing::new(48_000, 64);
+            ring.set_paused(false);
+            let mut out = vec![0.0; 20];
+            ring.push(&stereo(20, 0.0));
+            ring.flush(48_000);
+            // Of the place before, until the engine sees the command.
+            ring.push(&stereo(5, 500.0));
+            if callback_between {
+                assert_eq!(ring.fill(&mut out), 5);
+            }
+            ring.flush(48_000);
+            let new = stereo(30, 1000.0);
+            assert_eq!(ring.push(&new), 30);
+            assert_eq!(ring.fill(&mut out), 10);
+            assert_eq!(out, new[..20], "{callback_between}");
+            assert!((ring.position_secs() - (1.0 + 10.0 / 48_000.0)).abs() < 1e-12);
+        }
+    }
+
+    /// The window read `write`, lost its turn, and only marks it after the engine flushed and filled the ring.
+    #[test]
+    fn a_flush_that_comes_late_does_not_bring_the_old_sound_back() {
+        let ring = SampleRing::new(48_000, 64);
+        ring.set_paused(false);
+        ring.push(&stereo(10, 0.0));
+        let late = ring.write.load(Ordering::Acquire);
+        ring.push(&stereo(10, 500.0));
+        ring.flush(48_000);
+        let new = stereo(30, 1000.0);
+        ring.push(&new);
+        ring.leave_out(late);
+        let mut out = vec![0.0; 20];
+        assert_eq!(ring.fill(&mut out), 10);
+        assert_eq!(out, new[..20]);
+        assert!((ring.position_secs() - (1.0 + 10.0 / 48_000.0)).abs() < 1e-12);
     }
 
     #[test]
@@ -291,18 +360,17 @@ mod tests {
         ring.set_paused(false);
         ring.push(&stereo(2, 0.0));
         let mut out = vec![0.0; 4];
-        let mut epoch = 0;
-        assert_eq!(ring.fill(&mut out, &mut epoch), 2);
+        assert_eq!(ring.fill(&mut out), 2);
         ring.set_eof(true);
         assert!(!ring.take_ended());
-        assert_eq!(ring.fill(&mut out, &mut epoch), 0);
+        assert_eq!(ring.fill(&mut out), 0);
         assert!(ring.take_ended());
         assert!(!ring.take_ended());
 
         // Pausado no fim da faixa: não pode "terminar" sozinho.
         ring.set_paused(true);
         ring.set_eof(true);
-        assert_eq!(ring.fill(&mut out, &mut epoch), 0);
+        assert_eq!(ring.fill(&mut out), 0);
         assert!(!ring.take_ended());
     }
 
@@ -311,11 +379,10 @@ mod tests {
         let ring = SampleRing::new(48_000, 64);
         ring.set_paused(false);
         let mut out = vec![0.0; 4];
-        let mut epoch = ring.epoch();
         // Fim detectado pelo callback, e o Play da próxima faixa chega antes
         // de o motor drenar o aviso (troca de faixa rápida).
         ring.set_eof(true);
-        assert_eq!(ring.fill(&mut out, &mut epoch), 0);
+        assert_eq!(ring.fill(&mut out), 0);
         ring.flush(0);
         assert!(!ring.take_ended(), "fim da faixa antiga não pode pular a nova");
     }

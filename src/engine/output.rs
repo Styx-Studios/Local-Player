@@ -62,7 +62,6 @@ where
     let channels = config.channels as usize;
     let channels = channels.max(1);
     let mut scratch = vec![0.0f32; SCRATCH_FRAMES * 2];
-    let mut epoch = ring.epoch();
     let mut events = Some(events);
     device
         .build_output_stream(
@@ -75,7 +74,7 @@ where
                 }
                 // Sem lock, sem panic: o ring só mexe em átomos e índices
                 // mascarados; qualquer estado estranho vira silêncio.
-                let n = ring.fill(&mut scratch[..need], &mut epoch);
+                let n = ring.fill(&mut scratch[..need]);
                 let (gain, muted) = ring.gain();
                 let gain = if muted { 0.0 } else { gain };
                 for f in 0..frames {
