@@ -828,6 +828,17 @@ impl MediaSource for MpegSource {
         Ok(self.gop.frame_late(&MpegVideo { src: self, v }, f, late)?)
     }
 
+    // // fork local-player-rs: see the trait.
+    fn keyframe_between(&self, after: Tick, until: Tick) -> Option<Tick> {
+        let v = self.video.as_ref()?;
+        let rate = self.info.frame_rate();
+        let last = i64::try_from(v.order.len()).ok()?.checked_sub(1)?;
+        let samples = MpegVideo { src: self, v };
+        let key = samples.sync_before(samples.sample_at(rate.frame_at(until).min(last))?);
+        let at = rate.tick_of(*v.pts.get(key)?);
+        (v.keys.get(key) == Some(&true) && at > after && at <= until).then_some(at)
+    }
+
     fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer, MediaError> {
         self.audio_stream(0, start, frames, sample_rate)
     }
@@ -1037,6 +1048,27 @@ mod tests {
         assert_eq!(a0.channels.len(), 2);
         assert_eq!(a1.channels.len(), 2);
         assert!(source.audio_stream(2, 0, 64, 48_000).is_err());
+    }
+
+    /// fork local-player-rs: the last keyframe of a stretch, in the order the pictures are shown.
+    #[test]
+    fn the_index_tells_the_keyframes() {
+        let mut mux = TsMux { out: Vec::new(), cc: Default::default() };
+        mux.psi(&[(0x03, 0x1100)]);
+        mux.pes(0x1100, &pes(0xC0, Some(90_000), &mp2_frame(0)));
+        let mut source = MpegSource::open("keys.ts", mux.out.into()).unwrap();
+        assert_eq!(source.keyframe_between(Tick::ZERO, Tick(i64::MAX)), None, "no picture");
+        // decode order I0 P3 B1 B2 | I6 B4 B5 P7: the second I is shown after two that are stored after it
+        let (pts, order) = (vec![0, 3, 1, 2, 6, 4, 5, 7], vec![0, 2, 3, 1, 5, 6, 4, 7]);
+        let keys = [0, 4].iter().fold(vec![false; 8], |mut keys, &k| {
+            keys[k] = true;
+            keys
+        });
+        source.video = Some(VideoTrack { kind: VKind::Mpeg2, stream: 0, units: (0..8).collect(), keys, pts, order, header: Vec::new() });
+        let rate = source.info().frame_rate();
+        for (after, until, key) in [(0, 7, Some(6)), (0, 6, Some(6)), (0, 5, None), (6, 7, None), (-1, 5, Some(0)), (0, 900, Some(6))] {
+            assert_eq!(source.keyframe_between(rate.tick_of(after), rate.tick_of(until)), key.map(|k| rate.tick_of(k)), "{after}..{until}");
+        }
     }
 
     #[test]

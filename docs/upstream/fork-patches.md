@@ -259,6 +259,17 @@ para a forma com tamanho na frente. Daí em diante é o caminho de sempre: softw
 **Por quê.** O `MediaRecorder` do Chrome grava MKV com H.264 assim, e o arquivo dava "no decoder for H.264 video". Uma
 faixa com as amostras já com tamanho e sem registro continua recusada: não há de onde tirar os parâmetros. Sem PR.
 
+## Divergência 9 - a fonte diz onde está o quadro-chave (`crates/media/src/lib.rs`, `crates/codecs/src/{mp4,mkv,mpeg}.rs`)
+
+**O que muda.** `MediaSource::keyframe_between(after, until)` (NOVO, com padrão `None`) devolve o tempo do último
+quadro-chave mostrado depois de `after` e até `until`, pelo índice que a fonte já tem: não lê amostra nenhuma. Quem
+responde é o MP4, o Matroska e o MPEG; `None` é tanto "não há" quanto "não sei". Um MP4 sem `stss`, ou qualquer faixa com
+todas as amostras marcadas, não sabe. Teste nos três: `the_index_tells_the_keyframes`.
+
+**Por quê.** Para alcançar o som num filme sem quadros que se possam pular, o player tem de ir a um quadro-chave. Pedir o
+quadro de agora sem saber se há um no caminho decodifica tudo até lá, com a imagem parada. AVI, MXF e os demais ficam
+sem resposta, e neles o player não salta. Sem PR.
+
 ## Fora do fork (nem divergência, nem patch)
 
 - **Prioridade da thread de decode.** O app baixa a prioridade da própria thread `video-decode`

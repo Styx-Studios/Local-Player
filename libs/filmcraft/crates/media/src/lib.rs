@@ -238,6 +238,12 @@ pub trait MediaSource: Send + Sync {
     fn audio_stream(&self, stream: usize, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer> {
         if stream == 0 { self.audio(start, frames, sample_rate) } else { Err(MediaError::NoStream("audio")) }
     }
+    /// // fork local-player-rs: the time of the last keyframe shown after `after` and no later than
+    /// `until`, by the index the source already has: no sample is read. `None` when there is none, and
+    /// when the source does not know.
+    fn keyframe_between(&self, _after: Tick, _until: Tick) -> Option<Tick> {
+        None
+    }
 }
 
 pub type SharedSource = Arc<dyn MediaSource>;

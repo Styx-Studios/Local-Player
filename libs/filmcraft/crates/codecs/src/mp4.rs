@@ -488,6 +488,20 @@ impl MediaSource for Mp4Source {
         Ok(f)
     }
 
+    // // fork local-player-rs: see the trait.
+    fn keyframe_between(&self, after: Tick, until: Tick) -> Option<Tick> {
+        let track = self.file.tracks.get(self.vtrack?)?;
+        // A file with no `stss` marks every sample, whatever they are.
+        if track.sync_samples().len() == track.samples.len() {
+            return None;
+        }
+        let scale = i64::from(track.timescale);
+        let shown = track.sample_at_presentation_time(until.to_rational_round(1, scale))?;
+        let key = track.samples.get(track.sync_sample_before(shown))?;
+        let at = Tick::from_rational(key.pts.saturating_add(track.edit_offset), 1, scale);
+        (key.is_sync && at > after && at <= until).then_some(at)
+    }
+
     fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer, MediaError> {
         self.audio_stream(0, start, frames, sample_rate)
     }
@@ -948,6 +962,32 @@ mod tests {
             mux.write_sample(t, WriteSample { data: &data, duration: 1, composition_offset: 0, is_sync: true }).expect("sample");
         }
         mux.finish().expect("finish").into_inner().into()
+    }
+
+    /// fork local-player-rs: the last keyframe of a stretch, by the times the pictures are shown at.
+    #[test]
+    fn the_index_tells_the_keyframes() {
+        let film = |every: usize| {
+            let fr = filmcraft_prores::Frame::new(64, 32, filmcraft_prores::ChromaFormat::Yuv422, 10, false);
+            let data = filmcraft_prores::Encoder::new(filmcraft_prores::Profile::Hq, 64, 32).encode(&fr).expect("encode");
+            let mut mux = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mov)).expect("writer");
+            let mut cfg = TrackConfig::new(SampleEntry::prores(FourCc(*b"apch"), 64, 32), 25);
+            // The first picture is not shown: everything is one earlier.
+            cfg.edits = vec![filmcraft_isobmff::Edit { segment_duration: 400, media_time: 1, media_rate: 0x10000 }];
+            let t = mux.add_track(cfg).expect("track");
+            for k in 0..11 {
+                mux.write_sample(t, WriteSample { data: &data, duration: 1, composition_offset: 0, is_sync: k % every == 0 }).expect("sample");
+            }
+            Mp4Source::open("keys.mov", mux.finish().expect("finish").into_inner().into()).expect("open")
+        };
+        let at = |k: i64| Tick::from_rational(k, 1, 25);
+        // Keyframes 0, 4 and 8 of the file, shown at -1, 3 and 7.
+        let source = film(4);
+        for (after, until, key) in [(0, 9, Some(7)), (0, 7, Some(7)), (0, 6, Some(3)), (3, 6, None), (7, 9, None), (0, 2, None), (0, 90, Some(7))] {
+            assert_eq!(source.keyframe_between(at(after), at(until)), key.map(at), "{after}..{until}");
+        }
+        // With all of them marked nothing is told, as when the file has no `stss`.
+        assert_eq!(film(1).keyframe_between(at(0), at(9)), None);
     }
 
     /// A clip lasts as long as its edit list presents it, not as long as its media (`mdhd`) runs.

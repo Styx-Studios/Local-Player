@@ -648,6 +648,18 @@ impl MediaSource for MkvSource {
         Ok(self.video.frame_late(&MkvVideo { src: self, track: ti }, target, late)?)
     }
 
+    // // fork local-player-rs: see the trait.
+    fn keyframe_between(&self, after: Tick, until: Tick) -> Option<Tick> {
+        let track = self.file.tracks.get(self.vtrack?)?;
+        // Some muxers mark every block.
+        if track.keyframes().len() == track.samples.len() {
+            return None;
+        }
+        let key = track.keyframe_before_pts(from_tick(track, until))?;
+        let at = to_tick(track, track.samples.get(key)?.pts);
+        (at > after && at <= until).then_some(at)
+    }
+
     fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer, MediaError> {
         self.audio_stream(0, start, frames, sample_rate)
     }
@@ -764,6 +776,27 @@ mod origin_tests {
         let mut out = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95).encode_image(&img).unwrap();
         out
+    }
+
+    /// fork local-player-rs: the last keyframe of a stretch.
+    #[test]
+    fn the_index_tells_the_keyframes() {
+        let film = |every: u8| {
+            let mut v = TrackSpec::new(TrackKind::Video, "V_MJPEG");
+            v.video_size = Some((16, 16));
+            v.default_duration_ns = Some(40_000_000);
+            let mut w = MkvWriter::new(std::io::Cursor::new(Vec::new()), vec![v], MuxOptions::default()).unwrap();
+            for k in 0..10u8 {
+                w.write_frame(0, i64::from(k) * 40_000_000, k % every == 0, &picture(k), None).unwrap();
+            }
+            super::MkvSource::open("keys.mkv", w.finish().unwrap().into_inner().into()).unwrap()
+        };
+        let at = |k: i64| Tick::from_rational(k, 1, 25);
+        let source = film(4);
+        for (after, until, key) in [(0, 9, Some(8)), (0, 8, Some(8)), (0, 7, Some(4)), (4, 7, None), (8, 9, None), (0, 3, None), (0, 90, Some(8))] {
+            assert_eq!(source.keyframe_between(at(after), at(until)), key.map(at), "{after}..{until}");
+        }
+        assert_eq!(film(1).keyframe_between(at(0), at(9)), None, "all of them marked");
     }
 
     /// #715: a remux that keeps its source's timestamps (first picture at 1.48 s, sound 0.2 s after
