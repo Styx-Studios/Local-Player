@@ -178,7 +178,7 @@ impl PlayerApp {
             Command::new("video.stats", tr("Statistics overlay"), video).shortcut("D").enabled(has_video),
             Command::new("subtitles.toggle", tr("Show/hide subtitles"), subtitles).shortcut("S").enabled(has_subtitles),
             Command::new("subtitles.load", tr("Load subtitle file…"), subtitles).enabled(has_video),
-            Command::new("subtitles.track", tr("Next subtitle track"), subtitles).shortcut("C").enabled(self.embedded.len() >= 2),
+            Command::new("subtitles.track", tr("Next subtitle track"), subtitles).shortcut("C").enabled(self.next_embedded().is_some()),
             Command::new("subtitles.earlier", tr("Subtitle delay -0.5 s"), subtitles).shortcut("Z").enabled(has_subtitles),
             Command::new("subtitles.later", tr("Subtitle delay +0.5 s"), subtitles).shortcut("X").enabled(has_subtitles),
             Command::new("settings.open", tr("Settings"), settings),

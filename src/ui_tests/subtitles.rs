@@ -52,6 +52,33 @@ fn the_file_next_to_the_film_is_read_and_one_that_was_chosen_replaces_it() {
     assert_eq!(shown(&app), Some(chosen.display().to_string().as_str()), "the one that worked stays");
 }
 
+/// From a file of the person's, the C key goes to the tracks of the film, from the first on, even if there is only one.
+#[test]
+fn the_c_key_goes_from_a_file_to_the_tracks_of_the_film() {
+    let folder = scratch("subtitles-key");
+    let file = folder.join("chosen.srt");
+    std::fs::write(&file, LINE).expect("a subtitle file");
+    let subs = Arc::new(crate::subtitle::Subtitles::load(&file).expect("a subtitle"));
+    let track = |language: &str| crate::subtitle::Embedded { subs: subs.clone(), language: language.into(), codec: "subrip".into() };
+    let language = |app: &PlayerApp| match &app.subtitle_source {
+        crate::SubtitleSource::Embedded { language, .. } => language.clone(),
+        crate::SubtitleSource::External => "a file".into(),
+        crate::SubtitleSource::None => "none".into(),
+    };
+    for (tracks, seen) in [(vec!["por", "eng"], ["por", "eng", "por"]), (vec!["por"], ["por", "por", "por"]), (vec![], ["a file"; 3])] {
+        let mut app = film(&folder);
+        wait(&mut app);
+        app.on_embedded_ready(tracks.into_iter().map(track).collect());
+        app.load_subtitle_file(&file);
+        wait(&mut app);
+        assert_eq!(language(&app), "a file");
+        for expected in seen {
+            app.cycle_subtitle_track();
+            assert_eq!(language(&app), expected);
+        }
+    }
+}
+
 /// The next film is chosen while the subtitles of this one are being read.
 #[test]
 fn late_subtitles_are_of_no_other_film() {

@@ -1417,13 +1417,21 @@ impl PlayerApp {
         self.mention(format!("{}: {} · {} · {}", tr("Subtitles (S)"), tr("embedded"), language, codec));
     }
 
-    /// Tecla C: próxima faixa embutida (só quando há mais de uma). Liga a
-    /// legenda de volta se o usuário tinha desligado com S.
-    fn cycle_subtitle_track(&mut self) {
-        if self.embedded.len() < 2 {
-            return;
+    /// The embedded track that the C key goes to: the one after the track showing or, when what shows is a file, the first.
+    fn next_embedded(&self) -> Option<usize> {
+        let count = self.embedded.len();
+        if matches!(self.subtitle_source, SubtitleSource::Embedded { .. }) {
+            (count > 1).then(|| (self.embedded_idx + 1) % count)
+        } else {
+            (count > 0).then_some(0)
         }
-        self.embedded_idx = (self.embedded_idx + 1) % self.embedded.len();
+    }
+
+    /// Tecla C: próxima faixa embutida. Liga a legenda de volta se o usuário
+    /// tinha desligado com S.
+    fn cycle_subtitle_track(&mut self) {
+        let Some(next) = self.next_embedded() else { return };
+        self.embedded_idx = next;
         let (ix, count, language, codec) = (
             self.embedded_idx,
             self.embedded.len(),
@@ -1731,16 +1739,12 @@ impl PlayerApp {
                     let cc_on = self.subtitles_on && self.subtitles.is_some();
                     let cc_hover = match (self.subtitles.as_ref(), &self.subtitle_source) {
                         (Some(_), SubtitleSource::Embedded { language, codec }) => {
-                            let mut hover = format!("{}\n{} · {language} · {codec}", tr("Subtitles (S)"), tr("embedded"));
-                            if self.embedded.len() > 1 {
-                                hover.push('\n');
-                                hover.push_str(tr("Subtitle track (C)"));
-                            }
-                            hover
+                            format!("{}\n{} · {language} · {codec}", tr("Subtitles (S)"), tr("embedded"))
                         }
                         (Some(subs), _) => format!("{}\n{}", tr("Subtitles (S)"), subs.path),
                         (None, _) => tr("Subtitles (S)").to_owned(),
                     };
+                    let cc_hover = if self.next_embedded().is_some() { format!("{cc_hover}\n{}", tr("Subtitle track (C)")) } else { cc_hover };
                     if icons::icon_button(ui, icons::Icon::Subtitles, tr("Subtitles (S)"), cc_on, self.subtitles.is_some())
                         .on_hover_text(cc_hover)
                         .clicked()

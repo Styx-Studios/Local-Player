@@ -72,7 +72,8 @@ before `.ass`/`.ssa`. A file next to the video wins over the tracks inside it.
 the choice is not remembered for the next time.
 
 **Subtitles inside the file.** Text tracks of MKV (SRT, WebVTT, ASS/SSA) and MP4 (`tx3g`/`mov_text`) are read
-when there is no file next to the video. The track in the app's language plays first; `C` goes to the next one.
+when there is no file next to the video. The track in the app's language plays first; `C` goes to the next one,
+and from a file chosen by hand to the first.
 `S` turns subtitles off and on, `Z`/`X` move them 0.5 s earlier or later.
 
 **What of ASS is honoured.** The text, line breaks (`\N`), the script's styles (font size, bold, italic,

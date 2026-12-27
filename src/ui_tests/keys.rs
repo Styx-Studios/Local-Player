@@ -74,6 +74,7 @@ fn everything(name: &str) -> PlayerApp {
     let subs = Arc::new(Subtitles::load(&file).expect("a subtitle"));
     let track = |language: &str| Embedded { subs: subs.clone(), language: language.into(), codec: "subrip".into() };
     app.embedded = vec![track("eng"), track("por")];
+    app.subtitle_source = crate::SubtitleSource::Embedded { language: "eng".into(), codec: "subrip".into() };
     app.subtitles = Some(subs.clone());
     (app.duration, app.position, app.opened, app.transport) = (3600.0, 100.0, true, Transport::Playing);
     app
