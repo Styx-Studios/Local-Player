@@ -93,6 +93,9 @@ changing anything:** the rules below are the summary, not the whole.
   the saves, the control channel) is in `PlayerApp::step`, and what draws or reads the person's input is in `frame`. No
   picture is decoded meanwhile (`VideoPipeline::watch`). winit does not say on Windows that a window is covered by
   another: only a minimized one counts
+- Which decoder opens a file is told by its content (`engine/formats.rs`), and the extension only decides what the content
+  doesn't; when the first one can't open it, the other is tried. `MEDIA_EXTS` (`src/main.rs`) has only the formats that a
+  real file was seen playing in: the same list goes to the `.desktop` file, the MSI and the README
 - A burst (the arrow held, N pressed ten times): the engine's thread takes every command that is waiting and keeps the
   last of each kind, nothing before the last file (`gather`). What is being done for the file before is given up: each
   read of a file goes through `MediaFile` (`engine/file.rs`), which fails once another `play` or `stop` came, and a

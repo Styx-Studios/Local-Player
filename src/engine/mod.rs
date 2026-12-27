@@ -36,6 +36,7 @@ mod decoder;
 mod diag;
 mod error;
 mod file;
+mod formats;
 // The real sound output is not in the test program.
 #[cfg_attr(test, path = "output_double.rs")]
 mod output;
@@ -52,7 +53,6 @@ pub use transport::Transport;
 pub use video::{VideoInfo, VideoMsg, VideoPipeline};
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
@@ -864,8 +864,22 @@ fn open_track_media(
     clock: &Arc<Clock>,
 ) -> Result<OpenedTrack, EngineError> {
     let file = video::open_file(path, wanted)?;
-    if video::is_video_container(path) {
-        let source = video::open_media(path, &file)?;
+    formats::open(path, &file, |reader| open_with(reader, path, &file, start_at, rate, audio_language, metrics, clock))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_with(
+    reader: formats::Reader,
+    path: &str,
+    file: &MediaFile,
+    start_at: f64,
+    rate: u32,
+    audio_language: &str,
+    metrics: &Arc<Metrics>,
+    clock: &Arc<Clock>,
+) -> Result<OpenedTrack, EngineError> {
+    if reader == formats::Reader::Container {
+        let source = video::open_media(path, file)?;
         let info = source.info();
         let duration = info.duration.seconds();
         let has_audio = info.has_audio();
@@ -881,16 +895,18 @@ fn open_track_media(
         };
         let audio_tracks = audio_tracks::from_media(info);
         let audio_active = audio_tracks::choose(&audio_tracks, audio_language);
+        if !has_audio && info.video.is_none() {
+            return Err(EngineError::Open(format!("{path}: no track this player can play")));
+        }
         let audio = if has_audio { Some(video::MediaAudio::open(source.clone(), audio_active, rate, duration)?) } else { None };
         Ok(OpenedTrack { audio, video, duration: (duration > 0.0).then_some(duration), media: Some(source), audio_tracks, audio_active })
     } else {
-        let source = decoder::open(path, &file).map_err(EngineError::Open)?;
+        let source = decoder::open(path, file).map_err(EngineError::Open)?;
         let duration = source.duration();
-        let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("audio").to_ascii_lowercase();
         metrics.set_track(TrackInfo {
-            container: ext.clone(),
+            container: formats::extension(path),
             video_codec: None,
-            audio_codec: Some(ext),
+            audio_codec: Some(source.codec().to_owned()),
             pixel_format: None,
             width: 0,
             height: 0,

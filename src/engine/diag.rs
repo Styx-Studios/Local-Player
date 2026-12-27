@@ -9,15 +9,19 @@
 //! Nenhum dos dois é caminho de produto: são ferramentas de diagnóstico
 //! permanentes (o João roda `--bench` no MKV que travou e manda a saída).
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Instant;
 
 use filmcraft_codecs::hw::HwStats;
-use filmcraft_media::FrameRequest;
+use filmcraft_frame::PixelData;
+use filmcraft_media::{FrameRequest, SharedSource};
 use filmcraft_time::Tick;
 
+use super::decoder;
 use super::error::EngineError;
-use super::file::Wanted;
+use super::file::{MediaFile, Wanted};
+use super::formats::{self, Reader};
 use super::video::{self, VideoInfo};
 use crate::metrics;
 
@@ -71,13 +75,58 @@ pub struct ProbeReport {
     pub hwdec: String,
 }
 
-/// Lê os metadados de `path` pelo hub do FilmCraft (sem decodificar frames).
+/// Lê os metadados de `path`, pelo mesmo leitor que o player usaria. Decodifica no máximo o primeiro quadro, ou o
+/// primeiro pedaço do som.
 pub fn probe(path: &str) -> Result<ProbeReport, EngineError> {
-    if !video::is_video_container(path) {
-        return Err(EngineError::Open(format!("{path}: extensao nao suportada pelo probe (esperado: mp4, m4v, mov, mkv, webm, avi, m2ts, mts, ts)")));
-    }
     let file = video::open_file(path, Wanted::default())?;
-    let source = video::open_media(path, &file)?;
+    formats::open(path, &file, |reader| match reader {
+        Reader::Container => probe_container(path, &file),
+        Reader::Sound => probe_sound(path, &file),
+    })
+}
+
+/// A file of sound alone: what the first piece of it says, as no container says more.
+fn probe_sound(path: &str, file: &MediaFile) -> Result<ProbeReport, EngineError> {
+    let mut source = decoder::open(path, file).map_err(EngineError::Open)?;
+    let first = source.next_chunk().map_err(EngineError::Open)?.ok_or_else(|| EngineError::Open(format!("{path}: no sound")))?;
+    let duration = source.duration().unwrap_or(0.0);
+    let channels = first.layout.count() as u32;
+    let track = super::AudioTrackInfo {
+        language: String::new(),
+        title: String::new(),
+        codec: source.codec().to_owned(),
+        channels,
+        default: false,
+        forced: false,
+    };
+    Ok(ProbeReport {
+        path: path.to_string(),
+        container: formats::extension(path),
+        duration,
+        file_size: Some(file.len()),
+        bitrate: metrics::estimate_bitrate(Some(file.len()), duration),
+        video: None,
+        audio: vec![ProbeAudio { codec: track.codec.clone(), sample_rate: first.rate, channels, bits_per_sample: None, track }],
+        subtitles: Vec::new(),
+        hwdec: "n/a (sem vídeo)".into(),
+    })
+}
+
+/// The label of the first picture, for a container that doesn't say how many bits its video has (Matroska, AVI, MPEG).
+fn decoded_format(source: &SharedSource) -> String {
+    match catch_unwind(AssertUnwindSafe(|| source.video_frame(FrameRequest::full(Tick::ZERO)))) {
+        Ok(Ok(frame)) => match &frame.data {
+            PixelData::Yuv8 { chroma, .. } => format!("YUV {} 8-bit", chroma.label()),
+            PixelData::Yuv16 { chroma, bits, .. } => format!("YUV {} {bits}-bit", chroma.label()),
+            PixelData::Rgba8(_) | PixelData::RgbaF32(_) => "RGBA".into(),
+        },
+        // `--bench` tells why.
+        Ok(Err(_)) | Err(_) => String::new(),
+    }
+}
+
+fn probe_container(path: &str, file: &MediaFile) -> Result<ProbeReport, EngineError> {
+    let source = video::open_media(path, file)?;
     let info = source.info();
     let duration = info.duration.seconds();
     let bitrate = info.video.as_ref().and_then(|v| v.bitrate).or_else(|| metrics::estimate_bitrate(info.file_size, duration));
@@ -86,7 +135,7 @@ pub fn probe(path: &str) -> Result<ProbeReport, EngineError> {
         width: v.width,
         height: v.height,
         fps: v.frame_rate.sane().as_f64(),
-        pixel_format: v.pixel_format.clone(),
+        pixel_format: if v.pixel_format.is_empty() { decoded_format(&source) } else { v.pixel_format.clone() },
         bitrate: v.bitrate,
         has_alpha: v.has_alpha,
     });
@@ -102,12 +151,12 @@ pub fn probe(path: &str) -> Result<ProbeReport, EngineError> {
             track,
         })
         .collect();
-    let hwdec = match info.video.as_ref() {
+    let hwdec = match video.as_ref() {
         Some(v) => crate::system::hardware_decoding(&v.codec, v.width, v.height, &v.pixel_format),
         None => "n/a (sem vídeo)".into(),
     };
     // Legendas embutidas: um chip próprio (o hub não as põe no MediaInfo).
-    let subtitles = match video::subtitle_tracks(&file) {
+    let subtitles = match video::subtitle_tracks(file) {
         Ok(tracks) => tracks
             .into_iter()
             .map(|t| ProbeSubtitle { language: t.language, codec: t.codec.name().to_owned(), name: t.name, supported: t.codec.is_supported() })
@@ -342,10 +391,35 @@ mod tests {
     }
 
     #[test]
-    fn probe_recusa_extensao_desconhecida_com_erro_claro() {
-        let err = probe("nao-existe.txt").expect_err("precisa falhar");
-        let text = err.to_string();
-        assert!(text.contains("extensao nao suportada"), "{text}");
+    fn probe_refuses_what_is_not_media() {
+        let folder = crate::scratch::folder("probe");
+        let notes = folder.join("notes.txt").display().to_string();
+        assert!(probe(&notes).expect_err("no file").to_string().contains("notes.txt"));
+        std::fs::write(&notes, "not a film").unwrap();
+        assert!(matches!(probe(&notes), Err(EngineError::Open(_))));
+    }
+
+    #[test]
+    fn probe_reads_a_file_of_sound_alone() {
+        let path = crate::scratch::folder("probe-sound").join("four.wav");
+        std::fs::write(&path, decoder::tests::wav_pcm16()).unwrap();
+        let report = probe(&path.display().to_string()).expect("a WAV");
+        assert!(report.video.is_none());
+        let [audio] = &report.audio[..] else { panic!("one track: {:?}", report.audio) };
+        assert_eq!((audio.codec.as_str(), audio.sample_rate, audio.channels), ("pcm_s16le", 8_000, 1));
+        assert_eq!(report.container, "wav");
+    }
+
+    /// The first picture of 10 bits is what says so when the container doesn't.
+    #[test]
+    fn the_bits_come_from_the_picture() {
+        let path = crate::scratch::folder("probe-bits").join("ten.y4m");
+        let mut film = b"YUV4MPEG2 W4 H4 F25:1 Ip A1:1 C420p10\nFRAME\n".to_vec();
+        film.extend_from_slice(&[0; (16 + 4 + 4) * 2]);
+        std::fs::write(&path, film).unwrap();
+        let path = path.display().to_string();
+        let source = video::open_media(&path, &video::open_file(&path, Wanted::default()).unwrap()).expect("a film");
+        assert_eq!(decoded_format(&source), "YUV 4:2:0 10-bit");
     }
 
     #[test]

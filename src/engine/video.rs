@@ -95,16 +95,14 @@ impl VideoInfo {
     }
 }
 
-/// Extensões de container que o pipeline (e o seu áudio) abre pelo FilmCraft.
-pub(super) fn is_video_container(path: &str) -> bool {
-    let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "m2ts" | "mts" | "ts")
-}
+/// A file that no container reader takes is read whole for the formats that only open like that, up to this size: a
+/// large file that is not media would fill the memory just to be refused.
+const WHOLE_FILE: u64 = 64 * 1024 * 1024;
 
 /// Abre um container pelo hub, lendo o arquivo sob demanda (índice agora,
 /// samples quando pedidos — não carrega o arquivo inteiro na memória).
 pub(super) fn open_media(path: &str, file: &MediaFile) -> Result<SharedSource, EngineError> {
-    filmcraft_media::reader::open_reader(path, file.reader(), &filmcraft_codecs::reader_openers(), &filmcraft_codecs::openers())
+    filmcraft_media::reader::open_reader_within(path, file.reader(), &filmcraft_codecs::reader_openers(), &filmcraft_codecs::openers(), WHOLE_FILE)
         .map_err(|e| EngineError::Open(e.to_string()))
 }
 
@@ -611,16 +609,6 @@ mod tests {
     use filmcraft_media::MediaSource;
 
     use super::*;
-
-    #[test]
-    fn classifica_containers() {
-        for p in ["a.mp4", "A.MOV", "b.mkv", "c.webm", "d.m4v", "e.avi"] {
-            assert!(is_video_container(p), "{p}");
-        }
-        for p in ["a.mp3", "a.flac", "a.opus", "a.m4a", "a.wav", "sem-extensao"] {
-            assert!(!is_video_container(p), "{p}");
-        }
-    }
 
     /// Ler uma amostra little-endian do plano convertido e normalizar como a
     /// textura `R16Unorm` faz (0..1).

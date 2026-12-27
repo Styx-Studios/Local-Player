@@ -1,12 +1,12 @@
 //! Decodificação de arquivos de áudio.
 //!
-//! Dois backends, escolhidos por extensão (e um sniff de `OpusHead` em Ogg):
+//! Dois backends, escolhidos pelo conteúdo:
 //!
 //! - **symphonia** (`mp3`, `mp2`, `flac`, `wav`, `aiff`, `m4a`/mp4 AAC/ALAC,
 //!   `ogg`/`oga` Vorbis): probe com `Hint` pela extensão, faixa default,
 //!   decode loop por pacote. Pacote corrompido é pulado; stream corrompido
 //!   demais vira erro (a UI mostra e segue pra próxima).
-//! - **filmcraft** (`opus`, e `ogg` com `OpusHead`): o symphonia 0.5 não tem
+//! - **filmcraft** (Ogg com `OpusHead`): o symphonia 0.5 não tem
 //!   decodificador Opus; o `OggSource` do snapshot vendored tem (clean-room,
 //!   RFC 6716/7845) e entrega PCM planar por acesso aleatório — seek de graça.
 //!
@@ -15,12 +15,11 @@
 //! stereo é o motor.
 
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
 
-use filmcraft_codecs::OggSource;
+use filmcraft_codecs::{OggSource, mp4};
 use filmcraft_media::MediaSource;
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{Decoder, DecoderOptions};
+use symphonia::core::codecs::{CODEC_TYPE_AAC, CODEC_TYPE_MP1, CODEC_TYPE_MP2, CODEC_TYPE_MP3, CodecParameters, Decoder, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
@@ -30,6 +29,7 @@ use symphonia::core::units::Time;
 
 use super::channels::Layout;
 use super::file::MediaFile;
+use super::formats::extension;
 
 /// Um pedaço de PCM decodificado (entrelaçado, na taxa da fonte).
 pub(super) struct Chunk {
@@ -58,19 +58,21 @@ pub(super) trait AudioSource {
     /// Duração declarada pelo container, se houver.
     fn duration(&self) -> Option<f64>;
     fn sample_rate(&self) -> u32;
+    /// What it decodes, by name.
+    fn codec(&self) -> &str {
+        ""
+    }
+    /// The length the file declares, when it is exact: a sound that ends well before it is a file cut short.
+    fn declared(&self) -> Option<f64> {
+        None
+    }
 }
 
 /// Abre `path` no backend adequado.
 pub(super) fn open(path: &str, file: &MediaFile) -> Result<Box<dyn AudioSource>, String> {
-    let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let ogg_opus = matches!(ext.as_str(), "ogg" | "oga") && sniff_opus(file)?;
-    if ext == "opus" || ogg_opus { Ok(Box::new(OggOpusSource::open(path, file)?)) } else { Ok(Box::new(SymphoniaSource::open(file, &ext)?)) }
-}
-
-/// `true` se o começo do arquivo Ogg declara uma stream Opus.
-fn sniff_opus(file: &MediaFile) -> Result<bool, String> {
     let head = file.head(4096).map_err(|e| e.to_string())?;
-    Ok(head.windows(8).any(|w| w == b"OpusHead"))
+    let opus = head.starts_with(b"OggS") && head.windows(8).any(|w| w == b"OpusHead");
+    if opus { Ok(Box::new(OggOpusSource::open(path, file)?)) } else { Ok(Box::new(SymphoniaSource::open(file, &extension(path))?)) }
 }
 
 // ── symphonia ────────────────────────────────────────────────────────────
@@ -80,7 +82,10 @@ struct SymphoniaSource {
     decoder: Box<dyn Decoder>,
     track_id: u32,
     rate: u32,
+    codec: &'static str,
     duration: Option<f64>,
+    /// `duration` is what the file declares, and exact.
+    exact: bool,
     /// Timestamp do último pacote decodificado (o ponto para onde voltar se um
     /// seek falhar).
     last_pos: f64,
@@ -96,7 +101,10 @@ impl SymphoniaSource {
         // próprio demuxer. Um Xing/Info com contagem ZERADA (o que um ffmpeg
         // escrevendo em pipe/corte deixa) faz o symphonia calcular
         // `0 - delay - padding` e estourar: nesse caso o gapless fica de fora.
-        let gapless = ext == "mp3" && mp3_gapless_ok(file);
+        let head = file.head(12).map_err(|e| e.to_string())?;
+        let mpeg = ext == "mp3" || head.starts_with(b"ID3") || MpegFrame::parse(&head).is_some();
+        let tagged = if mpeg { mp3_frames_declared(file) } else { None };
+        let gapless = mpeg && tagged != Some(0);
         let opts = FormatOptions { enable_gapless: gapless, ..FormatOptions::default() };
         let probed = symphonia::default::get_probe().format(&hint, stream, &opts, &MetadataOptions::default()).map_err(|e| e.to_string())?;
         let format = probed.format;
@@ -113,8 +121,14 @@ impl SymphoniaSource {
         let track_id = track.id;
         let params = track.codec_params.clone();
         let rate = params.sample_rate.ok_or_else(|| "unknown sample rate".to_string())?;
-        let mpeg = is_mpeg_audio_ext(ext);
+        let mpeg = matches!(params.codec, CODEC_TYPE_MP1 | CODEC_TYPE_MP2 | CODEC_TYPE_MP3);
         let declared = params.n_frames.map(|n| n as f64 / f64::from(rate));
+        // A WAV written to a pipe: whoever wrote it never knew the size, and left the largest there is.
+        let endless = (head.starts_with(b"RIFF")).then(|| endless_wav(&params, file.len())).flatten();
+        let declared = endless.or(declared);
+        // Without the count of a Xing/Info header the demuxer estimates the length of an MP3 from its first frames, and
+        // that of a bare AAC stream always.
+        let exact = if mpeg { tagged.is_some_and(|frames| frames > 0) } else { params.codec != CODEC_TYPE_AAC || mp4::sniff(&head) };
         let declared_ok = declared.is_some_and(|d| plausible_duration(d, file.len()));
         // Duração não confiável em MPEG de áudio: conta os cabeçalhos de frame
         // (barato e sem decode). É o que salva o MP3 cortado, cujo Xing declara
@@ -123,7 +137,8 @@ impl SymphoniaSource {
         // mantêm a duração do container (não têm o defeito do Xing).
         let duration = if mpeg { if declared_ok { declared } else { scan_mpeg_audio_duration(file) } } else { declared };
         let decoder = symphonia::default::get_codecs().make(&params, &DecoderOptions::default()).map_err(|e| e.to_string())?;
-        Ok(Self { format, decoder, track_id, rate, duration, last_pos: 0.0 })
+        let codec = symphonia::default::get_codecs().get_codec(params.codec).map_or("", |codec| codec.short_name);
+        Ok(Self { format, decoder, track_id, rate, codec, duration, exact, last_pos: 0.0 })
     }
 
     /// Alvo efetivo: finito, ≥ 0 e com folga do fim conhecido (pedir a
@@ -221,6 +236,23 @@ impl AudioSource for SymphoniaSource {
     fn sample_rate(&self) -> u32 {
         self.rate
     }
+
+    fn codec(&self) -> &str {
+        self.codec
+    }
+
+    fn declared(&self) -> Option<f64> {
+        self.duration.filter(|_| self.exact)
+    }
+}
+
+/// The length of a WAV whose header says 4 GB because nobody knew: what the file has. `None` for any other.
+fn endless_wav(params: &CodecParameters, file_len: u64) -> Option<f64> {
+    let bits = params.bits_per_coded_sample.or(params.bits_per_sample)?;
+    let frame = u64::from(bits.div_ceil(8)) * params.channels?.count() as u64;
+    let said = params.n_frames?.checked_mul(frame)?;
+    let rate = params.sample_rate.filter(|rate| *rate > 0)?;
+    (said > file_len && said > u64::from(u32::MAX) - 64 * 1024).then(|| (file_len / frame) as f64 / f64::from(rate))
 }
 
 // ── Ogg Opus (filmcraft) ─────────────────────────────────────────────────
@@ -282,14 +314,13 @@ impl AudioSource for OggOpusSource {
     fn sample_rate(&self) -> u32 {
         self.rate
     }
+
+    fn codec(&self) -> &str {
+        "Opus"
+    }
 }
 
 // ── MP3/MP2/MP1: duração quando o container mente ────────────────────────
-
-/// Extensões que o symphonia abre pelo demuxer MPEG de áudio.
-fn is_mpeg_audio_ext(ext: &str) -> bool {
-    matches!(ext, "mp3" | "mp2" | "mp1")
-}
 
 /// Uma duração declarada só vale se couber nos bytes do arquivo. Um áudio real
 /// nunca fica abaixo de 8 kbps; acima disso a conta `bytes·8/8000` é um teto
@@ -436,31 +467,25 @@ fn find_first_mpeg_frame(file: &MediaFile) -> Option<(u64, MpegFrame)> {
     }
 }
 
-/// `false` quando o Xing/Info declara 0 frames: o gapless do symphonia
+/// Quantos frames o Xing/Info declara, se houver. Com 0, o gapless do symphonia
 /// subtrai delay/padding desse número e estoura (4,18·10^14 s no release,
 /// panic no debug). Sem gapless, `n_frames` fica 0 e a duração do scan vale.
-fn mp3_gapless_ok(file: &MediaFile) -> bool {
-    let Some((offset, frame)) = find_first_mpeg_frame(file) else { return true };
+fn mp3_frames_declared(file: &MediaFile) -> Option<u32> {
+    let (offset, frame) = find_first_mpeg_frame(file)?;
     if frame.layer != 1 {
-        return true;
+        return None;
     }
     let mut file = file.stream();
-    if file.seek(SeekFrom::Start(offset + 4 + frame.side_info_len() as u64)).is_err() {
-        return true;
-    }
+    file.seek(SeekFrom::Start(offset + 4 + frame.side_info_len() as u64)).ok()?;
     let mut tag = [0u8; 8];
-    if file.read_exact(&mut tag).is_err() || (&tag[..4] != b"Xing" && &tag[..4] != b"Info") {
-        return true;
-    }
+    file.read_exact(&mut tag).ok()?;
     let flags = u32::from_be_bytes([tag[4], tag[5], tag[6], tag[7]]);
-    if flags & 0x1 == 0 {
-        return true;
+    if !matches!(&tag[..4], b"Xing" | b"Info") || flags & 0x1 == 0 {
+        return None;
     }
     let mut frames = [0u8; 4];
-    if file.read_exact(&mut frames).is_err() {
-        return true;
-    }
-    u32::from_be_bytes(frames) != 0
+    file.read_exact(&mut frames).ok()?;
+    Some(u32::from_be_bytes(frames))
 }
 
 /// Duração de MPEG de áudio pela contagem de cabeçalhos de frame (sem decode).
@@ -495,6 +520,8 @@ fn scan_mpeg_audio_duration(file: &MediaFile) -> Option<f64> {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::path::Path;
+
     use super::super::file::Wanted;
     use super::*;
 
@@ -595,7 +622,7 @@ pub(super) mod tests {
     fn mp3_com_xing_zerado_nao_vira_duracao_absurda() {
         let path = temp_media("mp3", &mp3_sintetico(40));
         let Some(path_str) = path.to_str() else { return };
-        assert!(!mp3_gapless_ok(&file(path_str)), "Xing com 0 frames não pode ligar o gapless");
+        assert_eq!(mp3_frames_declared(&file(path_str)), Some(0), "Xing com 0 frames não pode ligar o gapless");
         let opened = SymphoniaSource::open(&file(path_str), "mp3");
         let duration = match &opened {
             Ok(src) => src.duration(),
@@ -609,6 +636,44 @@ pub(super) mod tests {
         let expected = 41.0 * 1152.0 / 44_100.0;
         assert!((duration - expected).abs() < 1e-6, "duração {duration} != {expected}");
         assert!(duration < 10.0, "duração absurda sobreviveu: {duration}");
+    }
+
+    /// A WAV of `frames` frames whose header says it has `said` bytes.
+    fn wav_that_says(said: u32, frames: usize) -> Vec<u8> {
+        let mut wav = wav_pcm16();
+        wav.truncate(40);
+        wav[4..8].copy_from_slice(&said.saturating_add(36).to_le_bytes());
+        wav.extend_from_slice(&said.to_le_bytes());
+        wav.resize(44 + frames * 2, 0);
+        wav
+    }
+
+    /// The length says whether the file was cut short; a header that never knew it doesn't.
+    #[test]
+    fn only_a_length_that_is_known_is_declared() {
+        let declared = |ext: &str, bytes: &[u8]| {
+            let path = temp_media(ext, bytes);
+            let source = open(&path.display().to_string(), &file(&path.display().to_string())).expect("it opens");
+            (source.declared(), source.duration())
+        };
+        // 10 s in the header, 1 s in the file.
+        assert_eq!(declared("wav", &wav_that_says(160_000, 8_000)), (Some(10.0), Some(10.0)));
+        let (_, length) = declared("wav", &wav_that_says(u32::MAX, 16_000));
+        assert!(length.is_some_and(|secs| (secs - 2.0).abs() < 0.01), "written to a pipe: {length:?}");
+        let (exact, length) = declared("mp3", &mp3_sintetico(80));
+        assert!(exact.is_none() && length.is_some(), "counted here, not declared: {exact:?} {length:?}");
+    }
+
+    /// An MP3 called `.wav`, and a WAV called `.mp3`.
+    #[test]
+    fn the_name_of_the_file_does_not_matter() {
+        for (ext, bytes, codec) in [("wav", mp3_sintetico(40), "mp3"), ("ogg", mp3_sintetico(40), "mp3"), ("mp3", wav_pcm16(), "pcm_s16le")] {
+            let path = temp_media(ext, &bytes).display().to_string();
+            let mut source = open(&path, &file(&path)).unwrap_or_else(|e| panic!("{codec} as {ext}: {e}"));
+            assert_eq!(source.codec(), codec);
+            assert!(source.duration().is_some_and(|secs| secs < 10.0), "{:?}", source.duration());
+            assert!(matches!(source.next_chunk(), Ok(Some(_))));
+        }
     }
 
     /// Um seek para além do fim (a barra com duração quebrada pedia isso)
