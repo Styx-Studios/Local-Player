@@ -633,6 +633,8 @@ struct EngineState {
     last_hint: Instant,
     /// The ring has all the sound that fits in it, or all that the file still had.
     fed: bool,
+    /// [`feed`] stopped for the time it took, with room for more.
+    hungry: bool,
 }
 
 impl EngineState {
@@ -646,6 +648,9 @@ impl EngineState {
 
     /// How long to wait for a command before looking at the track again (a command is attended to at once).
     fn rest(&self) -> Duration {
+        if self.hungry {
+            return Duration::ZERO;
+        }
         let nothing_to_do = match self.transport {
             Transport::Stopped => true,
             Transport::Paused => self.fed || self.track.as_ref().is_none_or(|track| track.audio.is_none()),
@@ -671,7 +676,9 @@ fn run(rx: Receiver<(Asked, Cmd)>, mut events: Events, clock: Arc<Clock>, metric
         wall: WallClock::default(),
         last_hint: Instant::now(),
         fed: false,
+        hungry: false,
     };
+    let mut came = None;
 
     loop {
         // Relógio publicado para a UI quando não há áudio (vídeo mudo).
@@ -679,12 +686,12 @@ fn run(rx: Receiver<(Asked, Cmd)>, mut events: Events, clock: Arc<Clock>, metric
 
         // Enquanto há faixa aberta, acorda a cada 10 ms para abastecer o ring;
         // parado, ou pausado com o ring cheio, dorme mais (comandos acordam na hora).
-        match waiting(&rx, st.rest()) {
+        match waiting(&rx, came.take(), st.rest()) {
             Ok(queue) => attend(queue, &mut st, &mut events, &clock, &metrics),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        feed(&mut st, &events, &clock);
+        came = feed(&mut st, &events, &clock, || rx.try_recv().ok());
 
         if st.last_hint.elapsed() >= Duration::from_millis(250) {
             st.last_hint = Instant::now();
@@ -696,15 +703,37 @@ fn run(rx: Receiver<(Asked, Cmd)>, mut events: Events, clock: Arc<Clock>, metric
     }
 }
 
-/// The commands there are, waiting up to `rest` for the first: all that came while the engine was busy.
-fn waiting(rx: &Receiver<(Asked, Cmd)>, rest: Duration) -> Result<Vec<(Asked, Cmd)>, RecvTimeoutError> {
-    rx.recv_timeout(rest).map(|first| std::iter::once(first).chain(rx.try_iter()).collect())
+/// The commands there are, `came` first, or waiting up to `rest` for one: all that came while the engine was busy.
+fn waiting(rx: &Receiver<(Asked, Cmd)>, came: Option<(Asked, Cmd)>, rest: Duration) -> Result<Vec<(Asked, Cmd)>, RecvTimeoutError> {
+    came.map_or_else(|| rx.recv_timeout(rest), Ok).map(|first| std::iter::once(first).chain(rx.try_iter()).collect())
 }
 
-/// Decodes one more piece of the sound when there is room for it, and ends the track when all of it was heard.
-fn feed(st: &mut EngineState, events: &Events, clock: &Clock) {
+/// How long the engine decodes sound before it looks at anything else.
+const FEEDS_FOR: Duration = Duration::from_millis(5);
+
+/// Decodes sound until no more fits, or for [`FEEDS_FOR`]: a piece may be shorter than the time the engine sleeps (a WAV at
+/// 192 kHz comes in pieces of 6 ms, and Windows makes 15.6 ms of the 10 asked for). A command stops it, and is returned.
+fn feed(st: &mut EngineState, events: &Events, clock: &Clock, mut command: impl FnMut() -> Option<(Asked, Cmd)>) -> Option<(Asked, Cmd)> {
+    let since = Instant::now();
+    st.hungry = false;
+    while feed_a_piece(st, events, clock) {
+        if let Some(command) = command() {
+            return Some(command);
+        }
+        if since.elapsed() >= FEEDS_FOR {
+            st.hungry = true;
+            break;
+        }
+    }
+    None
+}
+
+/// Decodes one more piece of the sound when there is room for it, and ends the track when all of it was heard. Whether there
+/// is room for another.
+fn feed_a_piece(st: &mut EngineState, events: &Events, clock: &Clock) -> bool {
     let mut fail: Option<EngineError> = None;
     let mut ended = false;
+    let mut more = false;
     if let Some(s) = st.session.as_ref()
         && let Some(t) = st.track.as_mut()
         && t.audio.is_some()
@@ -724,6 +753,7 @@ fn feed(st: &mut EngineState, events: &Events, clock: &Clock) {
             st.pending.pos += s.ring.push(st.pending.rest());
             st.fed = !st.pending.done();
         }
+        more = !st.fed;
         // The end of the place a seek is about to leave is not the end of the track.
         if s.ring.take_ended() {
             ended = !clock.leaping();
@@ -737,7 +767,9 @@ fn feed(st: &mut EngineState, events: &Events, clock: &Clock) {
     fail = fail.and_then(|why| go_on_silent(st, clock, events, why));
     if fail.is_some() || ended {
         end_track(st, clock, events, fail);
+        return false;
     }
+    more
 }
 
 /// Does what is left to do of `queue`, and gives the clock back to the engine when nothing else moved it.
@@ -1180,6 +1212,7 @@ mod tests {
             wall: WallClock::playing(0.0),
             last_hint: Instant::now(),
             fed: false,
+            hungry: false,
         }
     }
 
@@ -1541,13 +1574,98 @@ mod tests {
     #[test]
     fn what_piled_up_is_taken_together() {
         let (tx, rx) = channel();
-        assert!(matches!(waiting(&rx, Duration::ZERO), Err(RecvTimeoutError::Timeout)));
+        assert!(matches!(waiting(&rx, None, Duration::ZERO), Err(RecvTimeoutError::Timeout)));
         for n in 0..30 {
             tx.send((Asked { of: 1, leap: n }, Cmd::Seek(n as f64))).expect("the engine is there");
         }
-        assert_eq!(waiting(&rx, Duration::ZERO).map(|queue| queue.len()), Ok(30));
+        let came = rx.try_recv().ok();
+        let queue = waiting(&rx, came, Duration::ZERO).expect("there are commands");
+        assert!(queue.iter().map(|(asked, _)| asked.leap).eq(0..30), "in the order they came");
         drop(tx);
-        assert!(matches!(waiting(&rx, Duration::ZERO), Err(RecvTimeoutError::Disconnected)));
+        assert!(matches!(waiting(&rx, None, Duration::ZERO), Err(RecvTimeoutError::Disconnected)));
+    }
+
+    /// A WAV at 192 kHz: pieces of 1152 samples, 6 ms, each taking `cost` to decode.
+    struct ShortPieces {
+        cost: Duration,
+        decoded: Arc<AtomicU64>,
+    }
+
+    impl decoder::AudioSource for ShortPieces {
+        fn next_chunk(&mut self) -> Result<Option<decoder::Chunk>, decoder::NoSound> {
+            std::thread::sleep(self.cost);
+            self.decoded.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(decoder::Chunk { rate: 192_000, layout: channels::Layout::unknown(2), samples: vec![0.5; 1152 * 2] }))
+        }
+        fn seek(&mut self, _: f64) -> decoder::Seeked {
+            decoder::Seeked { position: 0.0, warning: None }
+        }
+        fn duration(&self) -> Option<f64> {
+            None
+        }
+        fn sample_rate(&self) -> u32 {
+            192_000
+        }
+    }
+
+    fn state_with_short_pieces(cost: Duration) -> (EngineState, Arc<SampleRing>, Arc<AtomicU64>) {
+        let (ring, decoded) = (Arc::new(SampleRing::new(192_000, 192_000)), Arc::new(AtomicU64::new(0)));
+        ring.set_paused(false);
+        let mut st = state_with_fake_track();
+        st.session = Some(output::Output { ring: ring.clone(), rate: 192_000 });
+        let source: Box<dyn decoder::AudioSource> = Box::new(ShortPieces { cost, decoded: decoded.clone() });
+        st.track.as_mut().expect("a track").audio = Some(AudioPart { source, resampler: None });
+        (st, ring, decoded)
+    }
+
+    /// The engine sleeps 15.6 ms at a time on Windows, and the pieces have 6: the sound never runs out.
+    #[test]
+    fn short_pieces_keep_up_with_the_sound() {
+        let (mut st, ring, _) = state_with_short_pieces(Duration::ZERO);
+        let (events, _rx) = events();
+        // What is heard in 15.6 ms.
+        let (mut epoch, mut out) = (ring.epoch(), [0.0; 2 * 2995]);
+        let heard: usize = (0..640)
+            .map(|_| {
+                // Stopped by the time it took, the engine does not sleep.
+                while {
+                    assert!(feed(&mut st, &events, &Clock::default(), || None).is_none());
+                    st.hungry
+                } {}
+                ring.fill(&mut out, &mut epoch)
+            })
+            .sum();
+        assert_eq!(heard, 640 * 2995, "of the 10 s");
+    }
+
+    /// With room for a second of sound, a command waits for one piece and not for all of them.
+    #[test]
+    fn a_command_does_not_wait_for_the_sound_to_be_decoded() {
+        let (mut st, _ring, decoded) = state_with_short_pieces(Duration::ZERO);
+        let (events, _rx) = events();
+        let mut calls = 0;
+        let came = feed(&mut st, &events, &Clock::default(), || {
+            calls += 1;
+            (calls == 3).then_some((Asked { of: 1, leap: 7 }, Cmd::Pause))
+        });
+        assert!(matches!(came, Some((Asked { of: 1, leap: 7 }, Cmd::Pause))));
+        assert_eq!(decoded.load(Ordering::Relaxed), 3);
+    }
+
+    /// Nor does the rest of what the engine does, however slow the decoder: it comes back at once for what was left.
+    #[test]
+    fn the_sound_is_decoded_for_a_short_while_at_a_time() {
+        let (mut st, _ring, decoded) = state_with_short_pieces(FEEDS_FOR);
+        let (events, _rx) = events();
+        assert!(feed(&mut st, &events, &Clock::default(), || None).is_none());
+        assert_eq!(decoded.load(Ordering::Relaxed), 1);
+        assert_eq!(st.rest(), Duration::ZERO);
+        // With all that fits, it sleeps.
+        let (mut st, _ring, _) = state_with_short_pieces(Duration::ZERO);
+        while !st.fed {
+            assert!(feed(&mut st, &events, &Clock::default(), || None).is_none());
+        }
+        assert_eq!(st.rest(), Duration::from_millis(10));
     }
 
     /// The sound of a file that declares 10 s, heard to the last sample there is of it.
@@ -1582,7 +1700,7 @@ mod tests {
             st.track.iter_mut().for_each(|track| track.audio = Some(AudioPart { source: Box::new(Seconds(seconds)), resampler: None }));
             let (mut epoch, mut out) = (ring.epoch(), [0.0; 1_600]);
             for _ in 0..1_000 {
-                feed(&mut st, &events, &Clock::default());
+                assert!(feed(&mut st, &events, &Clock::default(), || None).is_none());
                 ring.fill(&mut out, &mut epoch);
             }
             drop(events);
