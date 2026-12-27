@@ -707,9 +707,9 @@ mod tests {
                 };
                 let out = to_unorm16(&codes, bits, range);
                 assert_eq!(out.len(), codes.len() * 2);
-                for (&code, sample) in codes.iter().zip(out.chunks_exact(2)) {
+                for (&code, sample) in codes.iter().zip(out.as_chunks().0) {
                     let sum = (f32::from(code) * (65535.0 / white)).round().clamp(0.0, 65535.0) as u16;
-                    assert_eq!(u16::from_le_bytes([sample[0], sample[1]]), sum, "code {code} of {bits} bits, {range:?}");
+                    assert_eq!(u16::from_le_bytes(*sample), sum, "code {code} of {bits} bits, {range:?}");
                 }
             }
         }
