@@ -26,7 +26,7 @@ use std::{fmt, path::Path};
 
 use filmcraft_frame::{PixelData, VideoFrame};
 use filmcraft_media::cancel::with_catch_up;
-use filmcraft_media::{FrameRequest, SharedReader, SharedSource};
+use filmcraft_media::{FrameRequest, MediaError, SharedReader, SharedSource};
 use filmcraft_time::Tick;
 
 use crate::metrics::Metrics;
@@ -57,6 +57,12 @@ const UNKNOWN_DURATION_REPEAT_SECS: f64 = 5.0;
 const DECODE_LEAD_SECS: f64 = 0.25;
 /// Passo de espera do pacing: curto o bastante para um seek/stop responder já.
 const PACE_POLL: Duration = Duration::from_millis(20);
+
+/// How much of the film the decoder may refuse in a row before the file is given up, once a picture was shown. After a
+/// damaged stretch it starts again at a keyframe, which may take this long to come; the sound goes on meanwhile.
+const REFUSED_SECS: f64 = 20.0;
+/// The same for a film that has not shown a picture yet: its start may be damaged, or it may be all like that.
+const REFUSED_AT_FIRST_SECS: f64 = 3.0;
 
 /// Metadados do vídeo de um container, do jeito que a UI precisa.
 #[derive(Clone, Copy, Debug)]
@@ -291,11 +297,13 @@ struct Playback {
     /// Pedidos seguidos que devolveram o mesmo quadro.
     repeats: usize,
     catch_up: CatchUp,
+    /// Where the pictures being refused start.
+    refused_since: Option<f64>,
 }
 
 impl Playback {
     fn at(pos: f64, generation: u64) -> Self {
-        Self { generation, pos: pos.max(0.0), live: true, first: true, last: None, repeats: 0, catch_up: CatchUp::default() }
+        Self { generation, pos: pos.max(0.0), live: true, first: true, last: None, repeats: 0, catch_up: CatchUp::default(), refused_since: None }
     }
 }
 
@@ -384,6 +392,7 @@ fn worker(source: SharedSource, info: VideoInfo, start: f64, io: Iface) {
     // The last picture starts a step before the end.
     let end = (info.duration > 0.0).then(|| (info.duration - step).max(0.0));
     let mut state = Playback::at(start, 0);
+    let mut shown = false;
 
     loop {
         if drain_commands(&rx, &mut state) {
@@ -419,11 +428,35 @@ fn worker(source: SharedSource, info: VideoInfo, start: f64, io: Iface) {
         let started = Instant::now();
         let decoded = with_catch_up(late, || catch_unwind(AssertUnwindSafe(|| source.video_frame(request))));
         state.catch_up.decoded(ask, filmcraft_codecs::gop_stats().decoded.saturating_sub(before));
-        let frame = match decoded {
-            Ok(Ok(f)) => f,
-            Ok(Err(e)) => {
-                let _ = tx.send(VideoMsg::Error { generation: state.generation, detail: format!("{name}: {e}") });
-                return;
+        // Latência percebida do frame: pedido ao hub + planos prontos para a GPU.
+        let decoded = decoded.map(|decoded| {
+            decoded.map_err(|e| (is_final(&e), e.to_string())).and_then(|frame| {
+                let same = state.last.as_ref().is_some_and(|last| Arc::ptr_eq(last, &frame));
+                let planes = if same { None } else { Some(frame_planes(&frame, ask.at)?) };
+                Ok((frame, planes))
+            })
+        });
+        metrics.note_decoded(started.elapsed());
+        let (frame, planes) = match decoded {
+            Ok(Ok(decoded)) => decoded,
+            // One picture refused does not end the film: the next ones are tried, for a while.
+            Ok(Err((is_final, why))) => {
+                let since = *state.refused_since.get_or_insert_with(|| {
+                    say!("engine: vídeo: quadro em {:.3}s recusado: {why}", ask.at);
+                    ask.at
+                });
+                let limit = if shown { REFUSED_SECS } else { REFUSED_AT_FIRST_SECS };
+                if is_final || ask.at - since >= limit {
+                    let _ = tx.send(VideoMsg::Error { generation: state.generation, detail: format!("{name}: {why}") });
+                    return;
+                }
+                metrics.note_dropped(ask.skipped as u64 + 1, ask.skipped as u64);
+                state.pos = ask.at + step;
+                if is_over(&info, state.pos) {
+                    let _ = tx.send(VideoMsg::End { generation: state.generation });
+                    state.live = false;
+                }
+                continue;
             }
             Err(_) => {
                 // Panic de biblioteca (arquivo corrompido) não mata a UI: vira erro.
@@ -432,67 +465,63 @@ fn worker(source: SharedSource, info: VideoInfo, start: f64, io: Iface) {
             }
         };
         state.first = false;
+        state.refused_since = None;
         if ask.skipped > 0 {
             metrics.note_dropped(ask.skipped as u64, ask.skipped as u64);
         }
-        let same = state.last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &frame));
-        if same {
-            state.repeats += 1;
-            metrics.note_decoded(started.elapsed());
-        } else {
-            state.repeats = 0;
-            // Latência percebida do frame: pedido ao hub + planos prontos para a GPU.
-            match frame_planes(&frame, ask.at) {
-                Ok(planes) => {
-                    metrics.note_decoded(started.elapsed());
-                    state.last = Some(frame);
-                    if tx.send(VideoMsg::Frame { frame: planes, generation: state.generation }).is_err() {
-                        return; // UI fechou
-                    }
-                }
-                Err(e) => {
-                    metrics.note_decoded(started.elapsed());
-                    let _ = tx.send(VideoMsg::Error { generation: state.generation, detail: format!("{name}: {e}") });
-                    return;
+        match planes {
+            None => state.repeats += 1,
+            Some(planes) => {
+                state.repeats = 0;
+                state.last = Some(frame);
+                shown = true;
+                if tx.send(VideoMsg::Frame { frame: planes, generation: state.generation }).is_err() {
+                    return; // UI fechou
                 }
             }
         }
 
         state.pos = ask.at + step;
-        // A microsecond of slack: the sum of the steps does not land on the duration exactly.
-        let over = info.duration > 0.0 && state.pos >= info.duration - 1e-6;
-        if over || state.repeats >= repeat_limit {
+        if is_over(&info, state.pos) || state.repeats >= repeat_limit {
             let _ = tx.send(VideoMsg::End { generation: state.generation });
             state.live = false;
         }
     }
 }
 
+/// `pos` is past the last picture. With a microsecond of slack: the sum of the steps does not land on the duration
+/// exactly.
+fn is_over(info: &VideoInfo, pos: f64) -> bool {
+    info.duration > 0.0 && pos >= info.duration - 1e-6
+}
+
+/// No other picture of the file would do better.
+fn is_final(e: &MediaError) -> bool {
+    matches!(e, MediaError::Unsupported(_) | MediaError::NoStream(_) | MediaError::Offline(_))
+}
+
 /// Extrai os planos do frame do hub: 8 bits vai direto (os buffers do cache são
 /// compartilhados por `Arc`), 10–16 bits é convertido para amostra `R16Unorm` na
 /// thread de decode (o único lugar que paga a cópia). RGBA não é suportado na
 /// saída de vídeo da fase 3.
-fn frame_planes(frame: &VideoFrame, pts: f64) -> Result<Frame, String> {
+///
+/// The error says whether every picture of the file would have it too.
+fn frame_planes(frame: &VideoFrame, pts: f64) -> Result<Frame, (bool, String)> {
     let (width, height) = (frame.width, frame.height);
-    match &frame.data {
-        PixelData::Yuv8 { planes, chroma, .. } => {
-            Ok(Frame { width, height, chroma: *chroma, bits: 8, planes: Planes::U8(planes.clone()), color: frame.color, pts })
+    let (chroma, bits, planes) = match &frame.data {
+        PixelData::Yuv8 { planes, chroma, .. } => (*chroma, 8, Planes::U8(planes.clone())),
+        PixelData::Yuv16 { planes, chroma, bits, .. } => {
+            let plane = |n: usize| Arc::new(to_unorm16(&planes[n], *bits, frame.color.range));
+            (*chroma, *bits, Planes::U16([plane(0), plane(1), plane(2)]))
         }
-        PixelData::Yuv16 { planes, chroma, bits, .. } => Ok(Frame {
-            width,
-            height,
-            chroma: *chroma,
-            bits: *bits,
-            planes: Planes::U16([
-                Arc::new(to_unorm16(&planes[0], *bits, frame.color.range)),
-                Arc::new(to_unorm16(&planes[1], *bits, frame.color.range)),
-                Arc::new(to_unorm16(&planes[2], *bits, frame.color.range)),
-            ]),
-            color: frame.color,
-            pts,
-        }),
-        PixelData::Rgba8(_) | PixelData::RgbaF32(_) => Err(format!("unsupported pixel format ({}×{height} RGBA)", width)),
+        PixelData::Rgba8(_) | PixelData::RgbaF32(_) => return Err((true, format!("unsupported pixel format ({width}×{height} RGBA)"))),
+    };
+    let (w, h) = crate::video::chroma_dims(width, height, chroma);
+    let whole = |plane: usize, w: u32, h: u32| w > 0 && h > 0 && planes.samples(plane) >= w as usize * h as usize;
+    if !(whole(0, width, height) && whole(1, w, h) && whole(2, w, h)) {
+        return Err((false, format!("the decoded picture ({width}×{height}) is not whole")));
     }
+    Ok(Frame { width, height, chroma, bits, planes, color: frame.color, pts })
 }
 
 /// `u16` de `bits` bits → amostra `R16Unorm` em bytes little-endian.
@@ -623,6 +652,8 @@ mod tests {
         clock: Arc<Clock>,
         /// Seconds of the clock each picture takes.
         cost: f64,
+        /// The pictures the decoder refuses.
+        refused: std::ops::Range<usize>,
         /// The next picture the decoder would take, in order.
         next: Mutex<usize>,
         /// Every request: the picture, and what the clock said when it was ready.
@@ -637,7 +668,7 @@ mod tests {
             let picture = (*small.video_frame(FrameRequest::full(Tick::ZERO)).expect("a picture")).clone();
             let mut info = small.info().clone();
             info.duration = Tick::from_seconds_f64(seconds);
-            Self { info, picture, clock: Arc::new(Clock::default()), cost, next: Mutex::new(0), asked: Mutex::new(Vec::new()) }
+            Self { info, picture, clock: Arc::new(Clock::default()), cost, refused: 0..0, next: Mutex::new(0), asked: Mutex::new(Vec::new()) }
         }
 
         /// What picture `n` has in its first sample.
@@ -661,6 +692,9 @@ mod tests {
             *next = n + 1;
             self.clock.publish(self.clock.position() + decoded as f64 * self.cost);
             self.asked.lock().unwrap().push((n, self.clock.position()));
+            if self.refused.contains(&n) {
+                return Err(MediaError::Decode(format!("picture {n}")));
+            }
             let mut frame = self.picture.clone();
             if let PixelData::Yuv8 { planes, .. } = &mut frame.data {
                 Arc::make_mut(&mut planes[0])[0] = Self::mark(n);
@@ -668,7 +702,7 @@ mod tests {
             Ok(Arc::new(frame))
         }
 
-        fn audio(&self, _: i64, _: usize, _: u32) -> filmcraft_media::Result<filmcraft_media::AudioBuffer> {
+        fn audio(&self, _: i64, _: usize, _: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
             Err(filmcraft_media::MediaError::NoStream("audio"))
         }
     }
@@ -717,6 +751,50 @@ mod tests {
             assert_eq!(*mark, Film::mark((pts * Film::FPS + 0.01) as usize), "the picture at {pts} is another one");
         }
         assert_eq!(metrics.snapshot().dropped as usize + shown.len(), 1500, "each picture is shown or counted as dropped");
+    }
+
+    /// A damaged stretch in the middle: the film goes on after it.
+    #[test]
+    fn a_refused_picture_does_not_end_the_film() {
+        for refused in [100..101, 100..400, 0..50] {
+            let film = Arc::new(Film { refused: refused.clone(), ..Film::new("refused", 40.0, 1.0 / 24.0) });
+            let (pipeline, _) = play(&film, 0.0);
+            let shown = pictures(&pipeline);
+            assert!(shown.last().is_some_and(|(pts, _)| *pts > 39.0), "{refused:?}: stopped at {:?}", shown.last());
+            assert!(shown.iter().any(|(pts, _)| (pts * Film::FPS) as usize <= refused.end + 5 && (pts * Film::FPS + 0.01) as usize >= refused.end));
+        }
+    }
+
+    /// Nothing but damage is given up on, sooner when nothing was ever shown.
+    #[test]
+    fn a_film_that_is_all_refused_is_given_up() {
+        for (refused, at) in [(0..usize::MAX, REFUSED_AT_FIRST_SECS), (50..usize::MAX, 2.0 + REFUSED_SECS)] {
+            let film = Arc::new(Film { refused, ..Film::new("all-refused", 600.0, 1.0 / 24.0) });
+            let (pipeline, _) = play(&film, 0.0);
+            loop {
+                match next_message(&pipeline) {
+                    VideoMsg::Frame { .. } => {}
+                    VideoMsg::Error { .. } => break,
+                    VideoMsg::End { .. } => panic!("it did not end"),
+                }
+            }
+            let last = film.asked.lock().unwrap().last().map(|(n, _)| *n as f64 / Film::FPS).unwrap_or_default();
+            assert!((last - at).abs() < 1.0, "given up at {last:.2} s");
+        }
+    }
+
+    /// A picture that came out of the decoder cut short is refused here, before the graphics card sees it.
+    #[test]
+    fn a_picture_that_is_not_whole_is_refused() {
+        let whole = Film::new("whole", 1.0, 0.0).picture;
+        assert!(frame_planes(&whole, 0.0).is_ok());
+        let mut cut = whole.clone();
+        if let PixelData::Yuv8 { planes, .. } = &mut cut.data {
+            Arc::make_mut(&mut planes[1]).truncate(3);
+        }
+        assert!(matches!(frame_planes(&cut, 0.0), Err((false, _))));
+        assert!(matches!(frame_planes(&VideoFrame { width: 0, ..whole }, 0.0), Err((false, _))));
+        assert!(matches!(frame_planes(&VideoFrame::rgba8(1, 1, vec![0; 4]), 0.0), Err((true, _))));
     }
 
     /// After a seek the first picture is the one that was asked for, with the clock already past it.
