@@ -689,17 +689,18 @@ fn handle_command(cmd: Cmd, st: &mut EngineState, events: &Events, clock: &Arc<C
                 }
             }
             let rate = st.session.as_ref().map_or(48_000, |s| s.rate);
-            let opened = match catch_unwind(AssertUnwindSafe(|| open_track_media(&path, events.wanted(), start_at, rate, &audio_language, metrics, clock))) {
-                Ok(Ok(o)) => o,
-                Ok(Err(e)) => {
-                    end_track(st, clock, events, Some(e));
-                    return;
-                }
-                Err(_) => {
-                    end_track(st, clock, events, Some(EngineError::Open("decoder panicked while opening".into())));
-                    return;
-                }
-            };
+            let opened =
+                match catch_unwind(AssertUnwindSafe(|| open_track_media(&path, events.wanted(), start_at, rate, &audio_language, metrics, clock))) {
+                    Ok(Ok(o)) => o,
+                    Ok(Err(e)) => {
+                        end_track(st, clock, events, Some(e));
+                        return;
+                    }
+                    Err(_) => {
+                        end_track(st, clock, events, Some(EngineError::Open("decoder panicked while opening".into())));
+                        return;
+                    }
+                };
             let OpenedTrack { audio, video, duration, media, audio_tracks, audio_active } = opened;
             let mut audio = audio;
             // Sem saída de áudio: vídeo continua mudo; só áudio é fatal.
@@ -1135,7 +1136,10 @@ mod tests {
         let play = |path: &str| Cmd::Play { path: path.into(), start_at: 0.0, audio_language: String::new() };
         assert_eq!(left((0..30).map(|n| Cmd::Seek(f64::from(n) * 5.0)).collect()), ["29: seek 145"]);
         assert_eq!(left((0..10).map(|n| play(&format!("{n}.mp4"))).collect()), ["9: 9.mp4"]);
-        assert_eq!(left(vec![play("a"), Cmd::Seek(9.0), Cmd::Pause, Cmd::Volume(0.5), Cmd::Mute(true), play("b")]), ["3: volume 0.5", "4: mute true", "5: b"]);
+        assert_eq!(
+            left(vec![play("a"), Cmd::Seek(9.0), Cmd::Pause, Cmd::Volume(0.5), Cmd::Mute(true), play("b")]),
+            ["3: volume 0.5", "4: mute true", "5: b"]
+        );
         assert_eq!(left(vec![play("a"), Cmd::Seek(9.0), Cmd::Stop]), ["2: stop"]);
         let of_the_file = vec![play("a"), Cmd::Pause, Cmd::Seek(1.0), Cmd::AudioStream(1), Cmd::Resume, Cmd::Seek(2.0), Cmd::AudioStream(0)];
         assert_eq!(left(of_the_file), ["0: a", "4: resume", "5: seek 2", "6: stream 0"]);

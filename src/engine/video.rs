@@ -191,7 +191,10 @@ impl AudioSource for MediaAudio {
 
 /// What the UI asks of the thread. A seek also cancels the picture being decoded (`VideoPipeline::cancel`).
 enum VideoCmd {
-    Seek { secs: f64, generation: u64 },
+    Seek {
+        secs: f64,
+        generation: u64,
+    },
     /// Whether anyone sees the picture.
     Watched(bool),
     Stop,

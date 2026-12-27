@@ -27,8 +27,7 @@ pub(super) fn extension(path: &str) -> String {
 /// The reader to try first, and the other one.
 fn order(head: &[u8], ext: &str) -> [Reader; 2] {
     let mp4 = mp4::sniff(head);
-    let container =
-        mp4 || mkv::sniff(head) || avi::sniff(head) || mpeg::sniff(head) || mxf::sniff(head) || apv::sniff(head) || y4m::sniff(head);
+    let container = mp4 || mkv::sniff(head) || avi::sniff(head) || mpeg::sniff(head) || mxf::sniff(head) || apv::sniff(head) || y4m::sniff(head);
     let sound = head.starts_with(b"ID3")
         || head.starts_with(b"fLaC")
         || head.starts_with(b"OggS")
@@ -85,7 +84,9 @@ mod tests {
     /// MPEG audio with no tag starts with eleven bits that say little, and a damaged start with nothing.
     #[test]
     fn the_name_decides_when_the_content_does_not() {
-        for (ext, first) in [("mp3", Reader::Sound), ("aac", Reader::Sound), ("", Reader::Sound), ("mkv", Reader::Container), ("ts", Reader::Container)] {
+        for (ext, first) in
+            [("mp3", Reader::Sound), ("aac", Reader::Sound), ("", Reader::Sound), ("mkv", Reader::Container), ("ts", Reader::Container)]
+        {
             let [tried, other] = order(&[0xFF, 0xFB, 0x90, 0x00, 1, 2, 3, 4, 5, 6, 7, 8], ext);
             assert_eq!(tried, first, "{ext:?}");
             assert_ne!(other, tried);

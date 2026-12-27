@@ -123,20 +123,36 @@ impl Layout {
     /// The channels FilmCraft delivers for a stream it names `codec` (`AudioStreamInfo::codec`).
     pub(super) fn from_filmcraft(codec: &str, channels: usize) -> Self {
         use Role::{BackCenter as Cs, Center as C, Left as L, Lfe, Right as R, SurroundLeft as Ls, SurroundRight as Rs};
-        let fixed = |by_count: [Option<&[Role]>; 6]| -> Option<Self> { channels.checked_sub(3).and_then(|i| by_count.get(i).copied().flatten()).map(Self::of) };
+        let fixed = |by_count: [Option<&[Role]>; 6]| -> Option<Self> {
+            channels.checked_sub(3).and_then(|i| by_count.get(i).copied().flatten()).map(Self::of)
+        };
         let five_one: &[Role] = &[L, R, C, Lfe, Ls, Rs];
         let seven_one: &[Role] = &[L, R, C, Lfe, Ls, Rs, Ls, Rs];
         let known = if codec.starts_with("AAC") || codec == "HE-AAC" {
             fixed([Some(&[L, R, C]), Some(&[L, R, C, Cs]), Some(&[L, R, C, Ls, Rs]), Some(five_one), Some(&[L, R, C, Lfe, Cs, Ls, Rs]), None])
         } else if matches!(codec, "Opus" | "Vorbis" | "FLAC") {
-            fixed([Some(&[L, R, C]), Some(&[L, R, Ls, Rs]), Some(&[L, R, C, Ls, Rs]), Some(five_one), Some(&[L, R, C, Lfe, Cs, Ls, Rs]), Some(seven_one)])
+            fixed([
+                Some(&[L, R, C]),
+                Some(&[L, R, Ls, Rs]),
+                Some(&[L, R, C, Ls, Rs]),
+                Some(five_one),
+                Some(&[L, R, C, Lfe, Cs, Ls, Rs]),
+                Some(seven_one),
+            ])
         } else if matches!(codec, "AC-3" | "E-AC-3") {
             // The third of three is the centre, the single surround or the LFE, and of five the centre
             // or the LFE (2/2 with LFE, which nobody makes): to both sides is right for the first two
             // and harmless for the last. Of four, two are either a pair or not: that is not guessed.
             fixed([Some(&[L, R, C]), None, Some(&[L, R, C, Ls, Rs]), Some(five_one), None, None])
         } else if codec == "LPCM (Blu-ray)" {
-            fixed([None, None, Some(&[L, R, C, Ls, Rs]), Some(&[L, R, C, Ls, Rs, Lfe]), Some(&[L, R, C, Ls, Ls, Rs, Rs]), Some(&[L, R, C, Ls, Ls, Rs, Rs, Lfe])])
+            fixed([
+                None,
+                None,
+                Some(&[L, R, C, Ls, Rs]),
+                Some(&[L, R, C, Ls, Rs, Lfe]),
+                Some(&[L, R, C, Ls, Ls, Rs, Rs]),
+                Some(&[L, R, C, Ls, Ls, Rs, Rs, Lfe]),
+            ])
         } else if codec.starts_with("PCM") {
             fixed([None, None, None, Some(five_one), None, Some(seven_one)])
         } else {
@@ -261,7 +277,8 @@ mod tests {
 
     #[test]
     fn a_symphonia_mask_says_where_each_channel_goes() {
-        let five_one = Channels::FRONT_LEFT | Channels::FRONT_RIGHT | Channels::FRONT_CENTRE | Channels::LFE1 | Channels::REAR_LEFT | Channels::REAR_RIGHT;
+        let five_one =
+            Channels::FRONT_LEFT | Channels::FRONT_RIGHT | Channels::FRONT_CENTRE | Channels::LFE1 | Channels::REAR_LEFT | Channels::REAR_RIGHT;
         assert_eq!(heard(Layout::from_symphonia(five_one)), "<>=.<>");
         let quad = Channels::FRONT_LEFT | Channels::FRONT_RIGHT | Channels::REAR_LEFT | Channels::REAR_RIGHT;
         assert_eq!(heard(Layout::from_symphonia(quad)), "<><>");
