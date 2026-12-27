@@ -94,7 +94,8 @@ changing anything:** the rules below are the summary, not the whole.
   picture is decoded meanwhile (`VideoPipeline::watch`). winit does not say on Windows that a window is covered by
   another: only a minimized one counts
 - Which decoder opens a file is told by its content (`engine/formats.rs`), and the extension only decides what the content
-  doesn't; when the first one can't open it, the other is tried. `MEDIA_EXTS` (`src/main.rs`) has only the formats that a
+  doesn't; when the first one can't open it, the other is tried, except for a film: the sound reader finds MPEG audio in
+  anything. `MEDIA_EXTS` (`src/main.rs`) has only the formats that a
   real file was seen playing in: the same list goes to the `.desktop` file, the MSI and the README. What it doesn't play
   is `ErrorKind::Unsupported`, never a generic failure, and a film whose sound has no decoder plays without it
   (`open_sound`, or `go_on_silent` when that is found out half way). A film that nobody hears, for that or for lack of a
