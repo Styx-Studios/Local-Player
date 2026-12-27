@@ -55,6 +55,36 @@ fn the_reason_stays_when_the_list_goes_on() {
     assert!(app.status.is_empty());
 }
 
+/// A film with no sound says why. What the app says by itself just after, of its tracks and subtitles, is no reason to
+/// take that away; the answer to a key is.
+#[test]
+fn a_warning_is_not_replaced_by_what_nobody_asked_for() {
+    let folder = scratch("warning-stays");
+    let file = folder.join("a.srt");
+    std::fs::write(&file, "1\n00:00:01,000 --> 00:00:02,000\nA line\n").expect("a subtitle");
+    let subs = Arc::new(crate::subtitle::Subtitles::load(&file).expect("a subtitle"));
+    let subtitles = || vec![crate::subtitle::Embedded { subs: subs.clone(), language: "eng".into(), codec: "subrip".into() }];
+    let track = || crate::engine::AudioTrackInfo {
+        language: "jpn".into(),
+        title: String::new(),
+        codec: "AAC".into(),
+        channels: 2,
+        default: false,
+        forced: false,
+    };
+    let tracks = |active| Event::AudioTracks { path: FILM.into(), tracks: vec![track(), track()], active };
+    let mut app = playing(&folder, FILM, 0.0);
+    app.handle_engine_event(Event::Error(EngineError::UnsupportedSound("a test".into())));
+    let warning = app.error_text(ErrorKind::UnsupportedSound);
+    app.handle_engine_event(tracks(0));
+    app.on_embedded_ready(subtitles());
+    assert_eq!((app.status.as_str(), app.status_warn), (warning, true));
+    app.handle_engine_event(tracks(1));
+    assert!(app.status != warning && !app.status_warn, "{:?}", app.status);
+    app.on_embedded_ready(subtitles());
+    assert!(app.status.contains("subrip"), "{:?}", app.status);
+}
+
 /// The file was opening at a saved place, and the person asked for the start: the picture goes there with the sound.
 #[test]
 fn a_seek_while_the_file_opens_reaches_the_picture() {

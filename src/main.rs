@@ -1049,8 +1049,21 @@ impl PlayerApp {
         self.audio_tracks = tracks;
         let Some(track) = self.audio_tracks.get(self.audio_idx) else { return };
         let label = if switched { tr("Audio track (A)") } else { tr("Audio tracks (A)") };
-        self.status = format!("{label} {}/{}: {}", self.audio_idx + 1, self.audio_tracks.len(), track.describe());
-        self.status_warn = false;
+        let says = format!("{label} {}/{}: {}", self.audio_idx + 1, self.audio_tracks.len(), track.describe());
+        if switched {
+            // The answer to the A key.
+            self.status = says;
+            self.status_warn = false;
+        } else {
+            self.mention(says);
+        }
+    }
+
+    /// Says something nobody asked for, unless there is a warning on the screen: that one has to be read.
+    fn mention(&mut self, says: String) {
+        if !self.status_warn {
+            self.status = says;
+        }
     }
 
     /// The audio-track button of the control bar (only with two or more tracks): it shows the playing
@@ -1401,8 +1414,7 @@ impl PlayerApp {
         self.embedded = tracks;
         self.embedded_idx = ix;
         self.subtitle_source = SubtitleSource::Embedded { language: language.clone(), codec: codec.clone() };
-        self.status = format!("{}: {} · {} · {}", tr("Subtitles (S)"), tr("embedded"), language, codec);
-        self.status_warn = false;
+        self.mention(format!("{}: {} · {} · {}", tr("Subtitles (S)"), tr("embedded"), language, codec));
     }
 
     /// Tecla C: próxima faixa embutida (só quando há mais de uma). Liga a
