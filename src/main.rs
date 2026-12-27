@@ -708,8 +708,7 @@ impl PlayerApp {
         for listing in std::mem::take(&mut self.listings) {
             match listing.files.try_recv() {
                 Ok(Ok(files)) => {
-                    let mut there: HashSet<String> = self.playlist.files.iter().cloned().collect();
-                    self.playlist.files.extend(files.into_iter().filter(|f| there.insert(f.clone())));
+                    queue::add_new(&mut self.playlist.files, files);
                     self.save_playlist();
                 }
                 Ok(Err(e)) => {

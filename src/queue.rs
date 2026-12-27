@@ -3,6 +3,16 @@
 //! Sem wrap-around: no fim da lista o player para; no começo, "anterior"
 //! reinicia a faixa atual (a UI decide).
 
+use std::collections::HashSet;
+use std::hash::Hash;
+
+/// Adds to `list` what of `more` is not there yet, in order. A folder may have tens of thousands of files, and the list
+/// as many: each one is looked up, not compared with all the others.
+pub fn add_new<T: Clone + Eq + Hash>(list: &mut Vec<T>, more: impl IntoIterator<Item = T>) {
+    let mut there: HashSet<T> = list.iter().cloned().collect();
+    list.extend(more.into_iter().filter(|new| there.insert(new.clone())));
+}
+
 /// Próxima faixa depois de `current`, se existir.
 pub fn next_index(len: usize, current: usize) -> Option<usize> {
     if current + 1 < len { Some(current + 1) } else { None }
@@ -15,7 +25,37 @@ pub fn prev_index(len: usize, current: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
+
+    thread_local! {
+        static COMPARED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// A file that counts how many times it is compared with another.
+    #[derive(Clone, Debug, Hash)]
+    struct Counted(usize);
+
+    impl PartialEq for Counted {
+        fn eq(&self, other: &Self) -> bool {
+            COMPARED.set(COMPARED.get() + 1);
+            self.0 == other.0
+        }
+    }
+
+    impl Eq for Counted {}
+
+    /// Half of the folder is in the list already, and one file comes twice.
+    #[test]
+    fn a_large_folder_does_not_compare_each_file_with_all() {
+        const FILES: usize = 20_000;
+        let mut list: Vec<Counted> = (0..FILES).map(Counted).collect();
+        add_new(&mut list, (FILES / 2..FILES * 3 / 2).chain([FILES]).map(Counted));
+        let compared = COMPARED.get();
+        assert!(list.iter().map(|file| file.0).eq(0..FILES * 3 / 2), "in order, and each one once");
+        assert!(compared < FILES * 4, "{compared} comparisons");
+    }
 
     #[test]
     fn avanca_ate_o_fim_sem_dar_a_volta() {
