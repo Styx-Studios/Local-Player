@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::engine::Transport;
 
 /// Until the files that were chosen have been looked at.
 fn wait(app: &mut PlayerApp) {
@@ -65,8 +66,26 @@ fn the_window_says_that_a_file_is_still_opening() {
     harness.run_steps(2);
     assert_eq!(says(&harness), [true, false]);
     harness.state_mut().handle_engine_event(crate::engine::Event::DurationKnown(60.0));
+    harness.state_mut().handle_engine_event(crate::engine::Event::State(Transport::Playing));
     harness.run_steps(2);
     assert_eq!(says(&harness), [false, true]);
+}
+
+/// The film ended, or was stopped, and its picture is gone: that does not make it a sound.
+#[test]
+fn a_film_that_ended_is_not_called_audio_only() {
+    i18n::set_language("en");
+    let mut harness = harness(app_with_tracks("ended-film", Prefs::new("en", ThemeMode::Dark)));
+    harness.state_mut().select(0);
+    let name = harness.state().now.clone();
+    for (transport, says) in [(Transport::Playing, true), (Transport::Paused, true), (Transport::Stopped, false)] {
+        for event in [crate::engine::Event::DurationKnown(60.0), crate::engine::Event::State(transport)] {
+            harness.state_mut().handle_engine_event(event);
+        }
+        harness.run_steps(2);
+        assert_eq!(harness.query_by_label("Audio only").is_some(), says, "{transport:?}");
+        assert!(harness.query_all_by_label_contains(&name).next().is_some(), "{transport:?}");
+    }
 }
 
 /// A file opened with the app that took long to look at does not stop what was chosen since.

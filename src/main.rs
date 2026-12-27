@@ -2161,7 +2161,8 @@ impl PlayerApp {
                                 if since.elapsed() >= OPENING_SHOWS {
                                     ui.label(egui::RichText::new(tr("Opening…")).weak());
                                 }
-                            } else {
+                            } else if self.transport != engine::Transport::Stopped {
+                                // A film that ended has no picture either.
                                 ui.label(egui::RichText::new(tr("Audio only")).weak());
                             }
                         });
