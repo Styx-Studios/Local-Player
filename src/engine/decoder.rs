@@ -10,8 +10,9 @@
 //!   decodificador Opus; o `OggSource` do snapshot vendored tem (clean-room,
 //!   RFC 6716/7845) e entrega PCM planar por acesso aleatório — seek de graça.
 //!
-//! O PCM sai **entrelaçado f32** na taxa da fonte; quem converte para a taxa
-//! do device/stereo é o motor.
+//! O PCM sai **entrelaçado f32** na taxa da fonte, com a ordem dos canais que o
+//! decodificador entrega ([`Layout`]); quem converte para a taxa do device e para
+//! stereo é o motor.
 
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -28,10 +29,13 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
+use super::channels::Layout;
+
 /// Um pedaço de PCM decodificado (entrelaçado, na taxa da fonte).
 pub(super) struct Chunk {
     pub rate: u32,
-    pub channels: usize,
+    /// Which speaker each interleaved channel is.
+    pub layout: Layout,
     pub samples: Vec<f32>,
 }
 
@@ -189,7 +193,7 @@ impl AudioSource for SymphoniaSource {
                         // Ponto de retorno se um seek futuro for recusado.
                         self.last_pos = packet_ts as f64 / f64::from(spec.rate);
                     }
-                    return Ok(Some(Chunk { rate: spec.rate, channels: spec.channels.count().max(1), samples }));
+                    return Ok(Some(Chunk { rate: spec.rate, layout: Layout::from_symphonia(spec.channels), samples }));
                 }
                 Err(SymphoniaError::DecodeError(_)) => {
                     misses += 1;
@@ -274,7 +278,7 @@ impl AudioSource for OggOpusSource {
                 samples.push(chan.get(i).copied().unwrap_or(0.0));
             }
         }
-        Ok(Some(Chunk { rate: self.rate, channels: ch, samples }))
+        Ok(Some(Chunk { rate: self.rate, layout: Layout::from_filmcraft("Opus", ch), samples }))
     }
 
     fn seek(&mut self, secs: f64) -> Seeked {
@@ -505,34 +509,6 @@ fn scan_mpeg_audio_duration(path: &str) -> Option<f64> {
     (frames > 0 && seconds.is_finite() && seconds > 0.0).then_some(seconds)
 }
 
-/// Downmix/upmix para stereo entrelaçado.
-///
-/// 1 canal vira L=R; 2 canais passam direto; mais de 2 usa os dois primeiros
-/// (front L/R em WAV/SMPTE order) — não há matriz de surround na fase 2.
-pub(super) fn to_stereo(samples: &[f32], channels: usize) -> Vec<f32> {
-    match channels {
-        0 => Vec::new(),
-        1 => {
-            let mut out = Vec::with_capacity(samples.len() * 2);
-            for s in samples {
-                out.push(*s);
-                out.push(*s);
-            }
-            out
-        }
-        2 => samples.to_vec(),
-        n => {
-            let frames = samples.len() / n;
-            let mut out = Vec::with_capacity(frames * 2);
-            for i in 0..frames {
-                out.push(samples.get(i * n).copied().unwrap_or(0.0));
-                out.push(samples.get(i * n + 1).copied().unwrap_or(0.0));
-            }
-            out
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,7 +544,7 @@ mod tests {
         let mut channels = 0;
         let mut samples = Vec::new();
         while let Some(chunk) = src.next_chunk()? {
-            channels = chunk.channels;
+            channels = chunk.layout.count();
             samples.extend(chunk.samples);
         }
         Ok((rate, channels, samples, duration))
@@ -590,28 +566,6 @@ mod tests {
         assert_eq!(samples.len(), 4);
         assert!((samples[1] - 0.5).abs() < 1e-3, "{samples:?}");
         assert!((samples[2] + 0.5).abs() < 1e-3, "{samples:?}");
-    }
-
-    #[test]
-    fn downmix_mono_duplica() {
-        assert_eq!(to_stereo(&[0.5, -0.5], 1), vec![0.5, 0.5, -0.5, -0.5]);
-    }
-
-    #[test]
-    fn stereo_passa_direto() {
-        assert_eq!(to_stereo(&[1.0, 2.0, 3.0, 4.0], 2), vec![1.0, 2.0, 3.0, 4.0]);
-    }
-
-    #[test]
-    fn surround_usa_frontais() {
-        // 5.1 de mentira: frame = [L, R, C, LFE, Ls, Rs]
-        let input = [1.0, 2.0, 9.0, 8.0, 7.0, 6.0, 11.0, 12.0, 90.0, 80.0, 70.0, 60.0];
-        assert_eq!(to_stereo(&input, 6), vec![1.0, 2.0, 11.0, 12.0]);
-    }
-
-    #[test]
-    fn sem_canais_nao_estoura() {
-        assert!(to_stereo(&[], 0).is_empty());
     }
 
     /// Grava `bytes` num arquivo temporário com a extensão dada, numa pasta só dele.

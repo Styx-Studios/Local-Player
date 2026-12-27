@@ -19,6 +19,9 @@ decisions that govern the app.
 - **VFR** — the pipeline assumes the nominal rate the container declares.
 - **ASS** — basic (styles/colors/\an/outline); `\pos`/`\move`/`\fad`/karaoke/`\t`/drawings
   ignored (warnings on stderr); no line collision and no automatic wrapping.
+- **Surround output and unnamed layouts** — sound is always sent to two channels. A few streams do not say which
+  speaker is which where the player reads them: AAC with 8 channels (configurations 7 and 12 look alike), AC-3 with 4,
+  PCM with 3, 4, 5 or 7. Of these only the first two channels play (`src/engine/channels.rs`).
 - **Audio device hot-swap** — changing the output requires reopening the track/app.
 - **Gapless** — the playlist's auto-advance works, but without gapless outside MP3.
 - **Embedded subtitles** — text is supported (SRT/VTT/ASS from MKV and tx3g from MP4). Bitmap

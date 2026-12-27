@@ -30,6 +30,7 @@ use crate::metrics::Metrics;
 use crate::video::{Frame, Planes};
 
 use super::Clock;
+use super::channels::Layout;
 use super::decoder::{AudioSource, Chunk, Seeked};
 use super::error::EngineError;
 
@@ -147,14 +148,15 @@ impl AudioSource for MediaAudio {
         if channels == 0 || n == 0 {
             return Ok(None);
         }
-        // Planar → entrelaçado: o motor converte para stereo (`decoder::to_stereo`).
+        // Planar → entrelaçado: o motor converte para stereo (`Layout::to_stereo`).
         let mut samples = Vec::with_capacity(n * channels);
         for i in 0..n {
             for ch in &buf.channels {
                 samples.push(ch.get(i).copied().unwrap_or(0.0));
             }
         }
-        Ok(Some(Chunk { rate: self.rate, channels, samples }))
+        let codec = self.source.info().audio_streams.get(self.stream).map_or("", |s| s.codec.as_str());
+        Ok(Some(Chunk { rate: self.rate, layout: Layout::from_filmcraft(codec, channels), samples }))
     }
 
     fn seek(&mut self, secs: f64) -> Seeked {

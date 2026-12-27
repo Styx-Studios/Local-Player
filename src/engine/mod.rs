@@ -30,6 +30,7 @@
 //! (aviso não-fatal) e a faixa continua — nunca vira fim de faixa.
 
 mod audio_tracks;
+mod channels;
 mod decoder;
 mod diag;
 mod error;
@@ -834,7 +835,7 @@ fn decode_step(track: &mut Track) -> Result<Option<decoder::Chunk>, EngineError>
 }
 
 fn fill_pending(track: &mut Track, pending: &mut Pending, chunk: decoder::Chunk, device_rate: u32) {
-    let stereo = decoder::to_stereo(&chunk.samples, chunk.channels);
+    let stereo = chunk.layout.to_stereo(&chunk.samples);
     pending.reset();
     if chunk.rate == 0 || chunk.rate == device_rate {
         pending.data = stereo;

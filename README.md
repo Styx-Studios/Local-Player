@@ -41,6 +41,8 @@ assembly, so very large files (4K HEVC, for example) depend on hardware decoding
   to SDR with ITU-R BT.2390 (the peak comes from the file's MaxCLL or mastering metadata).
 - **Audio files:** MP3, FLAC, Opus, Vorbis, WAV, AIFF, M4A (AAC, ALAC).
 - **Audio inside video:** AAC, MP3, Opus, AC-3, E-AC-3, FLAC, Vorbis, PCM.
+- **Surround sound** is mixed down to two speakers: the centre and the surrounds go in 3 dB under the fronts, the
+  LFE stays out (ITU-R BS.775), and the whole is lowered so that it never clips.
 - **Subtitles:** external `.srt`, `.vtt`, `.ass` and `.ssa`, and text tracks inside MKV and MP4; see
   [Subtitles and audio tracks](#subtitles-and-audio-tracks).
 - **Several audio tracks** (dual audio in MKV and MP4): switch while it plays.
