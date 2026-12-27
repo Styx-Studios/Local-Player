@@ -679,49 +679,12 @@ fn run(rx: Receiver<(Asked, Cmd)>, mut events: Events, clock: Arc<Clock>, metric
 
         // Enquanto há faixa aberta, acorda a cada 10 ms para abastecer o ring;
         // parado, ou pausado com o ring cheio, dorme mais (comandos acordam na hora).
-        match rx.recv_timeout(st.rest()) {
-            Ok(first) => {
-                attend(std::iter::once(first).chain(rx.try_iter()).collect(), &mut st, &mut events, &clock, &metrics);
-            }
+        match waiting(&rx, st.rest()) {
+            Ok(queue) => attend(queue, &mut st, &mut events, &clock, &metrics),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-
-        let mut fail: Option<EngineError> = None;
-        let mut ended = false;
-        if let Some(s) = st.session.as_ref()
-            && let Some(t) = st.track.as_mut()
-            && t.audio.is_some()
-        {
-            st.fed = false;
-            if st.pending.done() {
-                match decode_step(t) {
-                    Ok(Some(chunk)) => fill_pending(t, &mut st.pending, chunk, s.rate),
-                    Ok(None) => {
-                        s.ring.set_eof(true);
-                        st.fed = true;
-                    }
-                    Err(e) => fail = Some(e),
-                }
-            }
-            if fail.is_none() && !st.pending.done() {
-                st.pending.pos += s.ring.push(st.pending.rest());
-                st.fed = !st.pending.done();
-            }
-            // The end of the place a seek is about to leave is not the end of the track.
-            if s.ring.take_ended() {
-                ended = !clock.leaping();
-            }
-        }
-
-        if ended && let Some(track) = st.track.as_ref() {
-            // Not by the clock of the window: a seek asked for just now has moved it, and the engine is still here.
-            fail = fail.or_else(|| cut_short(track, st.position()));
-        }
-        fail = fail.and_then(|why| go_on_silent(&mut st, &clock, &events, why));
-        if fail.is_some() || ended {
-            end_track(&mut st, &clock, &events, fail);
-        }
+        feed(&mut st, &events, &clock);
 
         if st.last_hint.elapsed() >= Duration::from_millis(250) {
             st.last_hint = Instant::now();
@@ -730,6 +693,50 @@ fn run(rx: Receiver<(Asked, Cmd)>, mut events: Events, clock: Arc<Clock>, metric
                 events.send(Event::PositionHint { position: st.position(), duration });
             }
         }
+    }
+}
+
+/// The commands there are, waiting up to `rest` for the first: all that came while the engine was busy.
+fn waiting(rx: &Receiver<(Asked, Cmd)>, rest: Duration) -> Result<Vec<(Asked, Cmd)>, RecvTimeoutError> {
+    rx.recv_timeout(rest).map(|first| std::iter::once(first).chain(rx.try_iter()).collect())
+}
+
+/// Decodes one more piece of the sound when there is room for it, and ends the track when all of it was heard.
+fn feed(st: &mut EngineState, events: &Events, clock: &Clock) {
+    let mut fail: Option<EngineError> = None;
+    let mut ended = false;
+    if let Some(s) = st.session.as_ref()
+        && let Some(t) = st.track.as_mut()
+        && t.audio.is_some()
+    {
+        st.fed = false;
+        if st.pending.done() {
+            match decode_step(t) {
+                Ok(Some(chunk)) => fill_pending(t, &mut st.pending, chunk, s.rate),
+                Ok(None) => {
+                    s.ring.set_eof(true);
+                    st.fed = true;
+                }
+                Err(e) => fail = Some(e),
+            }
+        }
+        if fail.is_none() && !st.pending.done() {
+            st.pending.pos += s.ring.push(st.pending.rest());
+            st.fed = !st.pending.done();
+        }
+        // The end of the place a seek is about to leave is not the end of the track.
+        if s.ring.take_ended() {
+            ended = !clock.leaping();
+        }
+    }
+
+    if ended && let Some(track) = st.track.as_ref() {
+        // Not by the clock of the window: a seek asked for just now has moved it, and the engine is still here.
+        fail = fail.or_else(|| cut_short(track, st.position()));
+    }
+    fail = fail.and_then(|why| go_on_silent(st, clock, events, why));
+    if fail.is_some() || ended {
+        end_track(st, clock, events, fail);
     }
 }
 
@@ -1528,6 +1535,61 @@ mod tests {
         let of_the_file = vec![play("a"), Cmd::Pause, Cmd::Seek(1.0), Cmd::AudioStream(1), Cmd::Resume, Cmd::Seek(2.0), Cmd::AudioStream(0)];
         assert_eq!(left(of_the_file), ["0: a", "4: resume", "5: seek 2", "6: stream 0"]);
         assert!(left(Vec::new()).is_empty());
+    }
+
+    /// They are all taken at once: one at a time, each would be done.
+    #[test]
+    fn what_piled_up_is_taken_together() {
+        let (tx, rx) = channel();
+        assert!(matches!(waiting(&rx, Duration::ZERO), Err(RecvTimeoutError::Timeout)));
+        for n in 0..30 {
+            tx.send((Asked { of: 1, leap: n }, Cmd::Seek(n as f64))).expect("the engine is there");
+        }
+        assert_eq!(waiting(&rx, Duration::ZERO).map(|queue| queue.len()), Ok(30));
+        drop(tx);
+        assert!(matches!(waiting(&rx, Duration::ZERO), Err(RecvTimeoutError::Disconnected)));
+    }
+
+    /// The sound of a file that declares 10 s, heard to the last sample there is of it.
+    #[test]
+    fn a_sound_that_stops_half_way_fails_and_a_whole_one_ends() {
+        struct Seconds(usize);
+        impl decoder::AudioSource for Seconds {
+            fn next_chunk(&mut self) -> Result<Option<decoder::Chunk>, decoder::NoSound> {
+                let Some(left) = self.0.checked_sub(1) else { return Ok(None) };
+                self.0 = left;
+                Ok(Some(decoder::Chunk { rate: 8_000, layout: channels::Layout::unknown(2), samples: vec![0.0; 16_000] }))
+            }
+            fn seek(&mut self, _: f64) -> decoder::Seeked {
+                decoder::Seeked { position: 0.0, warning: None }
+            }
+            fn duration(&self) -> Option<f64> {
+                Some(10.0)
+            }
+            fn sample_rate(&self) -> u32 {
+                8_000
+            }
+            fn declared(&self) -> Option<f64> {
+                Some(10.0)
+            }
+        }
+        for (seconds, whole) in [(4, false), (10, true)] {
+            let (events, rx) = events();
+            let ring = Arc::new(SampleRing::new(8_000, 8_000));
+            ring.set_paused(false);
+            let mut st = state_with_fake_track();
+            st.session = Some(output::Output { ring: ring.clone(), rate: 8_000 });
+            st.track.iter_mut().for_each(|track| track.audio = Some(AudioPart { source: Box::new(Seconds(seconds)), resampler: None }));
+            let (mut epoch, mut out) = (ring.epoch(), [0.0; 1_600]);
+            for _ in 0..1_000 {
+                feed(&mut st, &events, &Clock::default());
+                ring.fill(&mut out, &mut epoch);
+            }
+            drop(events);
+            let said: Vec<Event> = rx.try_iter().map(|sent| sent.event).collect();
+            assert_eq!(matches!(said.last(), Some(Event::TrackEnded)), whole, "{seconds} s: {said:?}");
+            assert_eq!(matches!(said.last(), Some(Event::TrackFailed)), !whole, "{seconds} s: {said:?}");
+        }
     }
 
     /// A file that is no longer the last one asked for is left half way, and nothing of it is opened.
