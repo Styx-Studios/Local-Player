@@ -633,6 +633,38 @@ pub(super) mod tests {
         assert!((samples[2] + 0.5).abs() < 1e-3, "{samples:?}");
     }
 
+    /// The same for a file of sound alone, whose mask says which channel is the centre.
+    #[test]
+    fn the_centre_of_a_file_of_sound_is_heard_on_both_sides() {
+        let frames = 64u32;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((60 + frames * 12).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(40u32.to_le_bytes());
+        // WAVE_FORMAT_EXTENSIBLE, 5.1: the mask has the six first speakers.
+        for word in [0xFFFEu16, 6] {
+            wav.extend(word.to_le_bytes());
+        }
+        wav.extend(48_000u32.to_le_bytes());
+        wav.extend((48_000u32 * 12).to_le_bytes());
+        for word in [12u16, 16, 22, 16] {
+            wav.extend(word.to_le_bytes());
+        }
+        wav.extend(0x3Fu32.to_le_bytes());
+        wav.extend([1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71]);
+        wav.extend(b"data");
+        wav.extend((frames * 12).to_le_bytes());
+        for _ in 0..frames {
+            for sample in [0i16, 0, 16_384, 0, 0, 0] {
+                wav.extend(sample.to_le_bytes());
+            }
+        }
+        let path = temp_media("wav", &wav).display().to_string();
+        let chunk = open(&path, &file(&path)).expect("a WAV").next_chunk().expect("it decodes").expect("a chunk");
+        let stereo = chunk.layout.to_stereo(&chunk.samples);
+        assert!(!stereo.is_empty() && stereo.iter().all(|sample| *sample > 0.1), "{:?}", stereo.first());
+    }
+
     /// Grava `bytes` num arquivo temporário com a extensão dada, numa pasta só dele.
     fn temp_media(ext: &str, bytes: &[u8]) -> std::path::PathBuf {
         let path = crate::scratch::folder("media").join(format!("media.{ext}"));

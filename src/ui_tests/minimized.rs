@@ -8,7 +8,7 @@ use crate::engine::{EngineError, ErrorKind, Event, PlayerEngine, Transport, Vide
 fn logic(app: &mut PlayerApp, minimized: bool) {
     let mut input = egui::RawInput::default();
     input.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(minimized);
-    let _ = egui::Context::default().run_logic(&input, |ctx| app.step(ctx));
+    let _ = egui::Context::default().run_logic(&input, |ctx| eframe::App::logic(app, ctx, &mut eframe::Frame::_new_kittest()));
 }
 
 /// The end of a file comes: the next one starts, and the position of the first is saved, as with the window open.

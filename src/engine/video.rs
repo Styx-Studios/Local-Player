@@ -729,6 +729,33 @@ mod tests {
         clock
     }
 
+    /// The speech of a 5.1 film is in the centre: it leaves the container with the layout that sends it to both sides.
+    #[test]
+    fn the_centre_of_a_film_is_heard_on_both_sides() {
+        struct Speech(filmcraft_media::MediaInfo);
+        impl filmcraft_media::MediaSource for Speech {
+            fn info(&self) -> &filmcraft_media::MediaInfo {
+                &self.0
+            }
+            fn video_frame(&self, _: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
+                Err(MediaError::NoStream("video"))
+            }
+            fn audio(&self, _: i64, frames: usize, rate: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
+                let mut sound = filmcraft_frame::AudioBuffer::silence(rate, 6, frames);
+                sound.channels[2].fill(0.5);
+                Ok(sound)
+            }
+        }
+        let mut info = open_path(&y4m_no_temp(32, 24, 1, "speech")).expect("a small video").info().clone();
+        let codec = "AAC-LC".to_owned();
+        info.audio_streams =
+            vec![filmcraft_media::AudioStreamInfo { label: Default::default(), sample_rate: 48_000, channels: 6, codec, bits_per_sample: None }];
+        let mut sound = MediaAudio::open(Arc::new(Speech(info)), 0, 48_000, 1.0).expect("a sound");
+        let chunk = sound.next_chunk().expect("it decodes").expect("a chunk");
+        let stereo = chunk.layout.to_stereo(&chunk.samples);
+        assert!(!stereo.is_empty() && stereo.iter().all(|sample| *sample > 0.1), "{:?}", stereo.first());
+    }
+
     /// A film with no file: the time only passes while it decodes, and each picture says which it is.
     struct Film {
         info: filmcraft_media::MediaInfo,
@@ -802,6 +829,28 @@ mod tests {
         }
     }
 
+    /// A keyframe every 4 s.
+    struct Keyframes(Film);
+    impl filmcraft_media::MediaSource for Keyframes {
+        fn info(&self) -> &filmcraft_media::MediaInfo {
+            self.0.info()
+        }
+        fn video_frame(&self, request: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
+            let n = (request.time.seconds() * Film::FPS + 0.01) as usize;
+            if n % 100 == 0 {
+                // It starts again here.
+                *self.0.next.lock().unwrap() = n;
+            }
+            self.0.video_frame(request)
+        }
+        fn audio(&self, _: i64, _: usize, _: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
+            Err(MediaError::NoStream("audio"))
+        }
+        fn keyframe_between(&self, after: Tick, until: Tick) -> Option<Tick> {
+            Some(Tick::from_seconds_f64((until.seconds() / 4.0).floor() * 4.0)).filter(|at| *at > after)
+        }
+    }
+
     fn play(film: &Arc<Film>, start: f64) -> (VideoPipeline, Arc<Metrics>) {
         let source: SharedSource = film.clone();
         let info = VideoInfo::from_media(film.info()).expect("video");
@@ -852,27 +901,6 @@ mod tests {
     /// what it shows there is the keyframe.
     #[test]
     fn a_very_slow_decoder_goes_to_the_keyframes() {
-        /// A keyframe every 4 s.
-        struct Keyframes(Film);
-        impl filmcraft_media::MediaSource for Keyframes {
-            fn info(&self) -> &filmcraft_media::MediaInfo {
-                self.0.info()
-            }
-            fn video_frame(&self, request: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
-                let n = (request.time.seconds() * Film::FPS + 0.01) as usize;
-                if n % 100 == 0 {
-                    // It starts again here.
-                    *self.0.next.lock().unwrap() = n;
-                }
-                self.0.video_frame(request)
-            }
-            fn audio(&self, _: i64, _: usize, _: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
-                Err(MediaError::NoStream("audio"))
-            }
-            fn keyframe_between(&self, after: Tick, until: Tick) -> Option<Tick> {
-                Some(Tick::from_seconds_f64((until.seconds() / 4.0).floor() * 4.0)).filter(|at| *at > after)
-            }
-        }
         let film = Arc::new(Keyframes(Film { needed: 1, ..Film::new("keyframes", 120.0, 2.0 / Film::FPS) }));
         let source: SharedSource = film.clone();
         let info = VideoInfo::from_media(film.info()).expect("video");
@@ -1047,13 +1075,15 @@ mod tests {
         }
     }
 
-    /// After a seek the first picture is the one that was asked for, with the clock already past it.
+    /// After a seek the first picture is the one that was asked for, with the clock already past it and past a keyframe.
     #[test]
     fn a_seek_shows_the_picture_it_asked_for() {
-        let film = Arc::new(Film::new("exact", 60.0, 0.5));
-        let (mut pipeline, _) = play(&film, 0.0);
+        let film = Arc::new(Keyframes(Film::new("exact", 60.0, 0.5)));
+        let source: SharedSource = film.clone();
+        let info = VideoInfo::from_media(film.info()).expect("video");
+        let mut pipeline = spawn(&source, info, true, 0.0, Arc::new(Metrics::new()), film.0.clock.clone()).expect("a thread");
         assert!(matches!(next_message(&pipeline), VideoMsg::Frame { .. }));
-        film.clock.publish(33.0);
+        film.0.clock.publish(41.0);
         pipeline.seek(30.0);
         let generation = pipeline.generation;
         let first = loop {

@@ -356,6 +356,14 @@ fn a_file_that_is_still_opening_keeps_its_position() {
     app.select(1);
     drop(app);
     assert_eq!((saved_position(&folder, FILM), saved_position(&folder, OTHER)), (Some(100.0), Some(300.0)));
+
+    // One that was never played does not get a position either.
+    let folder = scratch("opening-new");
+    let mut app = playing(&folder, FILM, 100.0);
+    app.playlist.files.push(OTHER.into());
+    app.select(1);
+    drop(app);
+    assert_eq!((saved_position(&folder, FILM), saved_position(&folder, OTHER)), (Some(100.0), None));
 }
 
 fn drain(app: &mut PlayerApp) {
