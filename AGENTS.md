@@ -153,6 +153,7 @@ cargo build --locked                       # debug
 cargo test --locked                        # tests
 cargo xtask ci                             # the local gate: the same as CI (fmt, clippy, build, assets, layers, tests, cargo-deny,
                                            # local-libs mirrors)
+                                           # except the tests of libs/filmcraft, which only the CI runs: see ci.yml
 cargo xtask assets                         # every image/icon/font file is attributed in assets/ATTRIBUTION.md; no Adobe assets
 cargo xtask layers                         # the crate layering rule (xtask/src/layers.rs)
 cargo xtask version set X.Y.Z              # bump (Cargo.toml + lock); release.sh runs it
