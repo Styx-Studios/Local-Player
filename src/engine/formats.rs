@@ -32,42 +32,63 @@ pub fn is_transport_stream(path: &Path) -> bool {
     read.is_ok() && mpeg::sniff(&head)
 }
 
+/// The mark of a container that only [`Reader::Container`] has.
+fn is_container(head: &[u8]) -> bool {
+    mkv::sniff(head) || avi::sniff(head) || mpeg::sniff(head) || mxf::sniff(head) || apv::sniff(head) || y4m::sniff(head)
+}
+
+/// The mark of a file of sound. MPEG audio with no tag has none.
+fn is_sound(head: &[u8]) -> bool {
+    [&b"ID3"[..], b"fLaC", b"OggS", b"FORM", b"RIFF"].iter().any(|mark| head.starts_with(mark)) && !is_container(head)
+}
+
 /// The reader to try first, and the other one.
 fn order(head: &[u8], ext: &str) -> [Reader; 2] {
     let mp4 = mp4::sniff(head);
-    let container = mp4 || mkv::sniff(head) || avi::sniff(head) || mpeg::sniff(head) || mxf::sniff(head) || apv::sniff(head) || y4m::sniff(head);
-    let sound = head.starts_with(b"ID3")
-        || head.starts_with(b"fLaC")
-        || head.starts_with(b"OggS")
-        || head.starts_with(b"FORM")
-        || head.starts_with(b"RIFF") && !container;
     let container = if mp4 {
         // The same container for both: the sound reader has the ALAC that the other one lacks.
         !matches!(ext, "m4a" | "m4b")
     } else {
-        container || !sound && matches!(ext, "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "m2ts" | "mts" | "ts" | "mpg" | "mpeg")
+        is_container(head)
+            || !is_sound(head) && matches!(ext, "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "m2ts" | "mts" | "ts" | "mpg" | "mpeg")
     };
     if container { [Reader::Container, Reader::Sound] } else { [Reader::Sound, Reader::Container] }
 }
 
 /// Opens `file` with the reader its content asks for and, when that one can't, with the other (AAC in 5.1 in an `.m4a`,
-/// ALAC in an `.mp4`). When neither can, the reason is the first one's.
+/// ALAC in an `.mp4`). When neither can, the reason is the first one's, unless that one only looked for something it knows
+/// and found nothing.
 pub(super) fn open<T>(path: &str, file: &MediaFile, mut with: impl FnMut(Reader) -> Result<T, EngineError>) -> Result<T, EngineError> {
     let head = file.head(HEAD).map_err(|e| EngineError::Open(format!("{path}: {e}")))?;
     let [first, other] = order(&head, &extension(path));
-    match with(first) {
-        Err(why @ (EngineError::Open(_) | EngineError::Unsupported(_))) => with(other).map_err(|_| why),
-        done => done,
+    let why = match with(first) {
+        Err(why @ (EngineError::Open(_) | EngineError::Unsupported(_))) => why,
+        done => return done,
+    };
+    // The sound reader looks for MPEG audio anywhere in a file, and finds what looks like it inside a film.
+    if is_container(&head) {
+        return Err(why);
     }
+    with(other).map_err(|no| match no {
+        EngineError::Unsupported(_) if first == Reader::Sound && !head.is_empty() && !is_sound(&head) => no,
+        _ => why,
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::error::ErrorKind;
     use super::super::file::Wanted;
     use super::*;
 
     fn transport_stream() -> Vec<u8> {
         (0..188 * 20).map(|n| if n % 188 == 0 { 0x47 } else { 0xFF }).collect()
+    }
+
+    fn file(name: &str, bytes: &[u8]) -> MediaFile {
+        let path = crate::scratch::folder("formats").join(name);
+        std::fs::write(&path, bytes).unwrap();
+        MediaFile::open(&path, Wanted::default()).unwrap()
     }
 
     /// A file with the wrong extension opens all the same.
@@ -113,9 +134,7 @@ mod tests {
 
     #[test]
     fn the_other_reader_is_tried_and_the_first_reason_stays() {
-        let path = crate::scratch::folder("formats").join("a.mp4");
-        std::fs::write(&path, b"\0\0\0\x18ftypisom\0\0\0\0isommp42").unwrap();
-        let file = MediaFile::open(&path, Wanted::default()).unwrap();
+        let file = file("a.mp4", b"\0\0\0\x18ftypisom\0\0\0\0isommp42");
         let open = |answer: fn(Reader) -> Result<Reader, EngineError>| {
             let mut tried = Vec::new();
             let done = open("a.mp4", &file, |reader| {
@@ -130,5 +149,31 @@ mod tests {
         assert_eq!(open(refused), (Err(EngineError::Open("Container".into()).to_string()), 2));
         let (too_large, tried) = open(|_| Err(EngineError::TooLarge("16384×16384".into())));
         assert!(too_large.is_err() && tried == 1, "the other reader would not make it smaller");
+    }
+
+    /// Interlaced H.264 in a transport stream: the sound reader took it for MPEG audio, and the window said it was damaged.
+    #[test]
+    fn a_film_that_is_refused_is_not_opened_as_sound() {
+        let mut tried = Vec::new();
+        let refused = open("a.ts", &file("a.ts", &transport_stream()), |reader| {
+            tried.push(reader);
+            if reader == Reader::Sound { Ok(()) } else { Err(EngineError::Unsupported("interlaced".into())) }
+        });
+        assert!(matches!(refused, Err(EngineError::Unsupported(why)) if why == "interlaced"));
+        assert_eq!(tried, [Reader::Container]);
+    }
+
+    /// AC-3, DTS, WMV: no reader knows them, and that is what is said, not that the file could not be read.
+    #[test]
+    fn a_format_nobody_knows_is_not_a_damaged_file() {
+        let kind = |name: &str, bytes: &[u8]| {
+            let said = open::<()>(name, &file(name, bytes), |reader| {
+                Err(if reader == Reader::Sound { EngineError::Open("end of stream".into()) } else { EngineError::Unsupported("unrecognised".into()) })
+            });
+            said.expect_err("refused").kind()
+        };
+        assert_eq!(kind("a.ac3", &[0x0B, 0x77, 1, 2, 3, 4]), ErrorKind::Unsupported);
+        assert_eq!(kind("a.flac", b"fLaC\0\0\0\x22"), ErrorKind::Open, "it is one, and it was cut");
+        assert_eq!(kind("a.mp3", b""), ErrorKind::Open);
     }
 }
