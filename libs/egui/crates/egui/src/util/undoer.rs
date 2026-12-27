@@ -125,6 +125,21 @@ where
         !self.redos.is_empty() && self.undos.back() == Some(current_state)
     }
 
+    /// The state fed last: the latest undo point, or the change since then.
+    pub(crate) fn latest_state(&self) -> Option<&State> {
+        match &self.flux {
+            Some(flux) => Some(&flux.latest_state),
+            None => self.undos.back(),
+        }
+    }
+
+    /// Forget every undo and redo, keeping the settings.
+    pub(crate) fn forget(&mut self) {
+        self.undos.clear();
+        self.redos.clear();
+        self.flux = None;
+    }
+
     /// Return true if the state is currently changing
     pub fn is_in_flux(&self) -> bool {
         self.flux.is_some()

@@ -6,7 +6,7 @@ use epaint::text::cursor::CCursor;
 use crate::mutex::Mutex;
 
 use crate::{
-    Context, IMEPurpose, Id, Vec2,
+    Context, IMEPurpose, Id, Vec2, ViewportId,
     output::{IMESurroundingText, ImeChangeCause},
     text_selection::{CCursorRange, TextCursorState},
 };
@@ -48,6 +48,34 @@ pub struct TextEditState {
     /// Wrapped in Arc for cheaper clones.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) undoer: Arc<Mutex<TextEditUndoer>>,
+
+    /// The last pass that handled input with the focus, while the focus stays: an editing session.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    undo_session: Option<UndoPass>,
+
+    /// Has the application replaced the text during the session?
+    #[cfg_attr(feature = "serde", serde(skip))]
+    undo_replaced: UndoReplaced,
+
+    /// In the last pass a pointer button was down, or released, that was not pressed on the field.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    undo_press_elsewhere: bool,
+
+    /// The history ends with an edit of [`Self::record_edit`], not yet an undo point.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    undo_recorded: bool,
+
+    /// The field was last shown as a password field.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    undo_password_field: bool,
+
+    /// The history has text typed in a password field.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    undo_has_password: bool,
+
+    /// The application set the history itself, and no input was handled since.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    undo_set_by_app: bool,
 
     // Text offset within the widget area.
     // Used for sensing and singleline text clipping.
@@ -118,6 +146,23 @@ pub struct TextEditState {
     pub(crate) ime_cause_receipt_chain: Option<ImeReceiptChain>,
 }
 
+/// A pass of a viewport, as [`Context::cumulative_pass_nr`] counts them.
+pub(crate) type UndoPass = (ViewportId, u64);
+
+/// Whether the history may hold another text because the application replaced it under the focus.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum UndoReplaced {
+    #[default]
+    No,
+
+    /// Right before the last pass of the session: it matters only if the session ends there.
+    LastPass,
+
+    /// During a press outside of the field: it matters until the session ends. The focus leaves on a
+    /// click, so when the button is released, or not at all if the press was too long or a drag.
+    ByPress,
+}
+
 impl TextEditState {
     pub fn load(ctx: &Context, id: Id) -> Option<Self> {
         ctx.data_mut(|d| d.get_persisted(id))
@@ -131,13 +176,167 @@ impl TextEditState {
         self.undoer.lock().clone()
     }
 
-    #[expect(clippy::needless_pass_by_ref_mut)] // Intentionally hide interiority of mutability
+    /// Replace the undo history. It is taken to belong to the text the field shows next, even if
+    /// that text is not its latest state.
     pub fn set_undoer(&mut self, undoer: TextEditUndoer) {
         *self.undoer.lock() = undoer;
+        self.undo_has_password = false;
+        self.undo_replaced = UndoReplaced::No;
+        self.undo_set_by_app = true;
     }
 
+    /// Forget the undo history.
+    ///
+    /// Needed only when the application puts another text (another item, another document) in a
+    /// field that keeps the focus and is shown in every pass: that looks like the application
+    /// changing the text being typed. In every other case [`crate::TextEdit`] does it by itself.
     pub fn clear_undoer(&mut self) {
         self.set_undoer(TextEditUndoer::default());
+    }
+
+    /// Tell the field `id` that the application itself edited its text, from `before` to `after`:
+    /// a button that inserts something, for example.
+    ///
+    /// The edit becomes one undo step. Without this call the field takes a text changed while it did
+    /// not have the focus for another item's, and drops its history. If `before` is not the text the
+    /// field left, only this edit can be undone. If the field then shows a text other than `after`,
+    /// nothing can. Does nothing for a [`crate::TextEdit::password`] field or one never shown.
+    ///
+    /// `before` must be the field's own text: undo shows it again.
+    ///
+    /// While a pointer button pressed outside of the field is down (dragging over cells to point at
+    /// them, for example), record every change, in each pass of the drag. A single one left out looks
+    /// like another item's text, and the whole history is dropped when the focus leaves. Each recorded
+    /// change is one undo step, within the limit of [`crate::util::undoer::Settings::max_undos`].
+    ///
+    /// The state is stored by this call: load it after, not before, to also move the cursor.
+    ///
+    /// This locks the [`Context`], so calling it inside a closure given to one of its accessors
+    /// (`ui.input_mut(…)`, `ctx.data_mut(…)`) deadlocks.
+    pub fn record_edit(ctx: &Context, id: Id, before: &str, after: &str) {
+        let Some(mut state) = Self::load(ctx, id) else {
+            return;
+        };
+        if state.undo_password_field || before == after {
+            return;
+        }
+        if state.take_is_other_text(before) {
+            state.forget_undo_history();
+        }
+        let time = ctx.input(|i| i.time);
+        let before = state.undo_state(before);
+        state.undoer.lock().add_undo(&before);
+        state.feed_undoer(time, after);
+        state.undo_recorded = true;
+        state.store(ctx, id);
+    }
+
+    /// Is `text` not the one the history ends with? Never so for a history the application just set.
+    fn take_is_other_text(&mut self, text: &str) -> bool {
+        !core::mem::take(&mut self.undo_set_by_app)
+            && self
+                .undoer
+                .lock()
+                .latest_state()
+                .is_some_and(|(_, latest)| latest != text)
+    }
+
+    /// Call before `text` is edited: drops the history if it is of another text.
+    ///
+    /// `pass` is the current one if the widget has the focus, `None` for an edit without it. A
+    /// session starts when the focus arrives and when the widget comes back after a pass it was
+    /// not shown in. The text is then expected to be the one the history ends with. Within a
+    /// session a different text is the application completing or formatting what is typed.
+    pub(crate) fn begin_undo_pass(
+        &mut self,
+        text: &str,
+        password: bool,
+        pass: Option<UndoPass>,
+        gained_focus: bool,
+    ) {
+        let session_goes_on = match (self.undo_session, pass) {
+            (Some((last_viewport, last)), Some((viewport, pass))) => {
+                last_viewport == viewport
+                    && (last == pass || (last.checked_add(1) == Some(pass) && !gained_focus))
+            }
+            _ => false,
+        };
+        let is_other_text = self.take_is_other_text(text);
+        if !session_goes_on {
+            if is_other_text
+                || password
+                || self.undo_has_password
+                || self.undo_replaced != UndoReplaced::No
+            {
+                self.forget_undo_history();
+            }
+            self.undo_replaced = UndoReplaced::No;
+        } else if self.undo_replaced != UndoReplaced::ByPress {
+            self.undo_replaced = if is_other_text {
+                UndoReplaced::LastPass
+            } else {
+                UndoReplaced::No
+            };
+        }
+        if core::mem::take(&mut self.undo_recorded) && !self.cursor.is_empty() {
+            // Only now: with the cursor of before the edit, the first undo would just move it back.
+            let recorded = self.undo_state(text);
+            self.undoer.lock().add_undo(&recorded);
+        }
+        self.undo_has_password |= password;
+        self.undo_session = pass;
+    }
+
+    /// Call at the end of every pass, with that pass if the widget still has the focus.
+    ///
+    /// The end of a session drops the history of a password field, and the history of a text the
+    /// application replaced right before the session's last pass or during a press outside of the
+    /// field (`press_elsewhere`, the pass of the release included): another item was picked, on the
+    /// press, on a drag or on the click, and the focus leaves later than the text.
+    pub(crate) fn end_undo_pass(
+        &mut self,
+        password: bool,
+        pass: Option<UndoPass>,
+        press_elsewhere: bool,
+    ) {
+        // The text may have been replaced after the field was shown in the last pass.
+        let pressed = core::mem::replace(&mut self.undo_press_elsewhere, press_elsewhere);
+        self.undo_password_field = password;
+        if pass.is_some() && self.undo_session == pass {
+            if self.undo_replaced == UndoReplaced::LastPass && (press_elsewhere || pressed) {
+                self.undo_replaced = UndoReplaced::ByPress;
+            }
+            return;
+        }
+        if password || self.undo_has_password || self.undo_replaced != UndoReplaced::No {
+            self.forget_undo_history();
+        }
+        self.undo_replaced = UndoReplaced::No;
+        self.undo_session = None;
+    }
+
+    /// Feed the history with the text around an edit made outside of the keyboard events.
+    pub(crate) fn feed_undoer(&self, time: f64, text: &str) {
+        let state = self.undo_state(text);
+        self.undoer.lock().feed_state(time, &state);
+    }
+
+    /// `text` with the cursor, for the history.
+    ///
+    /// The cursor may still be that of a longer text. Past the end of `text` it would never compare
+    /// equal to the one the field shows, which is clamped, and every undo would stop there.
+    fn undo_state(&self, text: &str) -> (CCursorRange, String) {
+        let mut cursor_range = self.cursor.char_range().unwrap_or_default();
+        let end = CCursor::new(text.chars().count()).index;
+        for cursor in [&mut cursor_range.primary, &mut cursor_range.secondary] {
+            cursor.index = cursor.index.min(end);
+        }
+        (cursor_range, text.to_owned())
+    }
+
+    fn forget_undo_history(&mut self) {
+        self.undoer.lock().forget();
+        self.undo_has_password = false;
     }
 
     /// The IME composition under way: the character range of the pre-edit (marked) text in the

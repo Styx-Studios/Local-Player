@@ -64,6 +64,14 @@ type LayouterFn<'t> = &'t mut dyn FnMut(&Ui, &dyn TextBuffer, f32) -> Arc<Galley
 /// }
 /// ```
 ///
+/// ## Undo
+/// The undo history belongs to the text, not only to the [`Id`]: a field that gets the focus, or comes
+/// back after a pass it was not shown in, with another text than the one it left starts a new history.
+/// If you put another item's text in a field that keeps the focus and is shown in every pass, call
+/// [`TextEditState::clear_undoer`]. If you edit the text yourself (a button that inserts something), call
+/// [`TextEditState::record_edit`] to keep the history. A [`TextEdit::password`] field drops its history when
+/// it loses the focus.
+///
 /// ## Advanced usage
 /// See [`TextEdit::show`].
 ///
@@ -652,6 +660,7 @@ impl<'t> TextEdit<'t> {
             }
         }
 
+        let undo_pass = (ui.ctx().viewport_id(), ui.ctx().cumulative_pass_nr());
         let mut text_changed = false;
 
         let mut handle_events = |ui: &Ui,
@@ -659,6 +668,12 @@ impl<'t> TextEdit<'t> {
                                  layouter: LayouterFn<'_>,
                                  wrap_width,
                                  text: &mut dyn TextBuffer| {
+            let (has_focus, gained_focus) =
+                ui.memory(|mem| (mem.has_focus(id), mem.gained_focus(id)));
+            if interactive && has_focus {
+                state.begin_undo_pass(text.as_str(), password, Some(undo_pass), gained_focus);
+            }
+
             // Assistive technologies set the whole value without focusing the field first
             // (e.g. UI Automation's `ValuePattern.SetValue`), so this can't wait for focus
             // like the keyboard events below.
@@ -672,6 +687,11 @@ impl<'t> TextEdit<'t> {
                     ui.memory_mut(|memory| memory.interrupt_ime());
                 }
                 state.cursor_purpose = TextEditCursorPurpose::Selection;
+                if !has_focus {
+                    state.begin_undo_pass(text.as_str(), password, None, false);
+                }
+                let time = ui.input(|i| i.time);
+                state.feed_undoer(time, text.as_str());
                 let everything = CCursorRange::select_all_str(text.as_str());
                 let ccursor =
                     insert_replacing_selection(text, &everything, &value, multiline, char_limit);
@@ -679,6 +699,7 @@ impl<'t> TextEdit<'t> {
                 state
                     .cursor
                     .set_char_range(Some(CCursorRange::one(ccursor)));
+                state.feed_undoer(time, text.as_str());
                 state.note_ime_application_change(ime_frame_nr);
                 text_changed = true;
             }
@@ -953,6 +974,12 @@ impl<'t> TextEdit<'t> {
             let ccursor = galley.cursor_from_pos(
                 pos - inner_rect.min + state.text_offset + vec2(galley.rect.left(), 0.0),
             );
+            if cursor_range.is_none() {
+                // The focus only arrives now: this pass's events were not for this field.
+                state.begin_undo_pass(text.as_str(), password, None, false);
+            }
+            let time = ui.input(|i| i.time);
+            state.feed_undoer(time, text.as_str());
             let ccursor = insert_replacing_selection(
                 text,
                 &CCursorRange::one(ccursor),
@@ -964,6 +991,7 @@ impl<'t> TextEdit<'t> {
             state
                 .cursor
                 .set_char_range(Some(CCursorRange::one(ccursor)));
+            state.feed_undoer(time, text.as_str());
             state.cursor_purpose = TextEditCursorPurpose::Selection;
             state.note_ime_application_change(ime_frame_nr);
             state.last_interaction_time = ui.input(|i| i.time);
@@ -1149,6 +1177,11 @@ impl<'t> TextEdit<'t> {
                     ));
             }
         }
+
+        let has_focus = ui.memory(|mem| mem.has_focus(id));
+        let press_elsewhere = response.interact_pointer_pos().is_none()
+            && ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
+        state.end_undo_pass(password, has_focus.then_some(undo_pass), press_elsewhere);
 
         state.clone().store(ui.ctx(), id);
 

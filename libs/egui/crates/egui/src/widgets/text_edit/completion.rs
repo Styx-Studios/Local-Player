@@ -379,9 +379,11 @@ impl<'a> CompletionPopup<'a> {
             .filter(|&i| i < suggestions.len())
             .map(|i| suggestions.swap_remove(i));
         if let Some(accepted) = &accepted {
+            let before = text.as_str().to_owned();
             text.delete_char_range(word_range.clone());
             let mut ccursor = CCursor::new(word_range.start);
             text.insert_text_at(&mut ccursor, &accepted.insert, usize::MAX);
+            TextEditState::record_edit(ui.ctx(), id, &before, text.as_str());
 
             let mut text_edit_state = TextEditState::load(ui.ctx(), id).unwrap_or_default();
             text_edit_state

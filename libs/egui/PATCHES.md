@@ -64,6 +64,7 @@ have their own numbers (`S<n>`), so they never collide with the upstream's `E<n>
 |---|---|---|---|---|---|
 | S1 | 2026-11-19 (called E22 in the suite before the upstream took that number) | egui | the window title bar's close X paints the hover/press background (`weak_bg_fill`) like any other button | not proposed | suite shell (dialog X with hover) |
 | S2 | 2026-12-23 | eframe, egui-winit | Windows: `App::on_session_end` when the user signs out or the system shuts down, followed by the save a close does, on disk before Windows gets its answer; needs winit W45. See below | not proposed | whole suite: work since the last autosave, and eframe's own storage, were lost at sign-out |
+| S3 | 2026-12-26 | egui | `TextEdit`: the undo history of one text never comes into another put behind the same id, and a password field drops its history when it loses the focus. See below | not proposed | whole suite: `Ctrl+Z` brought the text of the previous note, cell or entry, or a password, into the current one |
 
 ### S2: the end of the Windows session
 
@@ -133,6 +134,71 @@ without W45: to build here, give cargo the vendored one
 its painter, from the message to the window geometry and the app's data on disk. wgpu uses the software
 adapter of Windows (feature `wgpu`, for its DX12 backend); glow needs an OpenGL driver, and without one
 (the CI) its test prints `NOT TESTED` and passes.
+
+### S3: the undo history belongs to the text
+
+`TextEditState` keeps the undo history by `Id`, and nothing dropped it when the application put another
+text (another note, cell, entry, a locked vault) behind the same id. No app has to call anything for the old
+text to stay out. To keep the undo across an edit of its own, made while the field does not have the focus,
+an app calls `TextEditState::record_edit` (6 below).
+
+1. **A session** is a run of consecutive passes, of one viewport, in which the field handles input with
+   the focus. It starts when the focus arrives and when the field comes back after a pass it was not shown
+   in. If the text is not the one the history ends with, undo and redo are dropped before the events of
+   that pass are handled, and the text at hand becomes the first undo point.
+2. **Within a session** a different text keeps the history: it is the application completing, masking or
+   formatting what is typed. Two exceptions drop it when the session ends (`UndoReplaced`), for a list that
+   switches the item while the field still has the focus:
+   - a text replaced right before the last pass of the session: the focus leaves on the click, as the field is
+     shown, so a list drawn before it has already switched the text in that pass;
+   - a text replaced during a press outside of the field, the pass of the release included: a list that
+     switches on the press, on a drag or on a drop. A drag or a press too long for a click leaves the focus
+     where it is, so this lasts until the session ends. A press in the field (selecting) does not count.
+3. **`password(true)`:** the history is dropped when the focus is lost, and every session starts without
+   one. It is also dropped at the next session when the field is shown revealed by then (`undo_has_password`).
+4. **Edits the widget makes without the focus** (AccessKit's `SetValue`, the paste of the PRIMARY
+   selection) go into the history, after the same check, so they can be undone and do not look like a text
+   of the application's.
+5. **`set_undoer`:** a history the application sets is not checked against the text of the next session (it may
+   end with the text before an edit of the application's own).
+6. **`TextEditState::record_edit(ctx, id, before, after)`:** the application edited the text itself (a button that
+   inserts something). `before` and `after` go into the history as one undo step, so the next session finds the
+   text it expects, and any other text still drops the history. `before` must be the field's own text, since undo
+   shows it again; if it is not the one the field left, the older history goes. Ignored for a password field.
+   - During a press outside of the field **every** change has to be recorded, each pass of a drag included, and
+     each is one undo step, within the limit of 100 (`max_undos`). One left out marks the session as in 2, and the
+     history goes with the focus. `record_edit` does not take the mark off: an item switched without a record,
+     followed by a recorded edit, would leak.
+   - It locks the `Context`: never call it inside `ui.input_mut(…)` or `ctx.data_mut(…)`.
+   - `CompletionPopup` calls it for an accepted suggestion: the click on it is a press outside of the field.
+
+There is no digest of the text: the undoer is fed the text at the end of every pass with the focus, so its
+latest state (`Undoer::latest_state`) is the text the field left, and the comparison is exact. It runs only in
+passes with the focus. The session is not the IME context of `update_ime_context`: that one also changes with
+the IME purpose, and does not see the focus lost and asked again within one pass.
+
+Known limits:
+
+- A text switched with the focus kept and the field shown in every pass (by a shortcut, say): `Ctrl+Z` still
+  brings the old one. The application calls `TextEditState::clear_undoer`. After a press outside of the field, only
+  until the focus leaves.
+- Another item whose text equals the one the field left cannot be told apart. The common case is an emptied field:
+  everything deleted in A, then the same field, empty, in B. On purpose: dropping the history of an empty text would
+  take the undo from whoever deleted everything by mistake, left and came back.
+- The same id shown in two windows with different texts: each window drops the other's history (before, they mixed).
+- A field that follows a value dragged in another control (a slider beside it) while it has the focus loses its history
+  when the focus leaves, unless the application records every change. Accepted.
+- A password field that disappears with the focus in it leaves its history in memory until the id is shown again. It
+  cannot be reached from the interface: the next session drops it first.
+
+**Files.** `egui/src/widgets/text_edit/state.rs` (`record_edit`, `begin_undo_pass`, `end_undo_pass`, `feed_undoer`, the `undo_*`
+fields, all `serde(skip)`), `builder.rs` (the calls: at the top of `handle_events`, around the two edits
+without the focus, and right before the state is stored), `completion.rs` (`record_edit`), `egui/src/util/undoer.rs` (`latest_state`, `forget`).
+
+**On a rebase.** `begin_undo_pass` must run before anything edits the text in the pass, and `end_undo_pass`
+after the last change of focus the widget makes. A new way of editing the text outside `events` needs
+`feed_undoer` before and after it. The tests are `egui/tests/text_edit_undo.rs` (`cargo xtask libs` of
+local-app-template runs them); to build here, give cargo the vendored winit as in S2.
 
 ## Local migration follow-ups (not yet committed)
 
