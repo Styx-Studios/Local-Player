@@ -194,6 +194,8 @@ impl AudioSource for MediaAudio {
 /// What the UI asks of the thread. A seek also cancels the picture being decoded (`VideoPipeline::cancel`).
 enum VideoCmd {
     Seek { secs: f64, generation: u64 },
+    /// Whether anyone sees the picture.
+    Watched(bool),
     Stop,
 }
 
@@ -252,6 +254,17 @@ impl VideoPipeline {
         self.drain();
     }
 
+    /// Whether anyone sees the picture. While nobody does (the window is minimized) nothing is decoded; once somebody does
+    /// again, it starts from the picture at `now`.
+    pub fn watch(&mut self, seen: bool, now: f64) {
+        self.send(VideoCmd::Watched(seen));
+        if seen {
+            self.seek(now);
+        } else {
+            self.drain();
+        }
+    }
+
     fn send(&self, cmd: VideoCmd) {
         // The thread may have ended, with the last picture or an error.
         let _ = self.cmd.send(cmd);
@@ -294,7 +307,7 @@ pub(super) fn spawn(
     let src = source.clone();
     let cancel = Arc::new(AtomicBool::new(false));
     let io = Iface { rx: cmd_rx, cancel: cancel.clone(), tx: frame_tx, name: source.info().name.clone(), metrics, clock };
-    let spawned = std::thread::Builder::new().name("video-decode".into()).spawn(move || worker(src, info, start, io));
+    let spawned = std::thread::Builder::new().name("video-decode".into()).spawn(move || worker(src, info, has_audio, start, io));
     match spawned {
         Ok(_) => Ok(VideoPipeline { info, has_audio, generation: 0, cmd: cmd_tx, cancel, rx: frame_rx }),
         Err(e) => Err(EngineError::Open(format!("video thread: {e}"))),
@@ -314,18 +327,34 @@ struct Playback {
     catch_up: CatchUp,
     /// Where the pictures being refused start.
     refused_since: Option<f64>,
+    /// Nobody sees the picture.
+    unseen: bool,
 }
 
 impl Playback {
     fn at(pos: f64, generation: u64) -> Self {
-        Self { generation, pos: pos.max(0.0), live: true, first: true, last: None, repeats: 0, catch_up: CatchUp::default(), refused_since: None }
+        Self {
+            generation,
+            pos: pos.max(0.0),
+            live: true,
+            first: true,
+            last: None,
+            repeats: 0,
+            catch_up: CatchUp::default(),
+            refused_since: None,
+            unseen: false,
+        }
     }
 }
 
 fn apply(cmd: VideoCmd, state: &mut Playback) -> bool {
     match cmd {
         VideoCmd::Seek { secs, generation } => {
-            *state = Playback::at(secs, generation);
+            *state = Playback { unseen: state.unseen, ..Playback::at(secs, generation) };
+            false
+        }
+        VideoCmd::Watched(seen) => {
+            state.unseen = !seen;
             false
         }
         VideoCmd::Stop => true,
@@ -400,7 +429,7 @@ struct Iface {
     clock: Arc<Clock>,
 }
 
-fn worker(source: SharedSource, info: VideoInfo, start: f64, io: Iface) {
+fn worker(source: SharedSource, info: VideoInfo, has_audio: bool, start: f64, io: Iface) {
     let Iface { rx, cancel, tx, name, metrics, clock } = io;
     lower_thread_priority();
     let step = if info.fps.is_finite() && info.fps > 0.0 { 1.0 / info.fps } else { 1.0 / 30.0 };
@@ -415,8 +444,14 @@ fn worker(source: SharedSource, info: VideoInfo, start: f64, io: Iface) {
         if drain_commands(&rx, &mut state) {
             return;
         }
-        if !state.live {
-            // Fim do vídeo: dorme até um Seek (nada de girar CPU).
+        // A film with no sound and no duration only ends when the pictures do: that one goes on.
+        let asleep = state.unseen && (has_audio || info.duration > 0.0);
+        if state.live && asleep && !has_audio && is_over(&info, clock.position()) {
+            let _ = tx.send(VideoMsg::End { generation: state.generation });
+            state.live = false;
+        }
+        if !state.live || asleep {
+            // Fim do vídeo, ou ninguém olhando: dorme até um comando (nada de girar CPU).
             match rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(cmd) => {
                     if apply(cmd, &mut state) {
@@ -776,6 +811,53 @@ mod tests {
             assert_eq!(*mark, Film::mark((pts * Film::FPS + 0.01) as usize), "the picture at {pts} is another one");
         }
         assert_eq!(metrics.snapshot().dropped as usize + shown.len(), 1500, "each picture is shown or counted as dropped");
+    }
+
+    /// The window is minimized: the sound goes on and no picture is decoded. Back on the screen, the first one is that of
+    /// the sound.
+    #[test]
+    fn a_film_nobody_sees_is_not_decoded() {
+        let film = Arc::new(Film::new("unseen", 60.0, 0.0));
+        let (mut pipeline, _) = play(&film, 0.0);
+        assert!(matches!(next_message(&pipeline), VideoMsg::Frame { .. }));
+        pipeline.watch(false, 0.0);
+        std::thread::sleep(Duration::from_millis(100));
+        pipeline.drain();
+        let before = film.asked.lock().unwrap().len();
+        for secs in 1..=30 {
+            film.clock.publish(f64::from(secs));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // A seek of the control channel does not wake it either.
+        pipeline.seek(31.0);
+        film.clock.publish(31.0);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(film.asked.lock().unwrap().len(), before);
+        assert!(pipeline.try_recv().is_none());
+        film.clock.publish(32.0);
+        pipeline.watch(true, 32.0);
+        match next_message(&pipeline) {
+            VideoMsg::Frame { frame, generation } => {
+                assert_eq!(generation, pipeline.generation);
+                assert!((frame.pts - 32.0).abs() < 1e-9, "{}", frame.pts);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// With no sound, the end of the film is the thread's to say, also when nobody sees it.
+    #[test]
+    fn a_silent_film_nobody_sees_still_ends() {
+        let film = Arc::new(Film::new("unseen-end", 60.0, 0.0));
+        let source: SharedSource = film.clone();
+        let info = VideoInfo::from_media(film.info()).expect("video");
+        let mut pipeline = spawn(&source, info, false, 0.0, Arc::new(Metrics::new()), film.clock.clone()).expect("a thread");
+        pipeline.watch(false, 0.0);
+        film.clock.publish(60.5);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !matches!(next_message(&pipeline), VideoMsg::End { .. }) {
+            assert!(Instant::now() < deadline);
+        }
     }
 
     /// A damaged stretch in the middle: the film goes on after it.

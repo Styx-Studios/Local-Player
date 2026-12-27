@@ -91,6 +91,7 @@ fn under_another_modal(name: &str) -> Harness<'static, PlayerApp> {
         |ui, app: &mut PlayerApp| {
             egui_extras::install_image_loaders(ui.ctx());
             i18n::set_language("en");
+            app.step(ui.ctx());
             app.frame(ui);
             egui::Modal::new(egui::Id::unique("another modal")).show(ui.ctx(), |ui| ui.label("another"));
         },

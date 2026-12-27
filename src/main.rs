@@ -355,6 +355,8 @@ struct PlayerApp {
     /// The engine opened the current file: `position` is a place in it. Until then it is only where it was asked to
     /// start, and is not to be remembered.
     opened: bool,
+    /// The window is minimized: there is nobody to show a picture to.
+    hidden: bool,
     /// The keys that went down while the player had the keyboard, and are still down.
     keys_held: HashSet<egui::Key>,
     /// The last save failed, and the log already has why.
@@ -504,6 +506,7 @@ impl PlayerApp {
             error_streak: 0,
             last_resume_save: Instant::now(),
             opened: false,
+            hidden: false,
             keys_held: HashSet::new(),
             save_failed: false,
             video: None,
@@ -918,7 +921,10 @@ impl PlayerApp {
                 say!("engine: {e}");
             }
             engine::Event::AudioTracks { path, tracks, active } => self.on_audio_tracks(&path, tracks, active),
-            engine::Event::VideoOpened(pipeline) => {
+            engine::Event::VideoOpened(mut pipeline) => {
+                if self.hidden {
+                    pipeline.watch(false, 0.0);
+                }
                 self.video = Some(pipeline);
                 self.video_frames.clear();
                 self.video_shown = false;
@@ -1366,7 +1372,7 @@ impl PlayerApp {
         for msg in messages {
             match msg {
                 engine::VideoMsg::Frame { frame, generation: g } => {
-                    if g == generation {
+                    if g == generation && !self.hidden {
                         self.video_frames.push_back(frame);
                     }
                 }
@@ -1412,7 +1418,7 @@ impl PlayerApp {
                     Err(video::gpu::UploadError::Invalid(detail)) => failure = Some((engine::ErrorKind::Decode, detail)),
                 }
             }
-        } else if self.transport.is_playing() {
+        } else if self.transport.is_playing() && !self.hidden {
             // Fila vazia mas o relógio andou: o vídeo está parado (decode
             // travado/abertura lenta) mesmo sem frame atrasado para medir.
             let behind = clock - self.last_video_pts;
@@ -1748,16 +1754,16 @@ impl Drop for PlayerApp {
 }
 
 impl PlayerApp {
-    /// Um quadro da interface: o `eframe::App::ui` e os testes de UI (`ui_tests.rs`) chamam isto.
-    fn frame(&mut self, ui: &mut egui::Ui) {
-        let ctx = &ui.ctx().clone();
+    /// What the player does whether or not there is a window to see: with it minimized `eframe` calls nothing else, and the
+    /// playlist goes on, the positions are saved and the control channel answers. Nothing here draws or reads the input
+    /// of the person.
+    fn step(&mut self, ctx: &egui::Context) {
         if self.quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         // Canal de controle (`--control PORT`): responde o que o agente pediu, com o estado da janela.
         self.pump_control(ctx);
         // Instrumentação permanente: taxas/cadência e o CSV de LOCALPLAYER_STATS.
-        self.metrics.note_repaint();
         self.metrics.tick(Instant::now());
         // Log automático: pressão de memória (amostra a cada 5 s).
         self.session.check_rss();
@@ -1779,10 +1785,7 @@ impl PlayerApp {
                 pickers::Picked::Subtitle(p) => self.load_subtitle_file(&p),
             }
         }
-        // Atividade do usuário e atalhos (F fullscreen, R/Shift+R rotação,
-        // Espaço play/pause, M mute, ←/→ ±5 s).
-        self.note_activity(ctx);
-        self.handle_shortcuts(ctx);
+        self.note_visibility(ctx.input(|i| i.viewport().visible() == Some(false)));
 
         // Motor: drena eventos (posição, fim de faixa, erros) e, se a faixa
         // tem vídeo, escolhe o frame devido pelo relógio mestre.
@@ -1794,31 +1797,6 @@ impl PlayerApp {
         // depois do VideoOpened).
         self.poll_embedded(ctx);
 
-        // Cadência de repaint: com vídeo, acorda quando o próximo frame vence
-        // (não a 120 Hz fixos: repaint à toa compete com o decode pela CPU e
-        // pela GPU — H3). Áudio puro a 10 Hz basta para a barra de seek.
-        let previewing = self.seek_preview_until.is_some_and(|t| Instant::now() < t);
-        if self.transport.is_playing() {
-            if self.video.is_some() {
-                let clock = self.engine.position_now();
-                let wait_ms = match self.video_frames.front() {
-                    Some(next) => ((next.pts - clock) * 1_000.0).clamp(4.0, 50.0) as u64,
-                    // Fila vazia: acorda cedo para drenar o canal do decode.
-                    None => 8,
-                };
-                ctx.request_repaint_after(Duration::from_millis(wait_ms));
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(100));
-            }
-        } else if previewing {
-            // Seek em pausa: repinta uns frames para o frame parado aparecer.
-            ctx.request_repaint_after(Duration::from_millis(16));
-        } else if self.idx.is_some() {
-            // Parado/pausado com faixa aberta: um frame a cada 250 ms garante
-            // que os eventos de comando do motor (play/stop/erro) cheguem à UI
-            // mesmo sem interação do usuário.
-            ctx.request_repaint_after(Duration::from_millis(250));
-        }
         // Resume: a cada 5 s de playback, numa thread (o flush de um disco lento seria um quadro atrasado aqui).
         if self.transport.is_playing() && self.last_resume_save.elapsed() >= Duration::from_secs(5) {
             self.last_resume_save = Instant::now();
@@ -1860,6 +1838,71 @@ impl PlayerApp {
 
         // Listagem de "+ pasta" chegou (rodou fora da UI thread).
         self.drain_listings(ctx);
+        self.wake_again(ctx);
+    }
+
+    /// The window was minimized, or is back. Nobody sees the picture meanwhile, and none is decoded.
+    fn note_visibility(&mut self, hidden: bool) {
+        if std::mem::replace(&mut self.hidden, hidden) == hidden {
+            return;
+        }
+        let Some(video) = self.video.as_mut() else { return };
+        let now = self.engine.position_now();
+        video.watch(!hidden, now);
+        self.video_frames.clear();
+        self.last_video_pts = now;
+        // Paused, nothing else would repaint for the picture that is on its way.
+        self.seek_preview_until = Some(Instant::now() + Duration::from_millis(800));
+    }
+
+    /// When the next frame is due.
+    fn wake_again(&self, ctx: &egui::Context) {
+        // Cadência de repaint: com vídeo, acorda quando o próximo frame vence
+        // (não a 120 Hz fixos: repaint à toa compete com o decode pela CPU e
+        // pela GPU — H3). Áudio puro a 10 Hz basta para a barra de seek.
+        if self.hidden {
+            let playing = self.transport.is_playing() || self.idx.is_some() && !self.opened;
+            if playing {
+                // The next track starts as soon as with the window on the screen.
+                ctx.request_repaint_after(Duration::from_millis(100));
+            } else if self.idx.is_some() {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+            return;
+        }
+        let previewing = self.seek_preview_until.is_some_and(|t| Instant::now() < t);
+        if self.transport.is_playing() {
+            if self.video.is_some() {
+                let clock = self.engine.position_now();
+                let wait_ms = match self.video_frames.front() {
+                    Some(next) => ((next.pts - clock) * 1_000.0).clamp(4.0, 50.0) as u64,
+                    // Fila vazia: acorda cedo para drenar o canal do decode.
+                    None => 8,
+                };
+                ctx.request_repaint_after(Duration::from_millis(wait_ms));
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        } else if previewing {
+            // Seek em pausa: repinta uns frames para o frame parado aparecer.
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.idx.is_some() {
+            // Parado/pausado com faixa aberta: um frame a cada 250 ms garante
+            // que os eventos de comando do motor (play/stop/erro) cheguem à UI
+            // mesmo sem interação do usuário.
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    /// Um quadro da interface: o `eframe::App::ui` e os testes de UI (`ui_tests.rs`) chamam isto.
+    /// The window: the keys, the files dropped on it and everything drawn. [`Self::step`] came before.
+    fn frame(&mut self, ui: &mut egui::Ui) {
+        let ctx = &ui.ctx().clone();
+        self.metrics.note_repaint();
+        // Atividade do usuário e atalhos (F fullscreen, R/Shift+R rotação,
+        // Espaço play/pause, M mute, ←/→ ±5 s).
+        self.note_activity(ctx);
+        self.handle_shortcuts(ctx);
 
         // Drag & drop de arquivos.
         let dropped: Vec<String> = ctx.input(|i| i.raw.dropped_files.iter().map(|d| d.path().display().to_string()).collect());
@@ -2053,10 +2096,16 @@ impl PlayerApp {
 
         // The update card, over everything.
         self.update_step(ctx, Updater::show_if);
+        // Again: a key or a button may have started something.
+        self.wake_again(ctx);
     }
 }
 
 impl eframe::App for PlayerApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.step(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame(ui);
     }

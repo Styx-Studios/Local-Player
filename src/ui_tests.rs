@@ -14,6 +14,7 @@ use crate::{PlayerApp, Start, i18n, metrics, theme};
 
 mod closing;
 mod keys;
+mod minimized;
 
 /// A largura de revisão "estreita": a da janela inicial do app (480), abaixo da qual a barra de controles de
 /// baixo já não foi desenhada para caber; a barra de cima é conferida também em 340.
@@ -61,6 +62,7 @@ fn harness_sized(app: PlayerApp, width: f32, height: f32) -> Harness<'static, Pl
             egui_extras::install_image_loaders(ui.ctx());
             i18n::set_language(&app.prefs.language);
             theme::apply(ui.ctx(), app.prefs.mode());
+            app.step(ui.ctx());
             app.frame(ui);
         },
         app,

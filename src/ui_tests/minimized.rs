@@ -1,0 +1,63 @@
+//! The window is minimized: `eframe` calls `App::logic` alone, and the player goes on without anybody looking.
+
+use super::closing::{FILM, OTHER, playing, saved_position};
+use super::*;
+use crate::engine::{Event, PlayerEngine, Transport, VideoInfo, VideoMsg, VideoPipeline};
+
+/// One turn of `App::logic` as `eframe` calls it, with the window minimized or back on the screen.
+fn logic(app: &mut PlayerApp, minimized: bool) {
+    let mut input = egui::RawInput::default();
+    input.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(minimized);
+    let _ = egui::Context::default().run_logic(&input, |ctx| app.step(ctx));
+}
+
+/// The end of a file comes: the next one starts, and the position of the first is saved, as with the window open.
+#[test]
+fn the_list_goes_on_with_the_window_minimized() {
+    let folder = scratch("minimized");
+    let mut app = playing(&folder, FILM, 1200.0);
+    app.playlist.files.push(OTHER.into());
+    let (engine, says) = PlayerEngine::scripted();
+    app.engine = engine;
+    says(0, Event::PositionHint { position: 3600.0, duration: 3600.0 });
+    says(0, Event::State(Transport::Stopped));
+    says(0, Event::TrackEnded);
+    logic(&mut app, true);
+    assert_eq!(app.idx, Some(1));
+    assert_eq!(saved_position(&folder, FILM), Some(0.0));
+}
+
+fn picture(pts: f64) -> crate::video::Frame {
+    crate::video::Frame {
+        width: 2,
+        height: 2,
+        chroma: filmcraft_frame::Chroma::C420,
+        bits: 8,
+        planes: crate::video::Planes::U8([Arc::new(vec![0; 4]), Arc::new(vec![0]), Arc::new(vec![0])]),
+        color: Default::default(),
+        pts,
+    }
+}
+
+/// The picture is asked for again, at the place of the sound, only when the window is back.
+#[test]
+fn a_minimized_window_keeps_no_pictures_and_asks_for_the_right_one_when_it_is_back() {
+    let mut app = playing(&scratch("minimized-film"), FILM, 1200.0);
+    let info = VideoInfo { width: 2, height: 2, fps: 25.0, duration: 3600.0, par: (1, 1), hdr_peak_nits: None };
+    let (pipeline, decoder) = VideoPipeline::scripted(info, true);
+    app.handle_engine_event(Event::VideoOpened(pipeline));
+    let generation = |app: &PlayerApp| app.video.as_ref().map(|video| video.generation);
+    logic(&mut app, true);
+    decoder.send(VideoMsg::Frame { frame: picture(1e6), generation: 0 }).expect("the pipeline is there");
+    logic(&mut app, true);
+    assert!(app.video_frames.is_empty(), "a picture was kept for nobody");
+    assert_eq!(generation(&app), Some(0));
+    logic(&mut app, false);
+    logic(&mut app, false);
+    assert_eq!(generation(&app), Some(1), "one seek, to where the sound is");
+    // The one that was still on its way is of before.
+    decoder.send(VideoMsg::Frame { frame: picture(1e6), generation: 0 }).expect("the pipeline is there");
+    decoder.send(VideoMsg::Frame { frame: picture(1e6), generation: 1 }).expect("the pipeline is there");
+    logic(&mut app, false);
+    assert_eq!(app.video_frames.len(), 1);
+}

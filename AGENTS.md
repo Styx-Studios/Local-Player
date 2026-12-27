@@ -89,6 +89,10 @@ changing anything:** the rules below are the summary, not the whole.
 - A picture that is late: the sound never waits, and `engine/catch_up.rs` says which picture to decode next. It knows
   neither where the keyframes are nor whether a picture can be left out (the vendored decoder does): a film with none to
   leave out catches up only at a keyframe. The first picture after a seek is always the exact one
+- Minimized: `eframe` calls `App::logic` alone. Whatever has to go on with no window (the engine's events, the playlist,
+  the saves, the control channel) is in `PlayerApp::step`, and what draws or reads the person's input is in `frame`. No
+  picture is decoded meanwhile (`VideoPipeline::watch`). winit does not say on Windows that a window is covered by
+  another: only a minimized one counts
 - A burst (the arrow held, N pressed ten times): the engine's thread takes every command that is waiting and keeps the
   last of each kind, nothing before the last file (`gather`). What is being done for the file before is given up: each
   read of a file goes through `MediaFile` (`engine/file.rs`), which fails once another `play` or `stop` came, and a

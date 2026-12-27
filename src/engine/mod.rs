@@ -555,6 +555,20 @@ struct EngineState {
     transport: Transport,
     wall: WallClock,
     last_hint: Instant,
+    /// The ring has all the sound that fits in it, or all that the file still had.
+    fed: bool,
+}
+
+impl EngineState {
+    /// How long to wait for a command before looking at the track again (a command is attended to at once).
+    fn rest(&self) -> Duration {
+        let nothing_to_do = match self.transport {
+            Transport::Stopped => true,
+            Transport::Paused => self.fed || self.track.as_ref().is_none_or(|track| track.audio.is_none()),
+            Transport::Playing => false,
+        };
+        Duration::from_millis(if nothing_to_do { 120 } else { 10 })
+    }
 }
 
 fn run(rx: Receiver<(u64, Cmd)>, mut events: Events, clock: Arc<Clock>, metrics: Arc<Metrics>) {
@@ -572,6 +586,7 @@ fn run(rx: Receiver<(u64, Cmd)>, mut events: Events, clock: Arc<Clock>, metrics:
         transport: Transport::Stopped,
         wall: WallClock::default(),
         last_hint: Instant::now(),
+        fed: false,
     };
 
     loop {
@@ -583,9 +598,8 @@ fn run(rx: Receiver<(u64, Cmd)>, mut events: Events, clock: Arc<Clock>, metrics:
         clock.publish(pos);
 
         // Enquanto há faixa aberta, acorda a cada 10 ms para abastecer o ring;
-        // parado, pode dormir mais (comandos acordam na hora).
-        let wait = if st.transport.decodes() { Duration::from_millis(10) } else { Duration::from_millis(120) };
-        match rx.recv_timeout(wait) {
+        // parado, ou pausado com o ring cheio, dorme mais (comandos acordam na hora).
+        match rx.recv_timeout(st.rest()) {
             Ok(first) => {
                 for (asked, cmd) in gather(std::iter::once(first).chain(rx.try_iter()).collect()) {
                     events.of = Some(asked);
@@ -602,15 +616,20 @@ fn run(rx: Receiver<(u64, Cmd)>, mut events: Events, clock: Arc<Clock>, metrics:
             && let Some(t) = st.track.as_mut()
             && t.audio.is_some()
         {
+            st.fed = false;
             if st.pending.done() {
                 match decode_step(t) {
                     Ok(Some(chunk)) => fill_pending(t, &mut st.pending, chunk, s.rate),
-                    Ok(None) => s.ring.set_eof(true),
+                    Ok(None) => {
+                        s.ring.set_eof(true);
+                        st.fed = true;
+                    }
                     Err(e) => fail = Some(e),
                 }
             }
             if fail.is_none() && !st.pending.done() {
                 st.pending.pos += s.ring.push(st.pending.rest());
+                st.fed = !st.pending.done();
             }
             if s.ring.take_ended() {
                 ended = true;
@@ -953,7 +972,20 @@ mod tests {
             transport: Transport::Playing,
             wall: WallClock::playing(0.0),
             last_hint: Instant::now(),
+            fed: false,
         }
+    }
+
+    /// Paused, with all the sound that fits already decoded, there is nothing to look at a hundred times a second.
+    #[test]
+    fn a_paused_track_lets_the_thread_rest() {
+        let rest = |transport, fed| EngineState { transport, fed, ..state_with_fake_track() }.rest().as_millis();
+        assert_eq!((rest(Transport::Playing, true), rest(Transport::Playing, false)), (10, 10));
+        assert_eq!((rest(Transport::Paused, false), rest(Transport::Paused, true)), (10, 120));
+        assert_eq!(rest(Transport::Stopped, false), 120);
+        let mut silent = EngineState { transport: Transport::Paused, ..state_with_fake_track() };
+        silent.track.iter_mut().for_each(|track| track.audio = None);
+        assert_eq!(silent.rest().as_millis(), 120, "a film with no sound has only the clock, and it stopped");
     }
 
     /// Regressão do MP3 que pulava faixa: um seek recusado vira

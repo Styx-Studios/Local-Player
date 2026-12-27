@@ -34,11 +34,11 @@ fn english(name: &str) -> PlayerApp {
     app(name, dark())
 }
 
-const FILM: &str = "C:/media/film.mkv";
-const OTHER: &str = "C:/media/other.mkv";
+pub const FILM: &str = "C:/media/film.mkv";
+pub const OTHER: &str = "C:/media/other.mkv";
 
 /// A window over the settings of `folder`, with `file` in its list and playing, `at` seconds from its start.
-fn playing(folder: &Path, file: &str, at: f64) -> PlayerApp {
+pub fn playing(folder: &Path, file: &str, at: f64) -> PlayerApp {
     let mut app = PlayerApp::new(start_in(folder.to_path_buf(), dark()), None);
     app.playlist.files = vec![file.into()];
     app.select(0);
@@ -48,7 +48,7 @@ fn playing(folder: &Path, file: &str, at: f64) -> PlayerApp {
     app
 }
 
-fn saved_position(folder: &Path, file: &str) -> Option<f64> {
+pub fn saved_position(folder: &Path, file: &str) -> Option<f64> {
     Positions::open(folder).of(file)
 }
 
