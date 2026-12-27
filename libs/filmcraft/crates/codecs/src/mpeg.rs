@@ -33,6 +33,10 @@ impl filmcraft_mpegts::ByteSource for crate::Src {
 }
 
 /// An MPEG-1/2 video elementary stream starts with a sequence header.
+/// The largest video elementary stream that is opened: it is kept whole in memory (twice, while it is read). A program or
+/// transport stream has no such limit, as only its index is kept.
+const ES_LIMIT: u64 = 512 << 20;
+
 fn is_video_es(head: &[u8]) -> bool {
     head.starts_with(&[0, 0, 1, 0xB3])
 }
@@ -290,6 +294,9 @@ impl MpegSource {
 
     /// A raw MPEG-1/2 video elementary stream (no timestamps: GOP / temporal reference order).
     fn open_es(name: &str, bytes: crate::Src) -> crate::Result<Self> {
+        if bytes.0.len() > ES_LIMIT {
+            return Err(CodecError::Unsupported(format!("an MPEG video elementary stream over {} MB", ES_LIMIT >> 20)));
+        }
         let all: Arc<[u8]> = filmcraft_media::reader::read_range(&*bytes.0, 0, usize::try_from(bytes.0.len()).unwrap_or(usize::MAX))
             .map_err(|e| CodecError::Container(e.to_string()))?
             .into();
@@ -1069,6 +1076,26 @@ mod tests {
         for (after, until, key) in [(0, 7, Some(6)), (0, 6, Some(6)), (0, 5, None), (6, 7, None), (-1, 5, Some(0)), (0, 900, Some(6))] {
             assert_eq!(source.keyframe_between(rate.tick_of(after), rate.tick_of(until)), key.map(|k| rate.tick_of(k)), "{after}..{until}");
         }
+    }
+
+    /// It would be read whole into memory: a file of many gigabytes is refused before that.
+    #[test]
+    fn an_elementary_stream_that_is_too_large_is_not_read() {
+        struct Huge(u64);
+        impl filmcraft_media::reader::ByteReader for Huge {
+            fn len(&self) -> u64 {
+                self.0
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                assert!(buf.len() <= 1 << 20, "{} bytes at once", buf.len());
+                buf.fill(0xFF);
+                if offset == 0 {
+                    buf[..4].copy_from_slice(&[0, 0, 1, 0xB3]);
+                }
+                Ok(())
+            }
+        }
+        assert!(matches!(MpegSource::open_reader("a.mpg", Arc::new(Huge(ES_LIMIT + 1))), Err(CodecError::Unsupported(_))));
     }
 
     #[test]

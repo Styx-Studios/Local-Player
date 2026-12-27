@@ -53,6 +53,22 @@ fn the_files_chosen_are_looked_at_the_same_way_however_they_come() {
     }
 }
 
+/// A large MPEG is read to the end before it plays, and the window says so meanwhile, not that it is only sound.
+#[test]
+fn the_window_says_that_a_file_is_still_opening() {
+    i18n::set_language("en");
+    let mut harness = harness(app_with_tracks("still-opening", Prefs::new("en", ThemeMode::Dark)));
+    let says = |harness: &Harness<'_, PlayerApp>| ["Opening…", "Audio only"].map(|text| harness.query_by_label(text).is_some());
+    harness.state_mut().select(0);
+    harness.run_steps(1);
+    harness.state_mut().opening = Instant::now().checked_sub(Duration::from_secs(1));
+    harness.run_steps(2);
+    assert_eq!(says(&harness), [true, false]);
+    harness.state_mut().handle_engine_event(crate::engine::Event::DurationKnown(60.0));
+    harness.run_steps(2);
+    assert_eq!(says(&harness), [false, true]);
+}
+
 /// A file opened with the app that took long to look at does not stop what was chosen since.
 #[test]
 fn a_file_looked_at_late_does_not_take_the_place_of_another() {

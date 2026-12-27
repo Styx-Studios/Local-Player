@@ -20,6 +20,9 @@ decisions that govern the app.
   - MPEG-4 Part 2 (DivX, Xvid): large, a new decoder. DTS: large, a new decoder; TrueHD, another.
   - WMV: very large, a container (ASF), a family of video decoders (WMV, VC-1) and one of sound (WMA).
   - 3GP of old phones (H.263 with AMR), IMA ADPCM in AIFC and AVI: two small decoders and a medium one, for few files.
+- **MPEG files are read to the end before they play** — `.ts` and `.mpg` have no index, so a large one takes as long to open
+  as the disk takes to read it; the window says that it is opening. MPEG-1/2 video with no container is also kept in
+  memory, and over 512 MB it is refused.
 - **Covered window** — minimized, the player decodes no video; behind another window it still does, as winit does not
   report it on Windows.
 - **Slow decoding** — when the decoder cannot keep up, pictures are skipped and the sound goes on. In a film with no

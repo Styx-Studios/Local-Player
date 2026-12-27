@@ -96,6 +96,9 @@ fn is_media(p: &std::path::Path) -> bool {
     p.extension().and_then(|x| x.to_str()).map(|x| MEDIA_EXTS.contains(&x.to_ascii_lowercase().as_str())).unwrap_or(false)
 }
 
+/// How long a file takes to open before the window says that it is doing it.
+const OPENING_SHOWS: Duration = Duration::from_millis(400);
+
 fn is_ts(p: &std::path::Path) -> bool {
     p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ts"))
 }
@@ -400,8 +403,8 @@ struct PlayerApp {
     /// The engine opened the current file: `position` is a place in it. Until then it is only where it was asked to
     /// start, and is not to be remembered.
     opened: bool,
-    /// The engine was asked for a file, and has not said yet that it opened, nor that it didn't.
-    opening: bool,
+    /// When the engine was asked for a file, until it says that it opened, or that it didn't.
+    opening: Option<Instant>,
     /// The window is minimized: there is nobody to show a picture to.
     hidden: bool,
     /// The keys that went down while the player had the keyboard, and are still down.
@@ -533,7 +536,7 @@ impl PlayerApp {
             error_streak: 0,
             last_resume_save: Instant::now(),
             opened: false,
-            opening: false,
+            opening: None,
             hidden: false,
             keys_held: HashSet::new(),
             save_failed: false,
@@ -607,7 +610,7 @@ impl PlayerApp {
 
     fn open(&mut self, path: &str, start: f64) {
         self.opened = false;
-        self.opening = true;
+        self.opening = Some(Instant::now());
         self.engine.play(path, start, &self.audio_language);
     }
 
@@ -809,7 +812,7 @@ impl PlayerApp {
         self.remember_current();
         self.save_positions();
         self.engine.stop();
-        self.opening = false;
+        self.opening = None;
         self.drop_video();
         self.transport = engine::Transport::Stopped;
         self.position = 0.0;
@@ -901,7 +904,7 @@ impl PlayerApp {
     /// The track is over, and the playlist goes on by itself. One that played to its `ended` starts again the next time;
     /// one that failed (it didn't open, the disk is gone, a frame was refused) keeps the position it had.
     fn on_track_over(&mut self, ended: bool) {
-        self.opening = false;
+        self.opening = None;
         let Some(i) = self.idx else { return };
         if ended && let Some(path) = self.playlist.files.get(i) {
             self.resume.remember(path, 0.0);
@@ -937,7 +940,7 @@ impl PlayerApp {
             engine::Event::DurationKnown(d) => {
                 self.duration = d;
                 self.opened = true;
-                self.opening = false;
+                self.opening = None;
                 self.error_streak = 0;
                 // Sessão de reprodução: linha com data/arquivo/codec/res/fps no
                 // log automático (os metadados chegam pelo `Metrics` do motor).
@@ -982,7 +985,7 @@ impl PlayerApp {
                 // Thread do motor morta = anomalia no log automático.
                 if e.kind() == engine::ErrorKind::Engine {
                     self.session.engine_dead(&e.to_string());
-                    self.opening = false;
+                    self.opening = None;
                 }
                 // Busca recusada não passa por aqui: vem como `SeekFailed` e
                 // não conta para o "pula a playlist" (a faixa continua).
@@ -1964,7 +1967,7 @@ impl PlayerApp {
         // (não a 120 Hz fixos: repaint à toa compete com o decode pela CPU e
         // pela GPU — H3). Áudio puro a 10 Hz basta para a barra de seek.
         if self.hidden {
-            if self.transport.is_playing() || self.opening {
+            if self.transport.is_playing() || self.opening.is_some() {
                 // The next track starts as soon as with the window on the screen.
                 ctx.request_repaint_after(Duration::from_millis(100));
             } else if self.idx.is_some() {
@@ -2153,7 +2156,14 @@ impl PlayerApp {
                     if self.idx.is_some() {
                         ui.vertical(|ui| {
                             ui.label(egui::RichText::new(&self.now).heading());
-                            ui.label(egui::RichText::new(tr("Audio only")).weak());
+                            if let Some(since) = self.opening {
+                                // A large MPEG is read to the end before it plays; most files open before this shows.
+                                if since.elapsed() >= OPENING_SHOWS {
+                                    ui.label(egui::RichText::new(tr("Opening…")).weak());
+                                }
+                            } else {
+                                ui.label(egui::RichText::new(tr("Audio only")).weak());
+                            }
                         });
                     } else {
                         ui.label(egui::RichText::new(tr("Drag media here or pick from the playlist")).weak());

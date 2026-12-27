@@ -270,6 +270,15 @@ todas as amostras marcadas, não sabe. Teste nos três: `the_index_tells_the_key
 quadro de agora sem saber se há um no caminho decodifica tudo até lá, com a imagem parada. AVI, MXF e os demais ficam
 sem resposta, e neles o player não salta. Sem PR.
 
+## Divergência 10 - teto para o fluxo elementar de vídeo MPEG (`crates/codecs/src/mpeg.rs`)
+
+**O que muda.** `MpegSource::open_es` recusa com `CodecError::Unsupported` um arquivo de mais de 512 MB (`ES_LIMIT`), antes
+de o ler. Teste: `an_elementary_stream_that_is_too_large_is_not_read`.
+
+**Por quê.** Um MPEG-1/2 sem contêiner é lido inteiro para a memória, e copiado uma vez no caminho: o de um DVD (4 GB)
+pedia 8 GB. Os de contêiner (`.ts`, `.mpg` de program stream) guardam só o índice e não têm teto. Ler o fluxo aos
+pedaços, como o `mpegts` faz, tiraria o limite. Sem PR.
+
 ## Fora do fork (nem divergência, nem patch)
 
 - **Prioridade da thread de decode.** O app baixa a prioridade da própria thread `video-decode`
