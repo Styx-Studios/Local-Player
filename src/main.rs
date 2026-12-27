@@ -96,9 +96,48 @@ fn is_media(p: &std::path::Path) -> bool {
     p.extension().and_then(|x| x.to_str()).map(|x| MEDIA_EXTS.contains(&x.to_ascii_lowercase().as_str())).unwrap_or(false)
 }
 
-/// A file the person chose, which is neither media nor a subtitle. A folder, or a file with no extension, is not told.
-fn is_unknown_format(p: &std::path::Path) -> bool {
-    p.extension().is_some() && !is_media(p) && !subtitle::is_subtitle(p) && !p.is_dir()
+fn is_ts(p: &std::path::Path) -> bool {
+    p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ts"))
+}
+
+/// What goes into the playlist, whatever way it comes. A `.ts` is looked into: it may be a source file (TypeScript).
+fn is_playable(p: &std::path::Path) -> bool {
+    is_media(p) && (!is_ts(p) || engine::is_transport_stream(p))
+}
+
+/// What there was in a folder, or among the files the person chose.
+#[derive(Default)]
+struct Found {
+    files: Vec<String>,
+    /// The first of the files chosen that is not in `files`.
+    left_out: Option<LeftOut>,
+    /// The first of `files` starts, if nothing else was chosen meanwhile.
+    open: bool,
+}
+
+/// Why a file that the person chose does not go into the playlist.
+enum LeftOut {
+    /// The playlist, its file and the engine take names as text, and its name isn't.
+    NotText,
+    /// The player does not play it.
+    Unknown(String),
+}
+
+/// What the playlist takes of the files that the person chose. Of several, what is no film but goes with one (a
+/// subtitle, a file with no extension) is left out with no word; of one alone, the person is waiting for something.
+fn chosen(paths: &[std::path::PathBuf], open: bool) -> Found {
+    let mut found = Found { open, ..Found::default() };
+    for p in paths {
+        if is_playable(p) {
+            match p.to_str() {
+                Some(p) => found.files.push(p.to_owned()),
+                None => found.left_out = Some(LeftOut::NotText),
+            }
+        } else if found.left_out.is_none() && (paths.len() == 1 || p.extension().is_some() && !subtitle::is_subtitle(p)) && !p.is_dir() {
+            found.left_out = Some(LeftOut::Unknown(file_name(&p.to_string_lossy())));
+        }
+    }
+    found
 }
 
 fn main() -> ExitCode {
@@ -258,9 +297,9 @@ const KEYS_THAT_REPEAT: [egui::Key; 4] = [egui::Key::ArrowLeft, egui::Key::Arrow
 /// it for ever.
 const LISTING_LIMIT: Duration = Duration::from_secs(2 * 60);
 
-/// A folder being read for the playlist.
+/// A folder being read for the playlist, or files that were chosen being looked at.
 struct Listing {
-    files: Receiver<Result<Vec<String>, String>>,
+    files: Receiver<Result<Found, String>>,
     since: Instant,
 }
 
@@ -451,30 +490,8 @@ impl PlayerApp {
     /// Quem tem as pastas é `folder` e o `system.rs`: nada aqui alcança o sistema por conta própria.
     fn new(start: Start, render_state: Option<&eframe::egui_wgpu::RenderState>) -> Self {
         let Start { folder, store, args, metrics, control, roots } = start;
-        // "Abrir com": adiciona os arquivos de args na playlist e seleciona o
-        // primeiro.
         let playlist_store = resume::playlist(&folder);
-        let mut playlist = playlist_store.saved().clone();
-        let mut first_arg: Option<String> = None;
-        let mut left_out = false;
-        let unknown = args.iter().any(|a| is_unknown_format(std::path::Path::new(a)));
-        for a in &args {
-            if !is_media(std::path::Path::new(a)) {
-                continue;
-            }
-            // The playlist, its file and the engine take names as text.
-            let Some(a) = a.to_str() else {
-                left_out = true;
-                continue;
-            };
-            if !playlist.files.iter().any(|f| f == a) {
-                playlist.files.push(a.to_owned());
-            }
-            if first_arg.is_none() {
-                first_arg = Some(a.to_owned());
-            }
-        }
-        let idx = first_arg.and_then(|f| playlist.files.iter().position(|x| *x == f));
+        let playlist = playlist_store.saved().clone();
 
         // Volume/mute persistem entre sessões e valem já no primeiro play.
         let player_store = resume::prefs(&folder);
@@ -551,17 +568,9 @@ impl PlayerApp {
         // // local-player-rs: provider TLS do update (100% Rust, caminho único).
         // Fica pendente no log e sai com a primeira linha da sessão.
         app.session.tls(&craft_update::tls::status_line());
-        if let Some(i) = idx {
-            app.save_playlist();
-            app.select(i);
-        }
-        if left_out {
-            app.status = tr("a file was left out: its name is not valid text").into();
-            app.status_warn = true;
-        } else if unknown {
-            app.status = app.error_text(engine::ErrorKind::Unsupported).to_owned();
-            app.status_warn = true;
-        }
+        // "Abrir com": adiciona os arquivos de args na playlist e seleciona o
+        // primeiro.
+        app.add_files(args.into_iter().map(std::path::PathBuf::from).collect(), true);
         app
     }
 
@@ -708,19 +717,53 @@ impl PlayerApp {
         let (tx, files) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             // The window may have closed since.
-            let _ = tx.send(list_media(&dir));
+            let _ = tx.send(list_media(&dir).map(|files| Found { files, ..Found::default() }));
         });
         self.listings.push(Listing { files, since: Instant::now() });
     }
 
-    /// The folders that were read go to the playlist.
+    /// The files that the person chose, in the dialog, by dropping them or by opening them with the app: with `open`, the
+    /// first one starts. Those that only the disk tells what they are (it may be a slow one) are looked at in a thread.
+    fn add_files(&mut self, paths: Vec<std::path::PathBuf>, open: bool) {
+        if paths.iter().all(|p| is_media(p) && !is_ts(p)) {
+            self.on_found(chosen(&paths, open));
+            return;
+        }
+        let (tx, files) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // The window may have closed since.
+            let _ = tx.send(Ok(chosen(&paths, open)));
+        });
+        self.listings.push(Listing { files, since: Instant::now() });
+    }
+
+    fn on_found(&mut self, found: Found) {
+        let Found { files, left_out, open } = found;
+        let (before, first) = (self.playlist.files.len(), files.first().cloned());
+        queue::add_new(&mut self.playlist.files, files);
+        if self.playlist.files.len() > before {
+            self.save_playlist();
+        }
+        if open
+            && self.idx.is_none()
+            && let Some(i) = first.and_then(|first| self.playlist.files.iter().position(|f| *f == first))
+        {
+            self.select(i);
+        }
+        if let Some(why) = left_out {
+            self.status = match why {
+                LeftOut::NotText => tr("a file was left out: its name is not valid text").to_owned(),
+                LeftOut::Unknown(name) => format!("{name}: {}", self.error_text(engine::ErrorKind::Unsupported)),
+            };
+            self.status_warn = true;
+        }
+    }
+
+    /// What was found goes to the playlist.
     fn drain_listings(&mut self, ctx: &egui::Context) {
         for listing in std::mem::take(&mut self.listings) {
             match listing.files.try_recv() {
-                Ok(Ok(files)) => {
-                    queue::add_new(&mut self.playlist.files, files);
-                    self.save_playlist();
-                }
+                Ok(Ok(found)) => self.on_found(found),
                 Ok(Err(e)) => {
                     self.status = e;
                     self.status_warn = true;
@@ -730,8 +773,9 @@ impl PlayerApp {
                 Err(TryRecvError::Disconnected) => {}
             }
         }
-        if !self.listings.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(150));
+        if let Some(newest) = self.listings.iter().map(|listing| listing.since.elapsed()).min() {
+            // The person who opened a film is waiting for it; a folder that takes long can take a little longer.
+            ctx.request_repaint_after(Duration::from_millis(if newest < Duration::from_secs(1) { 15 } else { 150 }));
         }
     }
 
@@ -1813,13 +1857,7 @@ impl PlayerApp {
         // thread (ela acorda este frame com request_repaint).
         for picked in self.pickers.take() {
             match picked {
-                pickers::Picked::File(p) => {
-                    let p = p.display().to_string();
-                    if !self.playlist.files.contains(&p) {
-                        self.playlist.files.push(p);
-                        self.save_playlist();
-                    }
-                }
+                pickers::Picked::File(p) => self.add_files(vec![p], false),
                 pickers::Picked::Folder(dir) => self.list_folder(dir.display().to_string()),
                 pickers::Picked::Subtitle(p) => self.load_subtitle_file(&p),
             }
@@ -1943,27 +1981,15 @@ impl PlayerApp {
         self.handle_shortcuts(ctx);
 
         // Drag & drop de arquivos.
-        let dropped: Vec<String> = ctx.input(|i| i.raw.dropped_files.iter().map(|d| d.path().display().to_string()).collect());
+        let mut dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|d| d.path().to_path_buf()).collect());
         if !dropped.is_empty() {
-            let mut added = false;
-            for f in dropped {
+            if self.video.is_some() {
                 // A subtitle dropped on a playing video is loaded over it (not a playlist entry).
-                if subtitle::is_subtitle(std::path::Path::new(&f)) && self.video.is_some() {
-                    self.load_subtitle_file(std::path::Path::new(&f));
-                    continue;
-                }
-                if is_unknown_format(std::path::Path::new(&f)) {
-                    self.status = self.error_text(engine::ErrorKind::Unsupported).to_owned();
-                    self.status_warn = true;
-                }
-                if is_media(std::path::Path::new(&f)) && !self.playlist.files.contains(&f) {
-                    self.playlist.files.push(f);
-                    added = true;
+                for file in dropped.extract_if(.., |f| subtitle::is_subtitle(f)) {
+                    self.load_subtitle_file(&file);
                 }
             }
-            if added {
-                self.save_playlist();
-            }
+            self.add_files(dropped, false);
         }
 
         // Em fullscreen a janela é só vídeo (os controles viram um overlay
@@ -2454,8 +2480,7 @@ fn list_media(dir: &str) -> Result<Vec<String>, String> {
     let mut files: Vec<String> = std::fs::read_dir(dir)
         .map_err(|e| e.to_string())?
         .flatten()
-        .filter(|e| is_media(&e.path()))
-        .filter(|e| !e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("ts")) || engine::is_transport_stream(&e.path()))
+        .filter(|e| is_playable(&e.path()))
         .map(|e| e.path().display().to_string())
         .collect();
     files.sort_by_key(|f| f.to_lowercase());

@@ -1,6 +1,67 @@
 //! The playlist's panel, with many files in it.
 
+use std::ffi::OsString;
+use std::time::{Duration, Instant};
+
 use super::*;
+
+/// Until the files that were chosen have been looked at.
+fn wait(app: &mut PlayerApp) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !app.listings.is_empty() {
+        assert!(Instant::now() < deadline, "the files were not looked at");
+        std::thread::sleep(Duration::from_millis(2));
+        app.drain_listings(&egui::Context::default());
+    }
+}
+
+/// Whichever way they come, a `.ts` that is a film goes into the list and one that is a source file doesn't. One chosen
+/// alone that is no film says so, and the first that opens with the app starts.
+#[test]
+fn the_files_chosen_are_looked_at_the_same_way_however_they_come() {
+    i18n::set_language("en");
+    let folder = scratch("chosen");
+    let path = |name: &str| folder.join(name);
+    let text = |name: &str| path(name).display().to_string();
+    std::fs::write(path("film.ts"), (0..188 * 20).map(|n| if n % 188 == 0 { 0x47 } else { 0xFF }).collect::<Vec<u8>>()).expect("a film");
+    std::fs::write(path("main.ts"), "export const answer = 42;\n".repeat(200)).expect("a source file");
+    std::fs::write(path("notes"), "a list").expect("a file");
+    std::fs::create_dir(path("folder.old")).expect("a folder");
+    let refused = |name: &str| format!("{name}: Local Player does not play this file format");
+    for (names, listed, says) in [
+        (vec!["film.ts"], vec!["film.ts"], String::new()),
+        (vec!["main.ts"], vec![], refused("main.ts")),
+        (vec!["main.ts", "film.ts", "b.mkv", "film.ts"], vec!["film.ts", "b.mkv"], refused("main.ts")),
+        (vec!["b.mkv", "b.srt", "notes"], vec!["b.mkv"], String::new()),
+        (vec!["notes"], vec![], refused("notes")),
+        (vec!["folder.old"], vec![], String::new()),
+    ] {
+        let listed: Vec<String> = listed.into_iter().map(text).collect();
+        let mut opened = start("chosen-open", Prefs::new("en", ThemeMode::Dark));
+        opened.args = names.iter().map(|name| OsString::from(path(name))).collect();
+        let mut opened = PlayerApp::new(opened, None);
+        wait(&mut opened);
+        assert_eq!(opened.idx, (!listed.is_empty()).then_some(0), "{names:?}");
+        let mut added = app("chosen-add", Prefs::new("en", ThemeMode::Dark));
+        added.add_files(names.iter().map(|name| path(name)).collect(), false);
+        wait(&mut added);
+        assert_eq!(added.idx, None);
+        for app in [opened, added] {
+            assert_eq!(app.playlist.files, listed, "{names:?}");
+            assert_eq!((app.status.as_str(), app.status_warn), (says.as_str(), !says.is_empty()), "{names:?}");
+        }
+    }
+}
+
+/// A file opened with the app that took long to look at does not stop what was chosen since.
+#[test]
+fn a_file_looked_at_late_does_not_take_the_place_of_another() {
+    let mut app = app("chosen-late", Prefs::new("en", ThemeMode::Dark));
+    app.playlist.files = vec!["C:/media/a.mkv".into()];
+    app.select(0);
+    app.on_found(crate::Found { files: vec!["C:/media/b.mkv".into()], left_out: None, open: true });
+    assert_eq!((app.idx, app.playlist.files.len()), (Some(0), 2));
+}
 
 fn with_files(name: &str, count: usize) -> Harness<'static, PlayerApp> {
     let mut app = app(name, Prefs::new("en", ThemeMode::Dark));

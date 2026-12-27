@@ -98,7 +98,10 @@ changing anything:** the rules below are the summary, not the whole.
   real file was seen playing in: the same list goes to the `.desktop` file, the MSI and the README. What it doesn't play
   is `ErrorKind::Unsupported`, never a generic failure, and a film whose sound has no decoder plays without it
   (`open_sound`, or `go_on_silent` when that is found out half way). A film that nobody hears, for that or for lack of a
-  sound output, ends with its picture (`VideoPipeline::has_audio`). A `.ts` of a folder is looked into, as it may be TypeScript (`is_transport_stream`)
+  sound output, ends with its picture (`VideoPipeline::has_audio`)
+- A file gets into the playlist through `is_playable`, whichever way it comes (dialog, drop, "Open with", folder, agent):
+  a `.ts` is looked into, as it may be TypeScript. What the person chose is looked at outside the UI thread
+  (`PlayerApp::add_files`), and one chosen alone that stays out says why
 - A burst (the arrow held, N pressed ten times): the engine's thread takes every command that is waiting and keeps the
   last of each kind, nothing before the last file (`gather`). What is being done for the file before is given up: each
   read of a file goes through `MediaFile` (`engine/file.rs`), which fails once another `play` or `stop` came, and a

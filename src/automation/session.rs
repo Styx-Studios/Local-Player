@@ -131,18 +131,17 @@ pub fn add_file(playlist: &mut impl Playlist, roots: Option<&Roots>, path: &str)
     let asked = path.trim().to_string();
     check(roots, &asked, Access::Read)?;
     let real = resolve(&asked)?;
-    if !crate::is_media(&real) {
+    if !crate::is_playable(&real) {
         return Err(format!("`{}` is not a media file this player lists ({})", display(&real), crate::MEDIA_EXTS.join(", ")));
     }
     let file = display(&real);
     let mut files = playlist.files().to_vec();
-    let added = if files.iter().any(|f| f == &file) {
-        false
-    } else {
-        files.push(file.clone());
+    let before = files.len();
+    crate::queue::add_new(&mut files, [file.clone()]);
+    let added = files.len() > before;
+    if added {
         playlist.set_files(files);
-        true
-    };
+    }
     Ok(json!({"path": file, "added": added, "state": state(playlist.files())}))
 }
 
@@ -156,13 +155,9 @@ pub fn add_folder(playlist: &mut impl Playlist, roots: Option<&Roots>, path: &st
     }
     let found = crate::list_media(&display(&real))?;
     let mut files = playlist.files().to_vec();
-    let mut added: Vec<String> = vec![];
-    for media in found {
-        if !files.iter().any(|f| f == &media) {
-            files.push(media.clone());
-            added.push(media);
-        }
-    }
+    let before = files.len();
+    crate::queue::add_new(&mut files, found);
+    let added: Vec<String> = files.iter().skip(before).cloned().collect();
     let count = files.len();
     playlist.set_files(files);
     let listed: Vec<Value> = added.iter().take(MAX_LISTED).map(|f| json!(f)).collect();
@@ -268,6 +263,8 @@ mod tests {
         // A text file is not media; a file that isn't there is an error.
         assert!(exec(&mut s, "playlist.add_file", json!({"path": dir.join("notes.txt")})).unwrap_err().contains("not a media file"));
         assert!(exec(&mut s, "playlist.add_file", json!({"path": dir.join("nope.mp4")})).is_err());
+        std::fs::write(dir.join("main.ts"), "export const answer = 42;\n".repeat(200)).unwrap();
+        assert!(exec(&mut s, "playlist.add_file", json!({"path": dir.join("main.ts")})).unwrap_err().contains("not a media file"));
         let cleared = exec(&mut s, "playlist.clear", json!({})).unwrap();
         assert_eq!(cleared["cleared"], 2);
         assert_eq!(cleared["state"]["count"], 0);
