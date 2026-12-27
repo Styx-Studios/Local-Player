@@ -15,6 +15,7 @@ use crate::{PlayerApp, Start, i18n, metrics, theme};
 mod closing;
 mod keys;
 mod minimized;
+mod playlist;
 mod subtitles;
 
 /// A largura de revisão "estreita": a da janela inicial do app (480), abaixo da qual a barra de controles de

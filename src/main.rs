@@ -708,11 +708,8 @@ impl PlayerApp {
         for listing in std::mem::take(&mut self.listings) {
             match listing.files.try_recv() {
                 Ok(Ok(files)) => {
-                    for f in files {
-                        if !self.playlist.files.contains(&f) {
-                            self.playlist.files.push(f);
-                        }
-                    }
+                    let mut there: HashSet<String> = self.playlist.files.iter().cloned().collect();
+                    self.playlist.files.extend(files.into_iter().filter(|f| there.insert(f.clone())));
                     self.save_playlist();
                 }
                 Ok(Err(e)) => {
@@ -1984,16 +1981,13 @@ impl PlayerApp {
             // Playlist: painel inferior com a altura do CONTEÚDO (um item deixa
             // o painel do tamanho da linha + respiro, sem buraco). Muitas
             // linhas: cap de [`PLAYLIST_MAX_ROWS`] e a lista rola dentro.
-            // A altura vem do ScrollArea `max_height` + `auto_shrink` vertical:
-            // nada de `exact_size` com conta de margem de tema (era a fonte do
-            // painel alto demais com 1 item).
             //
             // **Resize manual:** arrastar a borda superior troca o "altura do
             // conteúdo" por uma altura fixa (`Playlist::panel_height`, salva no
             // `playlist.json`) e a lista passa a preencher o painel rolando
-            // dentro. O `PanelState` do egui é limpo a cada frame: em modo
-            // automático quem manda é o conteúdo, e em modo manual o
-            // `default_size` (a altura salva) — sem isso o estado persistido
+            // dentro. O `PanelState` do egui é limpo a cada frame, e quem manda
+            // é o `default_size`: a altura do conteúdo ou, em modo manual, a
+            // salva. Sem isso o estado persistido
             // (do tamanho anterior) venceria o default e o painel voltaria
             // sozinho depois do arrasto.
             let panel_id = ui.scope_id().with("playlist");
@@ -2004,10 +1998,14 @@ impl PlayerApp {
             let spacing_y = ui.spacing().item_spacing.y;
             let auto_list_h = rows as f32 * PLAYLIST_ROW_H + rows.saturating_sub(1) as f32 * spacing_y;
             let max_h = (ui.available_height() * 0.7).max(PLAYLIST_MIN_H);
-            let mut panel = egui::containers::Panel::bottom("playlist").resizable(true).min_size(PLAYLIST_MIN_H).max_size(max_h);
-            if let Some(h) = manual {
-                panel = panel.default_size(clamp_playlist_height(h, max_h));
-            }
+            let header_h = (ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y).max(ui.spacing().interact_size.y);
+            let margin = egui::Frame::side_top_panel(ui.style()).total_margin().sum().y;
+            let auto_h = margin + header_h + spacing_y + auto_list_h + PLAYLIST_BREATHING;
+            let panel = egui::containers::Panel::bottom("playlist")
+                .resizable(true)
+                .min_size(PLAYLIST_MIN_H)
+                .max_size(max_h)
+                .default_size(clamp_playlist_height(manual.unwrap_or(auto_h), max_h));
             let shown = panel.show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.strong(tr("Items"));
@@ -2025,24 +2023,27 @@ impl PlayerApp {
                         }
                     });
                 });
-                let list_h = if manual.is_some() {
-                    // Painel redimensionado: a lista preenche o espaço que
-                    // sobra (e rola dentro dele).
-                    (ui.available_height() - PLAYLIST_BREATHING).max(PLAYLIST_ROW_H)
-                } else {
-                    auto_list_h
-                };
-                egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, manual.is_none()]).show(ui, |ui| {
-                    // Sem clone por frame: só os índices.
-                    for i in 0..self.playlist.files.len() {
-                        let name = file_name(&self.playlist.files[i]);
-                        let is_now = self.idx == Some(i);
-                        let clicked = playlist_row(ui, &name, is_now, &self.playlist.files[i]).clicked();
-                        if clicked {
-                            self.error_streak = 0;
-                            self.select(i);
+                // A lista preenche o espaço que sobra (e rola dentro dele).
+                let list_h = (ui.available_height() - PLAYLIST_BREATHING).max(PLAYLIST_ROW_H);
+                egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, manual.is_none()]).show_viewport(ui, |ui, view| {
+                    let step = PLAYLIST_ROW_H + ui.spacing().item_spacing.y;
+                    let total = self.playlist.files.len();
+                    ui.set_height((step * total as f32 - ui.spacing().item_spacing.y).max(0.0));
+                    let rows = rows_in_view(view.y_range(), step, total);
+                    let top = ui.max_rect().top();
+                    let drawn = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top + rows.start as f32 * step..=top + rows.end as f32 * step);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(drawn), |ui| {
+                        // Each row keeps its id when the list scrolls.
+                        ui.skip_ahead_auto_ids(rows.start);
+                        for i in rows {
+                            let name = file_name(&self.playlist.files[i]);
+                            let is_now = self.idx == Some(i);
+                            if playlist_row(ui, &name, is_now, &self.playlist.files[i]).clicked() {
+                                self.error_streak = 0;
+                                self.select(i);
+                            }
                         }
-                    }
+                    });
                 });
                 ui.add_space(PLAYLIST_BREATHING);
             });
@@ -2206,6 +2207,15 @@ fn clamp_playlist_height(height: f32, max_h: f32) -> f32 {
     if height.is_finite() { height.clamp(lo, hi) } else { lo }
 }
 
+/// The rows of a list of `total`, one every `step` points, to draw when `view` is what shows of it: those in it, and one
+/// more on each side for the Tab key to go to. A folder may have tens of thousands of files, and drawing them all took
+/// longer than a frame.
+fn rows_in_view(view: egui::Rangef, step: f32, total: usize) -> std::ops::Range<usize> {
+    let first = ((view.min / step).floor().max(0.0) as usize).saturating_sub(1).min(total);
+    let last = (view.max / step).ceil().max(0.0) as usize + 1;
+    first..last.clamp(first, total)
+}
+
 /// Linha da playlist: largura toda, altura fixa e o par hover/seleção do tema
 /// (mesmo tratamento de lista dos irmãos, com o caminho completo no tooltip).
 fn playlist_row(ui: &mut egui::Ui, name: &str, selected: bool, path: &str) -> egui::Response {
@@ -2227,6 +2237,13 @@ fn playlist_row(ui: &mut egui::Ui, name: &str, selected: bool, path: &str) -> eg
     let galley = ui.painter().layout_no_wrap(name.to_owned(), egui::TextStyle::Button.resolve(ui.style()), color);
     let pos = egui::pos2(rect.left() + 6.0, rect.center().y - galley.size().y / 2.0);
     ui.painter().galley(pos, galley, color);
+    if response.has_focus() {
+        ui.painter().rect_stroke(rect, visuals.widgets.inactive.corner_radius, visuals.selection.stroke, egui::StrokeKind::Inside);
+    }
+    if response.gained_focus() {
+        // The Tab key goes on through the whole list.
+        response.scroll_to_me(None);
+    }
     response.on_hover_text(path)
 }
 
@@ -2422,6 +2439,18 @@ fn list_media(dir: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only what shows of the list is drawn, and one more on each side.
+    #[test]
+    fn only_the_rows_in_view_are_drawn() {
+        let rows = |min: f32, max: f32, total| rows_in_view(egui::Rangef::new(min, max), 25.0, total);
+        assert_eq!(rows(0.0, 100.0, 50_000), 0..5);
+        assert_eq!(rows(1000.0, 1100.0, 50_000), 39..45);
+        assert_eq!(rows(0.0, 100.0, 3), 0..3);
+        assert_eq!(rows(500.0, 600.0, 3), 3..3, "the list got shorter");
+        assert_eq!(rows(-10.0, 100.0, 0), 0..0);
+        assert_eq!(rows(f32::NAN, f32::NAN, 9), 0..1);
+    }
 
     /// The copy of the app that tries the OpenGL driver runs `main` down to that line, so nothing may come before it.
     #[test]
