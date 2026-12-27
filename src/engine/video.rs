@@ -7,6 +7,8 @@
 //! - **Thread própria** ("video-decode"): pede frames ao hub por PTS e os envia
 //!   por um canal **síncrono de 4 posições** — a thread para quando a UI não
 //!   consome (pausa) e o ring nunca acumula 1080p/4K em memória.
+//! - **Atraso**: quando o decode não acompanha o som, a thread pede quadros mais
+//!   à frente e deixa os vencidos para trás ([`super::catch_up`]); o som nunca espera.
 //! - **Seek** é um comando com geração: frames de uma geração antiga são
 //!   descartados pela UI. O hub acha o sync sample anterior (GOP-aware) sozinho.
 //! - **Fim**: quando a posição passa da duração (ou o decoder devolve o mesmo
@@ -23,6 +25,7 @@ use std::time::{Duration, Instant};
 use std::{fmt, path::Path};
 
 use filmcraft_frame::{PixelData, VideoFrame};
+use filmcraft_media::cancel::with_catch_up;
 use filmcraft_media::{FrameRequest, SharedReader, SharedSource};
 use filmcraft_time::Tick;
 
@@ -30,6 +33,7 @@ use crate::metrics::Metrics;
 use crate::video::{Frame, Planes};
 
 use super::Clock;
+use super::catch_up::{Ask, CatchUp};
 use super::channels::Layout;
 use super::decoder::{AudioSource, Chunk, Seeked};
 use super::error::EngineError;
@@ -281,15 +285,24 @@ struct Playback {
     pos: f64,
     /// `false` depois do `End` (só um Seek revive).
     live: bool,
+    /// The first picture since the file opened or since a seek: the one at `pos`, however late it is.
+    first: bool,
+    last: Option<Arc<VideoFrame>>,
+    /// Pedidos seguidos que devolveram o mesmo quadro.
+    repeats: usize,
+    catch_up: CatchUp,
 }
 
-fn apply(cmd: VideoCmd, state: &mut Playback, last: &mut Option<Arc<VideoFrame>>) -> bool {
+impl Playback {
+    fn at(pos: f64, generation: u64) -> Self {
+        Self { generation, pos: pos.max(0.0), live: true, first: true, last: None, repeats: 0, catch_up: CatchUp::default() }
+    }
+}
+
+fn apply(cmd: VideoCmd, state: &mut Playback) -> bool {
     match cmd {
         VideoCmd::Seek { secs, generation } => {
-            state.generation = generation;
-            state.pos = secs.max(0.0);
-            state.live = true;
-            *last = None;
+            *state = Playback::at(secs, generation);
             false
         }
         VideoCmd::Stop => true,
@@ -297,11 +310,11 @@ fn apply(cmd: VideoCmd, state: &mut Playback, last: &mut Option<Arc<VideoFrame>>
 }
 
 /// Drena os comandos pendentes; `true` = parar a thread.
-fn drain_commands(rx: &Receiver<VideoCmd>, state: &mut Playback, last: &mut Option<Arc<VideoFrame>>) -> bool {
+fn drain_commands(rx: &Receiver<VideoCmd>, state: &mut Playback) -> bool {
     loop {
         match rx.try_recv() {
             Ok(cmd) => {
-                if apply(cmd, state, last) {
+                if apply(cmd, state) {
                     return true;
                 }
             }
@@ -321,11 +334,11 @@ enum Pace {
     Stop,
 }
 
-/// Segura a thread até o frame de `pts` estar a menos de [`DECODE_LEAD_SECS`] do
+/// Segura a thread até o frame de `state.pos` estar a menos de [`DECODE_LEAD_SECS`] do
 /// relógio mestre. Enquanto espera, os comandos (seek/stop) são atendidos.
-fn pace(clock: &Clock, pts: f64, rx: &Receiver<VideoCmd>, state: &mut Playback, last: &mut Option<Arc<VideoFrame>>) -> Pace {
+fn pace(clock: &Clock, rx: &Receiver<VideoCmd>, state: &mut Playback) -> Pace {
     loop {
-        let ahead = pts - clock.position();
+        let ahead = state.pos - clock.position();
         if !ahead.is_finite() || ahead <= DECODE_LEAD_SECS {
             return Pace::Ready;
         }
@@ -333,7 +346,7 @@ fn pace(clock: &Clock, pts: f64, rx: &Receiver<VideoCmd>, state: &mut Playback, 
         match rx.recv_timeout(wait) {
             Ok(cmd) => {
                 // Um Seek muda a posição: voltar ao loop para reavaliar. Stop sai.
-                return if apply(cmd, state, last) { Pace::Stop } else { Pace::Restart };
+                return if apply(cmd, state) { Pace::Stop } else { Pace::Restart };
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Pace::Stop,
@@ -368,26 +381,21 @@ fn worker(source: SharedSource, info: VideoInfo, start: f64, io: Iface) {
     lower_thread_priority();
     let step = if info.fps.is_finite() && info.fps > 0.0 { 1.0 / info.fps } else { 1.0 / 30.0 };
     let repeat_limit = (UNKNOWN_DURATION_REPEAT_SECS / step).ceil().max(1.0) as usize;
-    let mut state = Playback { generation: 0, pos: start.max(0.0), live: true };
-    let mut last: Option<Arc<VideoFrame>> = None;
-    let mut repeats = 0usize;
+    // The last picture starts a step before the end.
+    let end = (info.duration > 0.0).then(|| (info.duration - step).max(0.0));
+    let mut state = Playback::at(start, 0);
 
     loop {
-        let generation_before = state.generation;
-        if drain_commands(&rx, &mut state, &mut last) {
+        if drain_commands(&rx, &mut state) {
             return;
-        }
-        if state.generation != generation_before {
-            repeats = 0;
         }
         if !state.live {
             // Fim do vídeo: dorme até um Seek (nada de girar CPU).
             match rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(cmd) => {
-                    if apply(cmd, &mut state, &mut last) {
+                    if apply(cmd, &mut state) {
                         return;
                     }
-                    repeats = 0;
                     continue;
                 }
                 Err(RecvTimeoutError::Timeout) => continue,
@@ -397,18 +405,20 @@ fn worker(source: SharedSource, info: VideoInfo, start: f64, io: Iface) {
 
         // Pacing: nunca decodificar muito à frente do relógio mestre (memória e
         // CPU ficam proporcionais ao playback, não ao throughput do decoder).
-        match pace(&clock, state.pos, &rx, &mut state, &mut last) {
+        match pace(&clock, &rx, &mut state) {
             Pace::Ready => {}
-            Pace::Restart => {
-                repeats = 0;
-                continue;
-            }
+            Pace::Restart => continue,
             Pace::Stop => return,
         }
 
-        let tick = Tick::from_seconds_f64(state.pos);
+        // The sound does not wait for the picture: one that is late makes up for it here (`catch_up`).
+        let ask = if state.first { Ask::exactly(state.pos) } else { state.catch_up.next(state.pos, clock.position(), step, end) };
+        let late = (ask.skipped > 0).then_some(Tick::ZERO);
+        let request = FrameRequest::full(Tick::from_seconds_f64(ask.at));
+        let before = filmcraft_codecs::gop_stats().decoded;
         let started = Instant::now();
-        let decoded = catch_unwind(AssertUnwindSafe(|| source.video_frame(FrameRequest::full(tick))));
+        let decoded = with_catch_up(late, || catch_unwind(AssertUnwindSafe(|| source.video_frame(request))));
+        state.catch_up.decoded(ask, filmcraft_codecs::gop_stats().decoded.saturating_sub(before));
         let frame = match decoded {
             Ok(Ok(f)) => f,
             Ok(Err(e)) => {
@@ -421,17 +431,21 @@ fn worker(source: SharedSource, info: VideoInfo, start: f64, io: Iface) {
                 return;
             }
         };
-        let same = last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &frame));
+        state.first = false;
+        if ask.skipped > 0 {
+            metrics.note_dropped(ask.skipped as u64, ask.skipped as u64);
+        }
+        let same = state.last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &frame));
         if same {
-            repeats += 1;
+            state.repeats += 1;
             metrics.note_decoded(started.elapsed());
         } else {
-            repeats = 0;
+            state.repeats = 0;
             // Latência percebida do frame: pedido ao hub + planos prontos para a GPU.
-            match frame_planes(&frame, state.pos) {
+            match frame_planes(&frame, ask.at) {
                 Ok(planes) => {
                     metrics.note_decoded(started.elapsed());
-                    last = Some(frame);
+                    state.last = Some(frame);
                     if tx.send(VideoMsg::Frame { frame: planes, generation: state.generation }).is_err() {
                         return; // UI fechou
                     }
@@ -444,9 +458,10 @@ fn worker(source: SharedSource, info: VideoInfo, start: f64, io: Iface) {
             }
         }
 
-        state.pos += step;
-        let over = info.duration > 0.0 && state.pos >= info.duration;
-        if over || repeats >= repeat_limit {
+        state.pos = ask.at + step;
+        // A microsecond of slack: the sum of the steps does not land on the duration exactly.
+        let over = info.duration > 0.0 && state.pos >= info.duration - 1e-6;
+        if over || state.repeats >= repeat_limit {
             let _ = tx.send(VideoMsg::End { generation: state.generation });
             state.live = false;
         }
@@ -506,6 +521,10 @@ fn to_unorm16(plane: &[u16], bits: u32, range: filmcraft_color::Range) -> Vec<u8
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use filmcraft_media::MediaSource;
+
     use super::*;
 
     #[test]
@@ -590,11 +609,133 @@ mod tests {
         path.to_string_lossy().to_string()
     }
 
-    /// Relógio mestre de teste com a posição já no fim: nada de pacing.
+    /// Relógio mestre de teste na altura do lead máximo: nada de pacing, e nada atrasado para um arquivo de poucos quadros.
     fn free_clock() -> Arc<Clock> {
         let clock = Arc::new(Clock::default());
-        clock.publish(1_000_000.0);
+        clock.publish(0.1);
         clock
+    }
+
+    /// A film with no file: the time only passes while it decodes, and each picture says which it is.
+    struct Film {
+        info: filmcraft_media::MediaInfo,
+        picture: VideoFrame,
+        clock: Arc<Clock>,
+        /// Seconds of the clock each picture takes.
+        cost: f64,
+        /// The next picture the decoder would take, in order.
+        next: Mutex<usize>,
+        /// Every request: the picture, and what the clock said when it was ready.
+        asked: Mutex<Vec<(usize, f64)>>,
+    }
+
+    impl Film {
+        const FPS: f64 = 25.0;
+
+        fn new(tag: &str, seconds: f64, cost: f64) -> Self {
+            let small = open_media(&y4m_no_temp(32, 24, 1, tag)).expect("a small video");
+            let picture = (*small.video_frame(FrameRequest::full(Tick::ZERO)).expect("a picture")).clone();
+            let mut info = small.info().clone();
+            info.duration = Tick::from_seconds_f64(seconds);
+            Self { info, picture, clock: Arc::new(Clock::default()), cost, next: Mutex::new(0), asked: Mutex::new(Vec::new()) }
+        }
+
+        /// What picture `n` has in its first sample.
+        fn mark(n: usize) -> u8 {
+            (n % 251) as u8
+        }
+    }
+
+    impl filmcraft_media::MediaSource for Film {
+        fn info(&self) -> &filmcraft_media::MediaInfo {
+            &self.info
+        }
+
+        /// One picture in two is needed by no other, and is left out on the way to one that is late.
+        fn video_frame(&self, request: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
+            let n = (request.time.seconds() * Self::FPS + 0.01) as usize;
+            let mut next = self.next.lock().unwrap();
+            let from = if n < *next { n } else { *next };
+            let late = filmcraft_media::cancel::catch_up().is_some();
+            let decoded = (from..n).filter(|k| !late || k % 2 == 0).count() + 1;
+            *next = n + 1;
+            self.clock.publish(self.clock.position() + decoded as f64 * self.cost);
+            self.asked.lock().unwrap().push((n, self.clock.position()));
+            let mut frame = self.picture.clone();
+            if let PixelData::Yuv8 { planes, .. } = &mut frame.data {
+                Arc::make_mut(&mut planes[0])[0] = Self::mark(n);
+            }
+            Ok(Arc::new(frame))
+        }
+
+        fn audio(&self, _: i64, _: usize, _: u32) -> filmcraft_media::Result<filmcraft_media::AudioBuffer> {
+            Err(filmcraft_media::MediaError::NoStream("audio"))
+        }
+    }
+
+    fn play(film: &Arc<Film>, start: f64) -> (VideoPipeline, Arc<Metrics>) {
+        let source: SharedSource = film.clone();
+        let info = VideoInfo::from_media(film.info()).expect("video");
+        let metrics = Arc::new(Metrics::new());
+        let pipeline = spawn(&source, info, true, start, metrics.clone(), film.clock.clone()).expect("a thread");
+        (pipeline, metrics)
+    }
+
+    fn next_message(pipeline: &VideoPipeline) -> VideoMsg {
+        pipeline.rx.recv_timeout(Duration::from_secs(20)).expect("the thread says something")
+    }
+
+    /// Everything until the end, as time and mark.
+    fn pictures(pipeline: &VideoPipeline) -> Vec<(f64, u8)> {
+        let mut all = Vec::new();
+        loop {
+            match next_message(pipeline) {
+                VideoMsg::Frame { frame, .. } => match &frame.planes {
+                    Planes::U8(planes) => all.push((frame.pts, planes[0][0])),
+                    Planes::U16(_) => panic!("8 bits"),
+                },
+                VideoMsg::End { .. } => return all,
+                VideoMsg::Error { detail, .. } => panic!("{detail}"),
+            }
+        }
+    }
+
+    /// A decoder that gives 20 pictures a second for a film of 25: the picture stays with the sound to the end, and what
+    /// it shows is the film's, each at its time.
+    #[test]
+    fn a_slow_decoder_stays_with_the_sound() {
+        let film = Arc::new(Film::new("slow", 60.0, 1.0 / 20.0));
+        let (pipeline, metrics) = play(&film, 0.0);
+        let shown = pictures(&pipeline);
+        for (n, ready) in film.asked.lock().unwrap().iter() {
+            let late = ready - *n as f64 / Film::FPS;
+            assert!(late < 0.6, "picture {n} was {late:.2} s late");
+        }
+        assert!(shown.len() > 600, "only {} pictures", shown.len());
+        assert!(shown.windows(2).all(|pair| pair[0].0 < pair[1].0), "out of order");
+        for (pts, mark) in &shown {
+            assert_eq!(*mark, Film::mark((pts * Film::FPS + 0.01) as usize), "the picture at {pts} is another one");
+        }
+        assert_eq!(metrics.snapshot().dropped as usize + shown.len(), 1500, "each picture is shown or counted as dropped");
+    }
+
+    /// After a seek the first picture is the one that was asked for, with the clock already past it.
+    #[test]
+    fn a_seek_shows_the_picture_it_asked_for() {
+        let film = Arc::new(Film::new("exact", 60.0, 0.5));
+        let (mut pipeline, _) = play(&film, 0.0);
+        assert!(matches!(next_message(&pipeline), VideoMsg::Frame { .. }));
+        film.clock.publish(33.0);
+        pipeline.seek(30.0);
+        let generation = pipeline.generation;
+        let first = loop {
+            match next_message(&pipeline) {
+                VideoMsg::Frame { frame, generation: g } if g == generation => break frame.pts,
+                VideoMsg::Frame { .. } => {}
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!((first - 30.0).abs() < 1e-9, "{first}");
     }
 
     /// Gera um Y4M minúsculo (4:2:0, 3 frames) e exercita o caminho real
@@ -653,17 +794,17 @@ mod tests {
         assert!(early < 40, "decode não pode correr o arquivo com o relógio parado (chegou {early})");
 
         // Avançar o relógio libera o resto.
-        clock.publish(10.0);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut total = early;
         while total < 60 && std::time::Instant::now() < deadline {
+            clock.publish(total as f64 / 25.0);
             match pipeline.rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(VideoMsg::Frame { .. }) => total += 1,
                 Ok(VideoMsg::End { .. }) | Ok(VideoMsg::Error { .. }) => break,
                 Err(_) => break,
             }
         }
-        assert!(total > early, "o relógio avançando precisa liberar frames (antes {early}, depois {total})");
+        assert_eq!(total, 60, "o relógio avançando precisa liberar todos os frames (antes {early})");
     }
 
     /// Container inválido vira erro, não panic.

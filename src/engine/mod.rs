@@ -30,6 +30,7 @@
 //! (aviso não-fatal) e a faixa continua — nunca vira fim de faixa.
 
 mod audio_tracks;
+mod catch_up;
 mod channels;
 mod decoder;
 mod diag;

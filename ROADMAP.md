@@ -11,6 +11,9 @@ decisions that govern the app.
 
 ## Known open items
 
+- **Slow decoding** — when the decoder cannot keep up, pictures are skipped and the sound goes on. In a film with no
+  pictures that can be left out (no B-frames: phones, screen recorders) the delay is limited only by the distance between
+  keyframes, which the vendored `MediaSource` does not tell the player.
 - **4K HEVC hwdec** — MF/DXVA covers Main/Main 10 and VP9/AV1; real 4K HEVC on
   hardware is still to be validated (SW may not hold up alone, and the GPU→CPU readback grows
   with the resolution).

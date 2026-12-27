@@ -86,6 +86,9 @@ changing anything:** the rules below are the summary, not the whole.
   (`src/writer.rs`), as the flush of a slow disk would be a late frame; a stop, the end of a track, closing and the end
   of the session save on the UI thread after `Writer::overtake`, so the older position never lands on the newer one. A
   failed save stays pending and goes with the next one; a choice says so in the status line, a position in the session log
+- A picture that is late: the sound never waits, and `engine/catch_up.rs` says which picture to decode next. It knows
+  neither where the keyframes are nor whether a picture can be left out (the vendored decoder does): a film with none to
+  leave out catches up only at a keyframe. The first picture after a seek is always the exact one
 - A position is remembered only while the engine has the file open (`PlayerApp::opened`): a file that does not open, and
   a window closed after a stop, leave the saved one alone. Only `Event::TrackEnded` (and the `End` of a film with no
   sound) sets it back to 0; a track that fails is `Event::TrackFailed`, and keeps the position it had. In the first
