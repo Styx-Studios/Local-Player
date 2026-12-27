@@ -16,7 +16,6 @@
 
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::Arc;
 
 use filmcraft_codecs::OggSource;
 use filmcraft_media::MediaSource;
@@ -30,6 +29,7 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
 use super::channels::Layout;
+use super::file::MediaFile;
 
 /// Um pedaço de PCM decodificado (entrelaçado, na taxa da fonte).
 pub(super) struct Chunk {
@@ -61,26 +61,16 @@ pub(super) trait AudioSource {
 }
 
 /// Abre `path` no backend adequado.
-pub(super) fn open(path: &str) -> Result<Box<dyn AudioSource>, String> {
+pub(super) fn open(path: &str, file: &MediaFile) -> Result<Box<dyn AudioSource>, String> {
     let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let ogg_opus = matches!(ext.as_str(), "ogg" | "oga") && sniff_opus(path)?;
-    if ext == "opus" || ogg_opus { Ok(Box::new(OggOpusSource::open(path)?)) } else { Ok(Box::new(SymphoniaSource::open(path, &ext)?)) }
+    let ogg_opus = matches!(ext.as_str(), "ogg" | "oga") && sniff_opus(file)?;
+    if ext == "opus" || ogg_opus { Ok(Box::new(OggOpusSource::open(path, file)?)) } else { Ok(Box::new(SymphoniaSource::open(file, &ext)?)) }
 }
 
 /// `true` se o começo do arquivo Ogg declara uma stream Opus.
-fn sniff_opus(path: &str) -> Result<bool, String> {
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut buf = [0u8; 4096];
-    let mut len = 0;
-    while len < buf.len() {
-        match file.read(&mut buf[len..]) {
-            Ok(0) => break,
-            Ok(n) => len += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    Ok(buf[..len].windows(8).any(|w| w == b"OpusHead"))
+fn sniff_opus(file: &MediaFile) -> Result<bool, String> {
+    let head = file.head(4096).map_err(|e| e.to_string())?;
+    Ok(head.windows(8).any(|w| w == b"OpusHead"))
 }
 
 // ── symphonia ────────────────────────────────────────────────────────────
@@ -97,9 +87,8 @@ struct SymphoniaSource {
 }
 
 impl SymphoniaSource {
-    fn open(path: &str, ext: &str) -> Result<Self, String> {
-        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-        let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    fn open(file: &MediaFile, ext: &str) -> Result<Self, String> {
+        let stream = MediaSourceStream::new(Box::new(file.stream()), Default::default());
         let mut hint = Hint::new();
         hint.with_extension(ext);
         // Gapless só no MP3 (atraso/padding declarados pelo LAME/Xing); os
@@ -107,7 +96,7 @@ impl SymphoniaSource {
         // próprio demuxer. Um Xing/Info com contagem ZERADA (o que um ffmpeg
         // escrevendo em pipe/corte deixa) faz o symphonia calcular
         // `0 - delay - padding` e estourar: nesse caso o gapless fica de fora.
-        let gapless = ext == "mp3" && mp3_gapless_ok(path);
+        let gapless = ext == "mp3" && mp3_gapless_ok(file);
         let opts = FormatOptions { enable_gapless: gapless, ..FormatOptions::default() };
         let probed = symphonia::default::get_probe().format(&hint, stream, &opts, &MetadataOptions::default()).map_err(|e| e.to_string())?;
         let format = probed.format;
@@ -126,14 +115,13 @@ impl SymphoniaSource {
         let rate = params.sample_rate.ok_or_else(|| "unknown sample rate".to_string())?;
         let mpeg = is_mpeg_audio_ext(ext);
         let declared = params.n_frames.map(|n| n as f64 / f64::from(rate));
-        let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let declared_ok = declared.is_some_and(|d| plausible_duration(d, file_len));
+        let declared_ok = declared.is_some_and(|d| plausible_duration(d, file.len()));
         // Duração não confiável em MPEG de áudio: conta os cabeçalhos de frame
         // (barato e sem decode). É o que salva o MP3 cortado, cujo Xing declara
         // zero frames — sem isso a barra de seek vira ~4·10^14 s e qualquer
         // arrasto pra frente vira um seek para o infinito. Os outros formatos
         // mantêm a duração do container (não têm o defeito do Xing).
-        let duration = if mpeg { if declared_ok { declared } else { scan_mpeg_audio_duration(path) } } else { declared };
+        let duration = if mpeg { if declared_ok { declared } else { scan_mpeg_audio_duration(file) } } else { declared };
         let decoder = symphonia::default::get_codecs().make(&params, &DecoderOptions::default()).map_err(|e| e.to_string())?;
         Ok(Self { format, decoder, track_id, rate, duration, last_pos: 0.0 })
     }
@@ -248,9 +236,8 @@ struct OggOpusSource {
 const OPUS_CHUNK_FRAMES: usize = 4_800;
 
 impl OggOpusSource {
-    fn open(path: &str) -> Result<Self, String> {
-        let bytes: Arc<[u8]> = std::fs::read(path).map_err(|e| e.to_string())?.into();
-        let src = OggSource::open(path, bytes).map_err(|e| e.to_string())?;
+    fn open(path: &str, file: &MediaFile) -> Result<Self, String> {
+        let src = OggSource::open_reader(path, file.reader()).map_err(|e| e.to_string())?;
         let info = src.info();
         let stream = info.audio_streams.first().ok_or_else(|| "no audio stream".to_string())?;
         let rate = if stream.sample_rate > 0 { stream.sample_rate } else { 48_000 };
@@ -417,8 +404,8 @@ impl MpegFrame {
 }
 
 /// Primeiro frame MPEG válido do arquivo (offset + header), pulando ID3/capa.
-fn find_first_mpeg_frame(path: &str) -> Option<(u64, MpegFrame)> {
-    let mut file = std::fs::File::open(path).ok()?;
+fn find_first_mpeg_frame(file: &MediaFile) -> Option<(u64, MpegFrame)> {
+    let mut file = file.stream();
     let mut buf = vec![0u8; 64 * 1024];
     let mut base = 0u64;
     let mut keep = 0usize;
@@ -452,15 +439,12 @@ fn find_first_mpeg_frame(path: &str) -> Option<(u64, MpegFrame)> {
 /// `false` quando o Xing/Info declara 0 frames: o gapless do symphonia
 /// subtrai delay/padding desse número e estoura (4,18·10^14 s no release,
 /// panic no debug). Sem gapless, `n_frames` fica 0 e a duração do scan vale.
-fn mp3_gapless_ok(path: &str) -> bool {
-    let Some((offset, frame)) = find_first_mpeg_frame(path) else { return true };
+fn mp3_gapless_ok(file: &MediaFile) -> bool {
+    let Some((offset, frame)) = find_first_mpeg_frame(file) else { return true };
     if frame.layer != 1 {
         return true;
     }
-    let mut file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return true,
-    };
+    let mut file = file.stream();
     if file.seek(SeekFrom::Start(offset + 4 + frame.side_info_len() as u64)).is_err() {
         return true;
     }
@@ -480,9 +464,9 @@ fn mp3_gapless_ok(path: &str) -> bool {
 }
 
 /// Duração de MPEG de áudio pela contagem de cabeçalhos de frame (sem decode).
-fn scan_mpeg_audio_duration(path: &str) -> Option<f64> {
-    let (start, _) = find_first_mpeg_frame(path)?;
-    let mut file = std::fs::File::open(path).ok()?;
+fn scan_mpeg_audio_duration(file: &MediaFile) -> Option<f64> {
+    let (start, _) = find_first_mpeg_frame(file)?;
+    let mut file = file.stream();
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut seconds = 0.0f64;
@@ -510,11 +494,12 @@ fn scan_mpeg_audio_duration(path: &str) -> Option<f64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use super::super::file::Wanted;
     use super::*;
 
     /// WAV PCM 16 bits mono 8 kHz com 4 amostras (0, +0,5, -0,5, 0).
-    fn wav_pcm16() -> Vec<u8> {
+    pub(in crate::engine) fn wav_pcm16() -> Vec<u8> {
         let samples: [i16; 4] = [0, 16_384, -16_384, 0];
         let data_len = (samples.len() * 2) as u32;
         let mut v = Vec::with_capacity(44 + data_len as usize);
@@ -538,7 +523,7 @@ mod tests {
 
     /// Decodifica a faixa inteira (taxa declarada, canais, samples, duração).
     fn decode_all(path: &str) -> Result<(u32, usize, Vec<f32>, Option<f64>), String> {
-        let mut src = open(path)?;
+        let mut src = open(path, &file(path))?;
         let rate = src.sample_rate();
         let duration = src.duration();
         let mut channels = 0;
@@ -548,6 +533,10 @@ mod tests {
             samples.extend(chunk.samples);
         }
         Ok((rate, channels, samples, duration))
+    }
+
+    fn file(path: &str) -> MediaFile {
+        MediaFile::open(Path::new(path), Wanted::default()).expect("the test's file")
     }
 
     /// Exercita o caminho real probe → default audio track → decode loop com
@@ -606,8 +595,8 @@ mod tests {
     fn mp3_com_xing_zerado_nao_vira_duracao_absurda() {
         let path = temp_media("mp3", &mp3_sintetico(40));
         let Some(path_str) = path.to_str() else { return };
-        assert!(!mp3_gapless_ok(path_str), "Xing com 0 frames não pode ligar o gapless");
-        let opened = SymphoniaSource::open(path_str, "mp3");
+        assert!(!mp3_gapless_ok(&file(path_str)), "Xing com 0 frames não pode ligar o gapless");
+        let opened = SymphoniaSource::open(&file(path_str), "mp3");
         let duration = match &opened {
             Ok(src) => src.duration(),
             Err(_) => None,
@@ -630,7 +619,7 @@ mod tests {
     fn seek_alem_do_fim_restaura_e_a_faixa_continua() {
         let path = temp_media("mp3", &mp3_sintetico(80));
         let Some(path_str) = path.to_str() else { return };
-        let opened = SymphoniaSource::open(path_str, "mp3");
+        let opened = SymphoniaSource::open(&file(path_str), "mp3");
         assert!(opened.is_ok(), "MP3 sintético não abriu: {:?}", opened.err());
         let Ok(mut src) = opened else {
             return;
@@ -654,7 +643,7 @@ mod tests {
     fn seek_dentro_da_faixa_e_clamp_do_fim() {
         let path = temp_media("mp3", &mp3_sintetico(80));
         let Some(path_str) = path.to_str() else { return };
-        let opened = SymphoniaSource::open(path_str, "mp3");
+        let opened = SymphoniaSource::open(&file(path_str), "mp3");
         assert!(opened.is_ok(), "MP3 sintético não abriu: {:?}", opened.err());
         let Ok(mut src) = opened else {
             return;
@@ -678,7 +667,7 @@ mod tests {
     fn wav_aceita_seek() {
         let path = temp_media("wav", &wav_pcm16());
         let Some(path_str) = path.to_str() else { return };
-        let opened = SymphoniaSource::open(path_str, "wav");
+        let opened = SymphoniaSource::open(&file(path_str), "wav");
         assert!(opened.is_ok(), "WAV de teste não abriu: {:?}", opened.err());
         let Ok(mut src) = opened else {
             return;

@@ -20,13 +20,14 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
 use std::{fmt, path::Path};
 
 use filmcraft_frame::{PixelData, VideoFrame};
-use filmcraft_media::cancel::with_catch_up;
-use filmcraft_media::{FrameRequest, MediaError, SharedReader, SharedSource};
+use filmcraft_media::cancel::{with_cancel, with_catch_up};
+use filmcraft_media::{FrameRequest, MediaError, SharedSource};
 use filmcraft_time::Tick;
 
 use crate::metrics::Metrics;
@@ -37,6 +38,7 @@ use super::catch_up::{Ask, CatchUp};
 use super::channels::Layout;
 use super::decoder::{AudioSource, Chunk, Seeked};
 use super::error::EngineError;
+use super::file::{MediaFile, Wanted};
 
 /// Maior lado aceito no decode/render (igual ao limite do render).
 pub const MAX_DIMENSION: u32 = crate::video::MAX_DIMENSION;
@@ -101,19 +103,20 @@ pub(super) fn is_video_container(path: &str) -> bool {
 
 /// Abre um container pelo hub, lendo o arquivo sob demanda (índice agora,
 /// samples quando pedidos — não carrega o arquivo inteiro na memória).
-pub(super) fn open_media(path: &str) -> Result<SharedSource, EngineError> {
-    let file = filmcraft_media::reader::FileReader::open(Path::new(path)).map_err(|e| EngineError::Open(format!("{path}: {e}")))?;
-    let reader: SharedReader = Arc::new(file);
-    filmcraft_media::reader::open_reader(path, reader, &filmcraft_codecs::reader_openers(), &filmcraft_codecs::openers())
+pub(super) fn open_media(path: &str, file: &MediaFile) -> Result<SharedSource, EngineError> {
+    filmcraft_media::reader::open_reader(path, file.reader(), &filmcraft_codecs::reader_openers(), &filmcraft_codecs::openers())
         .map_err(|e| EngineError::Open(e.to_string()))
+}
+
+/// The file at `path`, to be read while it is `wanted`.
+pub(super) fn open_file(path: &str, wanted: Wanted) -> Result<MediaFile, EngineError> {
+    MediaFile::open(Path::new(path), wanted).map_err(|e| EngineError::Open(format!("{path}: {e}")))
 }
 
 /// Faixas de legenda embutidas do container (o `--probe` lista; a UI extrai as
 /// cues por [`crate::subtitle`]). Só lê o índice/`Tracks`, nunca o payload.
-pub(super) fn subtitle_tracks(path: &str) -> Result<Vec<filmcraft_codecs::subtitles::SubtitleTrack>, EngineError> {
-    let file = filmcraft_media::reader::FileReader::open(Path::new(path)).map_err(|e| EngineError::Open(format!("{path}: {e}")))?;
-    let reader: SharedReader = Arc::new(file);
-    filmcraft_codecs::subtitles::probe(&reader).map_err(|e| EngineError::Open(e.to_string()))
+pub(super) fn subtitle_tracks(file: &MediaFile) -> Result<Vec<filmcraft_codecs::subtitles::SubtitleTrack>, EngineError> {
+    filmcraft_codecs::subtitles::probe(&file.reader()).map_err(|e| EngineError::Open(e.to_string()))
 }
 
 // ── áudio do container ───────────────────────────────────────────────────
@@ -188,6 +191,7 @@ impl AudioSource for MediaAudio {
 
 // ── pipeline de vídeo ────────────────────────────────────────────────────
 
+/// What the UI asks of the thread. A seek also cancels the picture being decoded (`VideoPipeline::cancel`).
 enum VideoCmd {
     Seek { secs: f64, generation: u64 },
     Stop,
@@ -219,6 +223,9 @@ pub struct VideoPipeline {
     /// Geração corrente de seek (mensagens de gerações antigas são velhas).
     pub generation: u64,
     cmd: Sender<VideoCmd>,
+    /// Set after each command: the picture being decoded (a seek may have to decode seconds of film to get to its own)
+    /// is given up, and the thread goes to the command.
+    cancel: Arc<AtomicBool>,
     rx: Receiver<VideoMsg>,
 }
 
@@ -234,15 +241,22 @@ impl VideoPipeline {
     pub fn scripted(info: VideoInfo, has_audio: bool) -> (Self, SyncSender<VideoMsg>) {
         let (cmd, _) = std::sync::mpsc::channel();
         let (tx, rx) = sync_channel(RING);
-        (Self { info, has_audio, generation: 0, cmd, rx }, tx)
+        (Self { info, has_audio, generation: 0, cmd, cancel: Arc::default(), rx }, tx)
     }
 
     /// Seek: incrementa a geração, manda a thread reposicionar e descarta o que
     /// ainda estava no canal (frames velhos).
     pub fn seek(&mut self, secs: f64) {
         self.generation = self.generation.wrapping_add(1);
-        let _ = self.cmd.send(VideoCmd::Seek { secs: if secs.is_finite() { secs.max(0.0) } else { 0.0 }, generation: self.generation });
+        self.send(VideoCmd::Seek { secs: if secs.is_finite() { secs.max(0.0) } else { 0.0 }, generation: self.generation });
         self.drain();
+    }
+
+    fn send(&self, cmd: VideoCmd) {
+        // The thread may have ended, with the last picture or an error.
+        let _ = self.cmd.send(cmd);
+        // In this order: the thread lowers the flag before it looks at the commands.
+        self.cancel.store(true, Ordering::Release);
     }
 
     /// Próxima mensagem (não bloqueia).
@@ -259,7 +273,7 @@ impl VideoPipeline {
 
 impl Drop for VideoPipeline {
     fn drop(&mut self) {
-        let _ = self.cmd.send(VideoCmd::Stop);
+        self.send(VideoCmd::Stop);
     }
 }
 
@@ -278,10 +292,11 @@ pub(super) fn spawn(
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
     let (frame_tx, frame_rx) = sync_channel(RING);
     let src = source.clone();
-    let io = Iface { rx: cmd_rx, tx: frame_tx, name: source.info().name.clone(), metrics, clock };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let io = Iface { rx: cmd_rx, cancel: cancel.clone(), tx: frame_tx, name: source.info().name.clone(), metrics, clock };
     let spawned = std::thread::Builder::new().name("video-decode".into()).spawn(move || worker(src, info, start, io));
     match spawned {
-        Ok(_) => Ok(VideoPipeline { info, has_audio, generation: 0, cmd: cmd_tx, rx: frame_rx }),
+        Ok(_) => Ok(VideoPipeline { info, has_audio, generation: 0, cmd: cmd_tx, cancel, rx: frame_rx }),
         Err(e) => Err(EngineError::Open(format!("video thread: {e}"))),
     }
 }
@@ -378,6 +393,7 @@ fn lower_thread_priority() {}
 /// source e da faixa.
 struct Iface {
     rx: Receiver<VideoCmd>,
+    cancel: Arc<AtomicBool>,
     tx: SyncSender<VideoMsg>,
     name: String,
     metrics: Arc<Metrics>,
@@ -385,7 +401,7 @@ struct Iface {
 }
 
 fn worker(source: SharedSource, info: VideoInfo, start: f64, io: Iface) {
-    let Iface { rx, tx, name, metrics, clock } = io;
+    let Iface { rx, cancel, tx, name, metrics, clock } = io;
     lower_thread_priority();
     let step = if info.fps.is_finite() && info.fps > 0.0 { 1.0 / info.fps } else { 1.0 / 30.0 };
     let repeat_limit = (UNKNOWN_DURATION_REPEAT_SECS / step).ceil().max(1.0) as usize;
@@ -395,6 +411,7 @@ fn worker(source: SharedSource, info: VideoInfo, start: f64, io: Iface) {
     let mut shown = false;
 
     loop {
+        cancel.store(false, Ordering::Release);
         if drain_commands(&rx, &mut state) {
             return;
         }
@@ -426,7 +443,11 @@ fn worker(source: SharedSource, info: VideoInfo, start: f64, io: Iface) {
         let request = FrameRequest::full(Tick::from_seconds_f64(ask.at));
         let before = filmcraft_codecs::gop_stats().decoded;
         let started = Instant::now();
-        let decoded = with_catch_up(late, || catch_unwind(AssertUnwindSafe(|| source.video_frame(request))));
+        let decoded = with_cancel(&cancel, || with_catch_up(late, || catch_unwind(AssertUnwindSafe(|| source.video_frame(request)))));
+        // The command that cancelled it is waiting. The decoder is as it was, and the same picture may be asked for again.
+        if matches!(decoded, Ok(Err(MediaError::Cancelled))) {
+            continue;
+        }
         state.catch_up.decoded(ask, filmcraft_codecs::gop_stats().decoded.saturating_sub(before));
         // Latência percebida do frame: pedido ao hub + planos prontos para a GPU.
         let decoded = decoded.map(|decoded| {
@@ -638,6 +659,10 @@ mod tests {
         path.to_string_lossy().to_string()
     }
 
+    fn open_path(path: &str) -> Result<SharedSource, EngineError> {
+        open_media(path, &open_file(path, Wanted::default())?)
+    }
+
     /// Relógio mestre de teste na altura do lead máximo: nada de pacing, e nada atrasado para um arquivo de poucos quadros.
     fn free_clock() -> Arc<Clock> {
         let clock = Arc::new(Clock::default());
@@ -664,7 +689,7 @@ mod tests {
         const FPS: f64 = 25.0;
 
         fn new(tag: &str, seconds: f64, cost: f64) -> Self {
-            let small = open_media(&y4m_no_temp(32, 24, 1, tag)).expect("a small video");
+            let small = open_path(&y4m_no_temp(32, 24, 1, tag)).expect("a small video");
             let picture = (*small.video_frame(FrameRequest::full(Tick::ZERO)).expect("a picture")).clone();
             let mut info = small.info().clone();
             info.duration = Tick::from_seconds_f64(seconds);
@@ -797,6 +822,65 @@ mod tests {
         assert!(matches!(frame_planes(&VideoFrame::rgba8(1, 1, vec![0; 4]), 0.0), Err((true, _))));
     }
 
+    /// One seek after another: the decoder gives up the way to the first ones, and none is taken for a refused picture.
+    #[test]
+    fn a_new_seek_cancels_the_one_before() {
+        /// Takes for ever to get anywhere but to the start, unless it is told to give up.
+        struct Slow(Film);
+        impl filmcraft_media::MediaSource for Slow {
+            fn info(&self) -> &filmcraft_media::MediaInfo {
+                self.0.info()
+            }
+            fn video_frame(&self, request: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while (10.0..40.0).contains(&request.time.seconds()) {
+                    if filmcraft_media::cancel::cancelled() {
+                        return Err(MediaError::Cancelled);
+                    }
+                    assert!(Instant::now() < deadline, "nobody cancelled it");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                self.0.video_frame(request)
+            }
+            fn audio(&self, _: i64, _: usize, _: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
+                Err(MediaError::NoStream("audio"))
+            }
+        }
+        let film = Film::new("seeks", 60.0, 0.0);
+        let (clock, info) = (film.clock.clone(), VideoInfo::from_media(film.info()).expect("video"));
+        let slow = Arc::new(Slow(film));
+        let source: SharedSource = slow.clone();
+        let mut pipeline = spawn(&source, info, true, 0.0, Arc::new(Metrics::new()), clock.clone()).expect("a thread");
+        assert!(matches!(next_message(&pipeline), VideoMsg::Frame { .. }));
+        for secs in [10.0, 20.0, 30.0, 50.0] {
+            clock.publish(secs);
+            pipeline.seek(secs);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        loop {
+            match next_message(&pipeline) {
+                VideoMsg::Frame { frame, generation } if generation == pipeline.generation => {
+                    assert!((frame.pts - 50.0).abs() < 1e-9, "{}", frame.pts);
+                    break;
+                }
+                VideoMsg::Frame { .. } => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        let asked: Vec<usize> = slow.0.asked.lock().unwrap().iter().map(|(n, _)| *n).collect();
+        assert!(asked.iter().all(|n| *n < 250 || *n >= 1250), "{asked:?}");
+        // Closing the file does not wait for it either.
+        clock.publish(20.0);
+        pipeline.seek(20.0);
+        let ended = Arc::downgrade(&slow);
+        drop((pipeline, source, slow));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ended.strong_count() > 0 {
+            assert!(Instant::now() < deadline, "the thread is still decoding");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// After a seek the first picture is the one that was asked for, with the clock already past it.
     #[test]
     fn a_seek_shows_the_picture_it_asked_for() {
@@ -823,7 +907,7 @@ mod tests {
         let (w, h) = (32u32, 24u32);
         let name = y4m_no_temp(w, h, 3, "small");
 
-        let source = open_media(&name).expect("abrir Y4M");
+        let source = open_path(&name).expect("abrir Y4M");
         let info = source.info();
         let vinfo = VideoInfo::from_media(info).expect("vídeo");
         assert_eq!((vinfo.width, vinfo.height), (w, h));
@@ -856,7 +940,7 @@ mod tests {
     #[test]
     fn pacing_segura_o_decode_no_relogio() {
         let name = y4m_no_temp(32, 24, 60, "pace");
-        let source = open_media(&name).expect("abrir Y4M");
+        let source = open_path(&name).expect("abrir Y4M");
         let vinfo = VideoInfo::from_media(source.info()).expect("vídeo");
         let clock = Arc::new(Clock::default());
         clock.publish(0.0);
@@ -890,7 +974,7 @@ mod tests {
     fn arquivo_corrompido_vira_erro() {
         let path = crate::scratch::folder("bad").join("video.mp4");
         assert!(std::fs::write(&path, b"isto nao e um mp4").is_ok());
-        let result = open_media(&path.to_string_lossy());
+        let result = open_path(&path.to_string_lossy());
         assert!(result.is_err(), "arquivo inválido precisa falhar");
     }
 }

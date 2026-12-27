@@ -35,6 +35,7 @@ mod channels;
 mod decoder;
 mod diag;
 mod error;
+mod file;
 // The real sound output is not in the test program.
 #[cfg_attr(test, path = "output_double.rs")]
 mod output;
@@ -46,6 +47,7 @@ mod video;
 pub use audio_tracks::AudioTrackInfo;
 pub use diag::{BenchReport, ProbeReport, bench, probe};
 pub use error::{EngineError, ErrorKind};
+pub use file::{MediaFile, Wanted};
 pub use transport::Transport;
 pub use video::{VideoInfo, VideoMsg, VideoPipeline};
 
@@ -155,6 +157,8 @@ struct Sent {
 struct Events {
     tx: Sender<Sent>,
     of: Option<u64>,
+    /// The last `play` or `stop` there was, which may be later than the one the engine is at.
+    last: Arc<AtomicU64>,
 }
 
 impl Events {
@@ -164,7 +168,12 @@ impl Events {
     }
 
     fn of_no_file(&self) -> Self {
-        Self { tx: self.tx.clone(), of: None }
+        Self { of: None, ..self.clone() }
+    }
+
+    /// What is being done now, for as long as nothing else is asked for.
+    fn wanted(&self) -> Wanted {
+        Wanted::new(self.of.unwrap_or_default(), self.last.clone())
     }
 }
 
@@ -210,8 +219,9 @@ pub struct PlayerEngine {
     cmd: Option<Sender<(u64, Cmd)>>,
     ev: Receiver<Sent>,
     /// The number of the last `play` or `stop`. What the engine says of the file before it doesn't count any more:
-    /// its duration, its position or its end would be taken as this one's.
-    asked: u64,
+    /// its duration, its position or its end would be taken as this one's. The engine sees it at once, and leaves what it
+    /// was opening.
+    asked: Arc<AtomicU64>,
     clock: Arc<Clock>,
     transport: Transport,
     position: f64,
@@ -228,7 +238,8 @@ impl PlayerEngine {
     pub fn new(metrics: Arc<Metrics>) -> Self {
         let (cmd_tx, cmd_rx) = channel();
         let (ev_tx, ev_rx) = channel();
-        let events = Events { tx: ev_tx, of: None };
+        let asked = Arc::new(AtomicU64::new(0));
+        let events = Events { tx: ev_tx, of: None, last: asked.clone() };
         let engine = events.clone();
         let clock = Arc::new(Clock::default());
         let shared = clock.clone();
@@ -241,7 +252,7 @@ impl PlayerEngine {
                 None
             }
         };
-        Self { cmd, ev: ev_rx, asked: 0, clock, transport: Transport::Stopped, position: 0.0, duration: 0.0 }
+        Self { cmd, ev: ev_rx, asked, clock, transport: Transport::Stopped, position: 0.0, duration: 0.0 }
     }
 
     /// Sem a thread do motor (nem saída de áudio): os comandos caem no vazio. Para os testes de UI, que montam o
@@ -256,14 +267,28 @@ impl PlayerEngine {
     #[cfg(test)]
     pub fn scripted() -> (Self, impl Fn(u64, Event)) {
         let (tx, ev) = channel();
-        let engine = Self { cmd: None, ev, asked: 0, clock: Arc::new(Clock::default()), transport: Transport::Stopped, position: 0.0, duration: 0.0 };
-        (engine, move |of, event| Events { tx: tx.clone(), of: Some(of) }.send(event))
+        let engine = Self {
+            cmd: None,
+            ev,
+            asked: Arc::default(),
+            clock: Arc::new(Clock::default()),
+            transport: Transport::Stopped,
+            position: 0.0,
+            duration: 0.0,
+        };
+        let says = Events { tx, of: None, last: engine.asked.clone() };
+        (engine, move |of, event| Events { of: Some(of), ..says.clone() }.send(event))
     }
 
     fn send(&self, cmd: Cmd) {
         if let Some(tx) = &self.cmd {
-            let _ = tx.send((self.asked, cmd));
+            let _ = tx.send((self.asked.load(Ordering::Acquire), cmd));
         }
+    }
+
+    /// The file that is open now, or being opened, until another one is or it is stopped.
+    pub fn wanted(&self) -> Wanted {
+        Wanted::new(self.asked.load(Ordering::Acquire), self.asked.clone())
     }
 
     /// Abre `path` e toca a partir de `start_at` segundos. `audio_language` is the language of the audio
@@ -271,7 +296,7 @@ impl PlayerEngine {
     pub fn play(&mut self, path: &str, start_at: f64, audio_language: &str) {
         self.position = start_at.max(0.0);
         self.duration = 0.0;
-        self.asked += 1;
+        self.asked.fetch_add(1, Ordering::AcqRel);
         self.clock.set_audio(None);
         self.clock.publish(self.position);
         self.send(Cmd::Play { path: path.to_string(), start_at, audio_language: audio_language.to_owned() });
@@ -291,7 +316,7 @@ impl PlayerEngine {
     }
 
     pub fn stop(&mut self) {
-        self.asked += 1;
+        self.asked.fetch_add(1, Ordering::AcqRel);
         self.clock.set_audio(None);
         self.clock.publish(0.0);
         self.send(Cmd::Stop);
@@ -323,9 +348,10 @@ impl PlayerEngine {
     /// Drena os eventos do motor, atualizando o estado espelhado na UI. Os que ainda são do arquivo anterior ficam fora.
     pub fn poll(&mut self) -> Vec<Event> {
         let mut out = Vec::new();
+        let asked = self.asked.load(Ordering::Acquire);
         loop {
             match self.ev.try_recv() {
-                Ok(Sent { of, .. }) if of.is_some_and(|of| of != self.asked) => {}
+                Ok(Sent { of, .. }) if of.is_some_and(|of| of != asked) => {}
                 Ok(Sent { event: ev, .. }) => {
                     match &ev {
                         Event::DurationKnown(d) => self.duration = *d,
@@ -364,6 +390,34 @@ impl PlayerEngine {
 }
 
 // ── thread do motor ──────────────────────────────────────────────────────
+
+/// What is left to do of the commands that came while the engine was busy (opening a file, or getting to a point of it):
+/// nothing before the last file asked for, and of each kind only the last. A key held down asks for thirty seeks a
+/// second, and each may take longer than that.
+fn gather(queue: Vec<(u64, Cmd)>) -> Vec<(u64, Cmd)> {
+    let file = queue.iter().rposition(|(_, cmd)| matches!(cmd, Cmd::Play { .. } | Cmd::Stop)).unwrap_or(0);
+    let mut later = [false; 6];
+    let mut left: Vec<_> = queue
+        .into_iter()
+        .enumerate()
+        .rev()
+        .filter(|(at, (_, cmd))| {
+            // The second says that it is of the sound output, whatever the file.
+            let (kind, stays) = match cmd {
+                Cmd::Play { .. } | Cmd::Stop => (0, false),
+                Cmd::Pause | Cmd::Resume => (1, false),
+                Cmd::Seek(_) => (2, false),
+                Cmd::AudioStream(_) => (3, false),
+                Cmd::Volume(_) => (4, true),
+                Cmd::Mute(_) => (5, true),
+            };
+            (stays || *at >= file) && !std::mem::replace(&mut later[kind], true)
+        })
+        .map(|(_, cmd)| cmd)
+        .collect();
+    left.reverse();
+    left
+}
 
 /// PCM já convertido para stereo na taxa do device, esperando espaço no ring.
 #[derive(Default)]
@@ -532,9 +586,11 @@ fn run(rx: Receiver<(u64, Cmd)>, mut events: Events, clock: Arc<Clock>, metrics:
         // parado, pode dormir mais (comandos acordam na hora).
         let wait = if st.transport.decodes() { Duration::from_millis(10) } else { Duration::from_millis(120) };
         match rx.recv_timeout(wait) {
-            Ok((asked, cmd)) => {
-                events.of = Some(asked);
-                handle_command(cmd, &mut st, &events, &clock, &metrics);
+            Ok(first) => {
+                for (asked, cmd) in gather(std::iter::once(first).chain(rx.try_iter()).collect()) {
+                    events.of = Some(asked);
+                    handle_command(cmd, &mut st, &events, &clock, &metrics);
+                }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -611,7 +667,7 @@ fn handle_command(cmd: Cmd, st: &mut EngineState, events: &Events, clock: &Arc<C
                 }
             }
             let rate = st.session.as_ref().map_or(48_000, |s| s.rate);
-            let opened = match catch_unwind(AssertUnwindSafe(|| open_track_media(&path, start_at, rate, &audio_language, metrics, clock))) {
+            let opened = match catch_unwind(AssertUnwindSafe(|| open_track_media(&path, events.wanted(), start_at, rate, &audio_language, metrics, clock))) {
                 Ok(Ok(o)) => o,
                 Ok(Err(e)) => {
                     end_track(st, clock, events, Some(e));
@@ -781,14 +837,16 @@ fn end_track(st: &mut EngineState, clock: &Clock, events: &Events, why: Option<E
 /// (vídeo + áudio de uma vez); arquivo de áudio pela fase 2 (symphonia/Opus).
 fn open_track_media(
     path: &str,
+    wanted: Wanted,
     start_at: f64,
     rate: u32,
     audio_language: &str,
     metrics: &Arc<Metrics>,
     clock: &Arc<Clock>,
 ) -> Result<OpenedTrack, EngineError> {
+    let file = video::open_file(path, wanted)?;
     if video::is_video_container(path) {
-        let source = video::open_media(path)?;
+        let source = video::open_media(path, &file)?;
         let info = source.info();
         let duration = info.duration.seconds();
         let has_audio = info.has_audio();
@@ -807,7 +865,7 @@ fn open_track_media(
         let audio = if has_audio { Some(video::MediaAudio::open(source.clone(), audio_active, rate, duration)?) } else { None };
         Ok(OpenedTrack { audio, video, duration: (duration > 0.0).then_some(duration), media: Some(source), audio_tracks, audio_active })
     } else {
-        let source = decoder::open(path).map_err(EngineError::Open)?;
+        let source = decoder::open(path, &file).map_err(EngineError::Open)?;
         let duration = source.duration();
         let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("audio").to_ascii_lowercase();
         metrics.set_track(TrackInfo {
@@ -819,8 +877,8 @@ fn open_track_media(
             height: 0,
             fps: 0.0,
             duration: duration.unwrap_or(0.0),
-            bitrate: crate::metrics::estimate_bitrate(std::fs::metadata(path).ok().map(|m| m.len()), duration.unwrap_or(0.0)),
-            file_size: std::fs::metadata(path).ok().map(|m| m.len()),
+            bitrate: crate::metrics::estimate_bitrate(Some(file.len()), duration.unwrap_or(0.0)),
+            file_size: Some(file.len()),
         });
         Ok(OpenedTrack { audio: Some(source), video: None, duration, media: None, audio_tracks: Vec::new(), audio_active: 0 })
     }
@@ -878,7 +936,7 @@ mod tests {
 
     fn events() -> (Events, Receiver<Sent>) {
         let (tx, rx) = channel();
-        (Events { tx, of: None }, rx)
+        (Events { tx, of: None, last: Arc::default() }, rx)
     }
 
     fn state_with_fake_track() -> EngineState {
@@ -971,8 +1029,57 @@ mod tests {
         says(2, Event::State(Transport::Playing));
         says(3, Event::State(Transport::Stopped));
         assert!(matches!(engine.poll()[..], [Event::State(Transport::Stopped)]));
-        let output = Events { tx: channel().0, of: Some(1) }.of_no_file();
+        let output = Events { tx: channel().0, of: Some(1), last: Arc::default() }.of_no_file();
         assert!(output.of.is_none());
+    }
+
+    /// What piled up while the engine was busy, by kind and number.
+    fn left(queue: Vec<Cmd>) -> Vec<String> {
+        let numbered = queue.into_iter().enumerate().map(|(n, cmd)| (n as u64, cmd)).collect();
+        gather(numbered)
+            .into_iter()
+            .map(|(n, cmd)| {
+                let kind = match cmd {
+                    Cmd::Play { path, .. } => path,
+                    Cmd::Stop => "stop".into(),
+                    Cmd::Pause => "pause".into(),
+                    Cmd::Resume => "resume".into(),
+                    Cmd::Seek(secs) => format!("seek {secs}"),
+                    Cmd::AudioStream(stream) => format!("stream {stream}"),
+                    Cmd::Volume(gain) => format!("volume {gain}"),
+                    Cmd::Mute(muted) => format!("mute {muted}"),
+                };
+                format!("{n}: {kind}")
+            })
+            .collect()
+    }
+
+    /// The arrow held down, or N pressed ten times, while a slow file opens.
+    #[test]
+    fn a_burst_is_one_command() {
+        let play = |path: &str| Cmd::Play { path: path.into(), start_at: 0.0, audio_language: String::new() };
+        assert_eq!(left((0..30).map(|n| Cmd::Seek(f64::from(n) * 5.0)).collect()), ["29: seek 145"]);
+        assert_eq!(left((0..10).map(|n| play(&format!("{n}.mp4"))).collect()), ["9: 9.mp4"]);
+        assert_eq!(left(vec![play("a"), Cmd::Seek(9.0), Cmd::Pause, Cmd::Volume(0.5), Cmd::Mute(true), play("b")]), ["3: volume 0.5", "4: mute true", "5: b"]);
+        assert_eq!(left(vec![play("a"), Cmd::Seek(9.0), Cmd::Stop]), ["2: stop"]);
+        let of_the_file = vec![play("a"), Cmd::Pause, Cmd::Seek(1.0), Cmd::AudioStream(1), Cmd::Resume, Cmd::Seek(2.0), Cmd::AudioStream(0)];
+        assert_eq!(left(of_the_file), ["0: a", "4: resume", "5: seek 2", "6: stream 0"]);
+        assert!(left(Vec::new()).is_empty());
+    }
+
+    /// A file that is no longer the last one asked for is left half way, and nothing of it is opened.
+    #[test]
+    fn a_file_nobody_waits_for_is_not_opened() {
+        let path = crate::scratch::folder("not-waited").join("silence.wav");
+        std::fs::write(&path, decoder::tests::wav_pcm16()).unwrap();
+        let path = path.display().to_string();
+        let open = |last: u64| {
+            let (tx, _rx) = channel();
+            let events = Events { tx, of: Some(1), last: Arc::new(AtomicU64::new(last)) };
+            open_track_media(&path, events.wanted(), 0.0, 48_000, "", &Arc::new(Metrics::new()), &Arc::new(Clock::default())).map(|_| ())
+        };
+        assert!(open(1).is_ok());
+        assert!(matches!(open(2), Err(EngineError::Open(_))));
     }
 
     /// The same with the real thread: two files that don't open, one after the other.

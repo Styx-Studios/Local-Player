@@ -89,6 +89,11 @@ changing anything:** the rules below are the summary, not the whole.
 - A picture that is late: the sound never waits, and `engine/catch_up.rs` says which picture to decode next. It knows
   neither where the keyframes are nor whether a picture can be left out (the vendored decoder does): a film with none to
   leave out catches up only at a keyframe. The first picture after a seek is always the exact one
+- A burst (the arrow held, N pressed ten times): the engine's thread takes every command that is waiting and keeps the
+  last of each kind, nothing before the last file (`gather`). What is being done for the file before is given up: each
+  read of a file goes through `MediaFile` (`engine/file.rs`), which fails once another `play` or `stop` came, and a
+  seek or the end of the pipeline cancels the picture being decoded (`VideoPipeline::cancel`). Whatever reads the file
+  being played, for whatever reason, reads it through `MediaFile` with `PlayerEngine::wanted`
 - A position is remembered only while the engine has the file open (`PlayerApp::opened`): a file that does not open, and
   a window closed after a stop, leave the saved one alone. Only `Event::TrackEnded` (and the `End` of a film with no
   sound) sets it back to 0; a track that fails is `Event::TrackFailed`, and keeps the position it had. In the first

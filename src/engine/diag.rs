@@ -17,6 +17,7 @@ use filmcraft_media::FrameRequest;
 use filmcraft_time::Tick;
 
 use super::error::EngineError;
+use super::file::Wanted;
 use super::video::{self, VideoInfo};
 use crate::metrics;
 
@@ -75,7 +76,8 @@ pub fn probe(path: &str) -> Result<ProbeReport, EngineError> {
     if !video::is_video_container(path) {
         return Err(EngineError::Open(format!("{path}: extensao nao suportada pelo probe (esperado: mp4, m4v, mov, mkv, webm, avi, m2ts, mts, ts)")));
     }
-    let source = video::open_media(path)?;
+    let file = video::open_file(path, Wanted::default())?;
+    let source = video::open_media(path, &file)?;
     let info = source.info();
     let duration = info.duration.seconds();
     let bitrate = info.video.as_ref().and_then(|v| v.bitrate).or_else(|| metrics::estimate_bitrate(info.file_size, duration));
@@ -105,7 +107,7 @@ pub fn probe(path: &str) -> Result<ProbeReport, EngineError> {
         None => "n/a (sem vídeo)".into(),
     };
     // Legendas embutidas: um chip próprio (o hub não as põe no MediaInfo).
-    let subtitles = match video::subtitle_tracks(path) {
+    let subtitles = match video::subtitle_tracks(&file) {
         Ok(tracks) => tracks
             .into_iter()
             .map(|t| ProbeSubtitle { language: t.language, codec: t.codec.name().to_owned(), name: t.name, supported: t.codec.is_supported() })
@@ -173,7 +175,7 @@ pub struct BenchReport {
 /// Decodifica `seconds` segundos (ou a faixa inteira, se `None`) o mais rápido
 /// possível e mede o decode por frame.
 pub fn bench(path: &str, seconds: Option<f64>) -> Result<BenchReport, EngineError> {
-    let source = video::open_media(path)?;
+    let source = video::open_media(path, &video::open_file(path, Wanted::default())?)?;
     let info = source.info();
     let Some(vinfo) = VideoInfo::from_media(info) else {
         return Err(EngineError::Open(format!("{path}: a faixa nao tem video (o bench mede decode de video)")));
