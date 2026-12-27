@@ -94,10 +94,15 @@ changing anything:** the rules below are the summary, not the whole.
   picture is decoded meanwhile (`VideoPipeline::watch`). winit does not say on Windows that a window is covered by
   another: only a minimized one counts
 - Which decoder opens a file is told by its content (`engine/formats.rs`), and the extension only decides what the content
-  doesn't; when the first one can't open it, the other is tried, except for a film: the sound reader finds MPEG audio in
-  anything. `MEDIA_EXTS` (`src/main.rs`) has only the formats that a
-  real file was seen playing in: the same list goes to the `.desktop` file, the MSI and the README. What it doesn't play
-  is `ErrorKind::Unsupported`, never a generic failure, and a film whose sound has no decoder plays without it
+  doesn't. When the first one can't open it the other is tried, but the sound reader (symphonia) finds MPEG audio in
+  anything: it never gets a Matroska, AVI, MPEG, MXF or Y4M, nor a file with the name of a film and no mark, unless that
+  one starts with a frame of MPEG audio or AAC. MP4 is for both, as only the sound reader has ALAC. `MEDIA_EXTS`
+  (`src/main.rs`) has only the formats that a real file was seen playing in: the same list goes to the `.desktop` file,
+  the MSI and the README
+- "This player does not have the format" (`ErrorKind::Unsupported`) is said of a file that has the mark of one we lack
+  (AC-3, DTS, TrueHD, ASF: `is_missing`), of one that a reader knew and refused for its codec, and of one that nobody
+  knows, whose name is of nothing that plays either. A file that plays by its name and has no mark, or that was cut
+  before the first picture, is damaged: `ErrorKind::Open`. A film whose sound has no decoder plays without it
   (`open_sound`, or `go_on_silent` when that is found out half way). A film that nobody hears, for that or for lack of a
   sound output, ends with its picture (`VideoPipeline::has_audio`)
 - A file gets into the playlist through `is_playable`, whichever way it comes (dialog, drop, "Open with", folder, agent):
