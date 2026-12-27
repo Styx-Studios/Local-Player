@@ -34,7 +34,7 @@ mod tests {
     }
 
     /// A file that counts how many times it is compared with another.
-    #[derive(Clone, Debug, Hash)]
+    #[derive(Clone, Debug)]
     struct Counted(usize);
 
     impl PartialEq for Counted {
@@ -45,6 +45,12 @@ mod tests {
     }
 
     impl Eq for Counted {}
+
+    impl Hash for Counted {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            self.0.hash(state);
+        }
+    }
 
     /// Half of the folder is in the list already, and one file comes twice.
     #[test]
