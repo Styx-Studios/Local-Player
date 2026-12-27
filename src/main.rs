@@ -1170,8 +1170,8 @@ impl PlayerApp {
         }
     }
 
-    /// The keys that act in this pass, each once, and whether it is by being held. The repeats of a key held down count only for [`KEYS_THAT_REPEAT`],
-    /// and only if the player had the keyboard when it went down.
+    /// The keys that act in this pass, each once, and whether it is by being held. The repeats of a key held down count
+    /// only for [`KEYS_THAT_REPEAT`], and only if the player had the keyboard when it went down.
     fn keys_pressed(&mut self, ctx: &egui::Context) -> Vec<(egui::Key, bool)> {
         let mut acting: Vec<(egui::Key, bool)> = Vec::new();
         ctx.input(|i| {
@@ -1911,8 +1911,8 @@ impl PlayerApp {
         }
     }
 
-    /// Um quadro da interface: o `eframe::App::ui` e os testes de UI (`ui_tests.rs`) chamam isto.
-    /// The window: the keys, the files dropped on it and everything drawn. [`Self::step`] came before.
+    /// The window: the keys, the files dropped on it and everything drawn. [`Self::step`] came before, here and in the UI
+    /// tests.
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = &ui.ctx().clone();
         self.metrics.note_repaint();
@@ -2212,7 +2212,7 @@ fn clamp_playlist_height(height: f32, max_h: f32) -> f32 {
 /// longer than a frame.
 fn rows_in_view(view: egui::Rangef, step: f32, total: usize) -> std::ops::Range<usize> {
     let first = ((view.min / step).floor().max(0.0) as usize).saturating_sub(1).min(total);
-    let last = (view.max / step).ceil().max(0.0) as usize + 1;
+    let last = ((view.max / step).ceil().max(0.0) as usize).saturating_add(1);
     first..last.clamp(first, total)
 }
 
@@ -2450,6 +2450,7 @@ mod tests {
         assert_eq!(rows(500.0, 600.0, 3), 3..3, "the list got shorter");
         assert_eq!(rows(-10.0, 100.0, 0), 0..0);
         assert_eq!(rows(f32::NAN, f32::NAN, 9), 0..1);
+        assert_eq!(rows(0.0, f32::INFINITY, 9), 0..9);
     }
 
     /// The copy of the app that tries the OpenGL driver runs `main` down to that line, so nothing may come before it.
