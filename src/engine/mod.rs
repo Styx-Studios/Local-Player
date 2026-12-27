@@ -1884,6 +1884,26 @@ mod tests {
         assert_eq!(rx.try_iter().filter(|sent| matches!(sent.event, Event::TrackEnded)).count(), 1);
     }
 
+    /// The person seeks when the last of the sound has just been heard, and the engine has yet to see the command: the track
+    /// goes on from there, and the playlist does not.
+    #[test]
+    fn a_seek_at_the_very_end_is_not_the_end() {
+        for seeks in [true, false] {
+            let (events, rx) = events();
+            let clock = Clock::default();
+            let (mut st, ring) = state_with_numbered(0.1, &clock, &events);
+            feed_all(&mut st, &events, &clock);
+            assert_eq!(ring.fill(&mut [0.0; 2 * 9_600]), 4_800);
+            if seeks {
+                clock.leap(0.02);
+            }
+            feed_all(&mut st, &events, &clock);
+            assert_eq!(st.track.is_some(), seeks);
+            drop(events);
+            assert_eq!(rx.try_iter().any(|sent| matches!(sent.event, Event::TrackEnded | Event::TrackFailed)), !seeks);
+        }
+    }
+
     /// With room for a second of sound, a command waits for one piece and not for all of them.
     #[test]
     fn a_command_does_not_wait_for_the_sound_to_be_decoded() {

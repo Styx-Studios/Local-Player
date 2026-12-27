@@ -387,6 +387,104 @@ mod tests {
         assert!(!ring.take_ended(), "fim da faixa antiga não pode pular a nova");
     }
 
+    /// The end of the track before is still marked when the callback comes, and the first piece of the next is not here yet.
+    #[test]
+    fn a_flush_takes_the_mark_of_the_end_with_it() {
+        let ring = SampleRing::new(48_000, 64);
+        ring.set_paused(false);
+        ring.push(&stereo(5, 0.0));
+        ring.set_eof(true);
+        ring.flush(0);
+        assert_eq!(ring.fill(&mut [0.0; 20]), 0);
+        assert!(!ring.take_ended());
+    }
+
+    /// The order of the loads and stores, with the three threads as fast as they go: each stretch is heard from its first
+    /// sample and with none of another, it ends once all of it was heard, and the clock is never past what it has.
+    #[test]
+    fn the_ring_holds_between_threads() {
+        const LEN: [usize; 2] = [48, 4];
+        const APART: usize = 1_000;
+        // In a sample of 32 bits there is room for so many.
+        const ROUNDS: usize = 160_000;
+        let ring = &SampleRing::new(48_000, 128);
+        ring.set_paused(false);
+        let (round_now, over) = (&AtomicU64::new(0), &AtomicBool::new(false));
+        let since = std::time::Instant::now();
+        // Only so that a failure doesn't hang.
+        let stuck = || since.elapsed() > std::time::Duration::from_secs(20);
+        let (heard, clock, ended_early) = std::thread::scope(|threads| {
+            let callback = threads.spawn(move || {
+                let (mut heard, mut out) = (Vec::new(), [0.0; 2 * 10]);
+                while !over.load(Ordering::Acquire) {
+                    let n = ring.fill(&mut out);
+                    heard.extend(out[..2 * n].iter().step_by(2).map(|sample| *sample as usize));
+                }
+                heard
+            });
+            let window = threads.spawn(move || {
+                while !over.load(Ordering::Acquire) {
+                    let before = round_now.load(Ordering::Acquire) as usize;
+                    let at = (ring.position_secs() * 48_000.0).round() as usize;
+                    let after = round_now.load(Ordering::Acquire) as usize;
+                    // From a long stretch to a short one, and with no other between the loads.
+                    if before % 2 == 0 && after <= before + 1 {
+                        let (round, heard) = (at / APART, at % APART);
+                        if round > after || heard > LEN[round % 2] {
+                            return Some((before, after, round, heard));
+                        }
+                    }
+                }
+                None
+            });
+            let mut ended_early = None;
+            for round in 1..ROUNDS {
+                if since.elapsed() > std::time::Duration::from_secs(1) || window.is_finished() {
+                    break;
+                }
+                round_now.store(round as u64, Ordering::Release);
+                ring.flush((round * APART) as u64);
+                let len = LEN[round % 2];
+                let samples: Vec<f32> = (0..len).flat_map(|n| [(round * 100 + n) as f32; 2]).collect();
+                let mut pushed = 0;
+                while pushed < len && !stuck() {
+                    pushed += ring.push(&samples[pushed * 2..]);
+                    if ring.take_ended() {
+                        ended_early = ended_early.or(Some((round, "before its end was said")));
+                    }
+                }
+                if round % 3 == 0 {
+                    ring.set_eof(true);
+                }
+                if round % 6 == 0 {
+                    while !ring.take_ended() && !stuck() {
+                        std::hint::spin_loop();
+                    }
+                    if ring.read.load(Ordering::Acquire) != ring.write.load(Ordering::Acquire) {
+                        ended_early = ended_early.or(Some((round, "before it was heard")));
+                    }
+                }
+                for _ in 0..round * 7 % 90 {
+                    std::hint::spin_loop();
+                }
+            }
+            if stuck() {
+                ended_early = ended_early.or(Some((0, "or never")));
+            }
+            over.store(true, Ordering::Release);
+            (callback.join().expect("the callback"), window.join().expect("the window"), ended_early)
+        });
+        assert_eq!(clock, None, "the round before and after the clock was read, and what it said: a round, and a place in it");
+        assert_eq!(ended_early, None);
+        let mut next = (0, 0);
+        for sample in heard {
+            let (round, n) = (sample / 100, sample % 100);
+            assert!((round, n) == next || round > next.0 && n == 0, "{:?}, and {next:?} was next", (round, n));
+            next = (round, n + 1);
+        }
+        assert!(next.0 > 0, "nothing was heard");
+    }
+
     #[test]
     fn volume_e_mudo_com_clamp() {
         let ring = SampleRing::new(48_000, 8);
