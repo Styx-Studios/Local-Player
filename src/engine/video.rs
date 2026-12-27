@@ -881,6 +881,17 @@ mod tests {
         pipeline.rx.recv_timeout(Duration::from_secs(20)).expect("the thread says something")
     }
 
+    /// Waits for the thread to have seen every command: it lowers the flag that came with the last one, and then takes them
+    /// all before it decodes anything.
+    fn attended(pipeline: &VideoPipeline) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while pipeline.cancel.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "the thread takes no command");
+            pipeline.drain();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Everything until the end, as time and mark.
     fn pictures(pipeline: &VideoPipeline) -> Vec<(f64, u8)> {
         let mut all = Vec::new();
@@ -942,26 +953,18 @@ mod tests {
         let film = Arc::new(Film::new("unseen", 60.0, 0.0));
         let (mut pipeline, _) = play(&film, 0.0);
         assert!(matches!(next_message(&pipeline), VideoMsg::Frame { .. }));
-        // What it had already asked for ends, and the thread rests: until then it may still fill the channel.
         pipeline.watch(false, 0.0);
+        // What it had already asked for ends, and may still fill the channel.
+        attended(&pipeline);
+        pipeline.drain();
         let requests = || film.asked.lock().unwrap().len();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let (mut before, mut since) = (requests(), Instant::now());
-        while since.elapsed() < Duration::from_millis(100) {
-            assert!(Instant::now() < deadline, "it never rests");
-            std::thread::sleep(Duration::from_millis(2));
-            if pipeline.try_recv().is_some() || requests() != before {
-                (before, since) = (requests(), Instant::now());
-            }
-        }
+        let before = requests();
+        // A seek of the control channel does not wake it either: were it awake, it would decode between one and the next.
         for secs in 1..=30 {
             film.set_clock(f64::from(secs));
-            std::thread::sleep(Duration::from_millis(5));
+            pipeline.seek(f64::from(secs));
+            attended(&pipeline);
         }
-        // A seek of the control channel does not wake it either.
-        pipeline.seek(31.0);
-        film.set_clock(31.0);
-        std::thread::sleep(Duration::from_millis(50));
         assert_eq!(requests(), before);
         assert!(pipeline.try_recv().is_none());
         film.set_clock(32.0);
