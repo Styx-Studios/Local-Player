@@ -482,7 +482,13 @@ fn worker(source: SharedSource, info: VideoInfo, has_audio: bool, start: f64, io
         }
 
         // The sound does not wait for the picture: one that is late makes up for it here (`catch_up`).
-        let ask = if state.first { Ask::exactly(state.pos) } else { state.catch_up.next(state.pos, clock.position(), step, end) };
+        let ask = if state.first {
+            Ask::exactly(state.pos)
+        } else {
+            state.catch_up.next(state.pos, clock.position(), step, end, |after, until| {
+                source.keyframe_between(Tick::from_seconds_f64(after), Tick::from_seconds_f64(until)).map(Tick::seconds)
+            })
+        };
         let late = (ask.skipped > 0).then_some(Tick::ZERO);
         let request = FrameRequest::full(Tick::from_seconds_f64(ask.at));
         let before = filmcraft_codecs::gop_stats().decoded;
@@ -492,7 +498,7 @@ fn worker(source: SharedSource, info: VideoInfo, has_audio: bool, start: f64, io
         if matches!(decoded, Ok(Err(MediaError::Cancelled))) {
             continue;
         }
-        state.catch_up.decoded(ask, filmcraft_codecs::gop_stats().decoded.saturating_sub(before));
+        state.catch_up.decoded(ask, filmcraft_codecs::gop_stats().decoded.saturating_sub(before), started.elapsed());
         // Latência percebida do frame: pedido ao hub + planos prontos para a GPU.
         let decoded = decoded.map(|decoded| {
             decoded.map_err(|e| (is_final(&e), e.to_string())).and_then(|frame| {
@@ -713,6 +719,8 @@ mod tests {
         clock: Arc<Clock>,
         /// Seconds of the clock each picture takes.
         cost: f64,
+        /// One picture in so many is needed by the others.
+        needed: usize,
         /// The pictures the decoder refuses.
         refused: std::ops::Range<usize>,
         /// The next picture the decoder would take, in order.
@@ -729,7 +737,16 @@ mod tests {
             let picture = (*small.video_frame(FrameRequest::full(Tick::ZERO)).expect("a picture")).clone();
             let mut info = small.info().clone();
             info.duration = Tick::from_seconds_f64(seconds);
-            Self { info, picture, clock: Arc::new(Clock::default()), cost, refused: 0..0, next: Mutex::new(0), asked: Mutex::new(Vec::new()) }
+            Self {
+                info,
+                picture,
+                clock: Arc::new(Clock::default()),
+                cost,
+                needed: 2,
+                refused: 0..0,
+                next: Mutex::new(0),
+                asked: Mutex::new(Vec::new()),
+            }
         }
 
         /// What picture `n` has in its first sample.
@@ -743,13 +760,13 @@ mod tests {
             &self.info
         }
 
-        /// One picture in two is needed by no other, and is left out on the way to one that is late.
+        /// What is needed by no other is left out on the way to one that is late.
         fn video_frame(&self, request: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
             let n = (request.time.seconds() * Self::FPS + 0.01) as usize;
             let mut next = self.next.lock().unwrap();
             let from = if n < *next { n } else { *next };
             let late = filmcraft_media::cancel::catch_up().is_some();
-            let decoded = (from..n).filter(|k| !late || k % 2 == 0).count() + 1;
+            let decoded = (from..n).filter(|k| !late || k % self.needed == 0).count() + 1;
             *next = n + 1;
             self.clock.publish(self.clock.position() + decoded as f64 * self.cost);
             self.asked.lock().unwrap().push((n, self.clock.position()));
@@ -812,6 +829,45 @@ mod tests {
             assert_eq!(*mark, Film::mark((pts * Film::FPS + 0.01) as usize), "the picture at {pts} is another one");
         }
         assert_eq!(metrics.snapshot().dropped as usize + shown.len(), 1500, "each picture is shown or counted as dropped");
+    }
+
+    /// Half as fast as the film, whose every picture is needed by the next: it goes to the keyframe the file tells of, and
+    /// what it shows there is the keyframe.
+    #[test]
+    fn a_very_slow_decoder_goes_to_the_keyframes() {
+        /// A keyframe every 4 s.
+        struct Keyframes(Film);
+        impl filmcraft_media::MediaSource for Keyframes {
+            fn info(&self) -> &filmcraft_media::MediaInfo {
+                self.0.info()
+            }
+            fn video_frame(&self, request: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
+                let n = (request.time.seconds() * Film::FPS + 0.01) as usize;
+                if n % 100 == 0 {
+                    // It starts again here.
+                    *self.0.next.lock().unwrap() = n;
+                }
+                self.0.video_frame(request)
+            }
+            fn audio(&self, _: i64, _: usize, _: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
+                Err(MediaError::NoStream("audio"))
+            }
+            fn keyframe_between(&self, after: Tick, until: Tick) -> Option<Tick> {
+                Some(Tick::from_seconds_f64((until.seconds() / 4.0).floor() * 4.0)).filter(|at| *at > after)
+            }
+        }
+        let film = Arc::new(Keyframes(Film { needed: 1, ..Film::new("keyframes", 120.0, 2.0 / Film::FPS) }));
+        let source: SharedSource = film.clone();
+        let info = VideoInfo::from_media(film.info()).expect("video");
+        let pipeline = spawn(&source, info, true, 0.0, Arc::new(Metrics::new()), film.0.clock.clone()).expect("a thread");
+        let shown = pictures(&pipeline);
+        let asked = film.0.asked.lock().unwrap();
+        for (n, ready) in asked.iter() {
+            let late = ready - *n as f64 / Film::FPS;
+            assert!(late < 8.0, "picture {n} was {late:.2} s late");
+        }
+        assert!(shown.iter().zip(shown.iter().skip(1)).any(|(a, b)| b.0 - a.0 > 3.0 && (b.0 / 4.0).fract() < 1e-6), "it never went to a keyframe");
+        assert!(shown.last().is_some_and(|(pts, _)| *pts > 110.0), "{:?}", shown.last());
     }
 
     /// The window is minimized: the sound goes on and no picture is decoded. Back on the screen, the first one is that of

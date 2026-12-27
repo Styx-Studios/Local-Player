@@ -23,8 +23,9 @@ decisions that govern the app.
 - **Covered window** — minimized, the player decodes no video; behind another window it still does, as winit does not
   report it on Windows.
 - **Slow decoding** — when the decoder cannot keep up, pictures are skipped and the sound goes on. In a film with no
-  pictures that can be left out (no B-frames: phones, screen recorders) the delay is limited only by the distance between
-  keyframes. The vendored `MediaSource` does not tell where the next keyframe is, so the player cannot aim at it.
+  pictures that can be left out (no B-frames: phones, screen recorders) the picture lags, still moving, and goes to a
+  keyframe once there is one more than 80 pictures ahead that the sound has reached. With no such keyframe, and in AVI and
+  MXF, whose readers do not say where theirs are, the delay grows for as long as the decoder is slow.
 - **Bits of a film before its first picture** — the vendored Matroska, AVI and MPEG readers leave `pixel_format` empty. The
   player learns of 10 bits from the first decoded picture, and `--probe` decodes one to say it.
 - **4K HEVC hwdec** — MF/DXVA covers Main/Main 10 and VP9/AV1; real 4K HEVC on
