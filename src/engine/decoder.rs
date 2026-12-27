@@ -604,7 +604,7 @@ pub(super) mod tests {
         let duration = src.duration();
         let mut channels = 0;
         let mut samples = Vec::new();
-        while let Some(chunk) = src.next_chunk()? {
+        while let Some(chunk) = src.next_chunk().map_err(|e| e.to_string())? {
             channels = chunk.layout.count();
             samples.extend(chunk.samples);
         }

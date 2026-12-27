@@ -879,9 +879,11 @@ mod tests {
         let pipeline = spawn(&source, info, true, 0.0, Arc::new(Metrics::new()), film.0.clock.clone()).expect("a thread");
         let shown = pictures(&pipeline);
         let asked = film.0.asked.lock().unwrap();
+        // 80 pictures until one is worth going to, the 4 s that the next may take to come, and what was skipped on the way,
+        // as only the clock of the test is slow: a minute, if it never went to one.
         for (n, ready) in asked.iter() {
             let late = ready - *n as f64 / Film::FPS;
-            assert!(late < 8.0, "picture {n} was {late:.2} s late");
+            assert!(late < 10.0, "picture {n} was {late:.2} s late");
         }
         assert!(shown.iter().zip(shown.iter().skip(1)).any(|(a, b)| b.0 - a.0 > 3.0 && (b.0 / 4.0).fract() < 1e-6), "it never went to a keyframe");
         assert!(shown.last().is_some_and(|(pts, _)| *pts > 110.0), "{:?}", shown.last());

@@ -81,11 +81,6 @@ impl Layout {
         self.channels
     }
 
-    /// More than two channels, and nobody knows which is which.
-    pub(super) const fn is_guess(self) -> bool {
-        self.channels > 2 && self.roles.is_none()
-    }
-
     /// The channels of a symphonia buffer: its planes follow the mask's bits, lowest first.
     ///
     /// A WAV with no mask gets its first bits by count, which for 4, 5 and 7 channels names speakers
@@ -268,7 +263,7 @@ mod tests {
     fn an_unknown_layout_plays_its_first_two_channels() {
         for (codec, n) in [("AAC", 8), ("AC-3", 4), ("PCM 16-bit", 4), ("DTS", 6), ("Opus", 9)] {
             let layout = Layout::from_filmcraft(codec, n);
-            assert!(layout.is_guess(), "{codec} {n}");
+            assert!(layout.roles.is_none(), "{codec} {n}");
             assert_eq!(only(layout, 0), (1.0, 0.0), "{codec} {n}");
             assert_eq!(only(layout, 1), (0.0, 1.0), "{codec} {n}");
             assert_eq!(heard(layout)[2..], ".".repeat(n - 2), "{codec} {n}");
@@ -294,7 +289,7 @@ mod tests {
             let mask = Channels::from_bits_truncate((1 << n) - 1);
             let layout = Layout::from_symphonia(mask);
             assert_eq!(layout.count(), n);
-            assert!(layout.is_guess(), "{n}: {layout:?}");
+            assert!(layout.roles.is_none(), "{n}: {layout:?}");
         }
     }
 

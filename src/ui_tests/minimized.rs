@@ -72,7 +72,7 @@ fn the_reason_stays_when_the_list_goes_on() {
     app.handle_engine_event(Event::TrackFailed);
     assert_eq!(app.idx, Some(1));
     let said = app.error_text(ErrorKind::Unsupported);
-    assert_eq!(app.status, format!("{}: {said}", file_name(FILM)));
+    assert_eq!(app.status, format!("{}: {said}", crate::file_name(FILM)));
     assert_ne!(said, app.error_text(ErrorKind::Open));
     app.handle_engine_event(Event::TrackEnded);
     app.select(0);

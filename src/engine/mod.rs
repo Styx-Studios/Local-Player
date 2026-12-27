@@ -1261,7 +1261,7 @@ mod tests {
         // What is only damaged is not that.
         let (events, _rx) = events();
         let mut st = state_with_fake_track();
-        st.track.iter_mut().for_each(|track| track.picture = Some(picture().heard));
+        st.track.iter_mut().for_each(|track| track.picture = Some(picture().heard.clone()));
         assert!(go_on_silent(&mut st, &clock, &events, EngineError::Decode("a test".into())).is_some());
         assert!(st.track.is_some_and(|track| track.audio.is_some()));
     }
