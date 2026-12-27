@@ -32,11 +32,11 @@ impl filmcraft_mpegts::ByteSource for crate::Src {
     }
 }
 
-/// An MPEG-1/2 video elementary stream starts with a sequence header.
-/// The largest video elementary stream that is opened: it is kept whole in memory (twice, while it is read). A program or
-/// transport stream has no such limit, as only its index is kept.
+/// // fork local-player-rs: the largest video elementary stream that is opened: it is kept whole in memory
+/// (twice, while it is read). A program or transport stream has no such limit, as only its index is kept.
 const ES_LIMIT: u64 = 512 << 20;
 
+/// An MPEG-1/2 video elementary stream starts with a sequence header.
 fn is_video_es(head: &[u8]) -> bool {
     head.starts_with(&[0, 0, 1, 0xB3])
 }
