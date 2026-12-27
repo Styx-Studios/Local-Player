@@ -1393,9 +1393,8 @@ impl PlayerApp {
     /// Drena o pipeline de vídeo, escolhe o frame devido pelo relógio mestre e
     /// sobe para a GPU. Fim/erro de vídeo seguem o mesmo fluxo do áudio.
     fn pump_video(&mut self, ctx: &egui::Context) {
-        let Some(pipeline) = self.video.as_ref() else { return };
+        let Some(pipeline) = self.video.as_mut() else { return };
         let generation = pipeline.generation;
-        let has_audio = pipeline.has_audio;
         let par = pipeline.info.par;
         let hdr_peak = pipeline.info.hdr_peak_nits;
         // hwdec da faixa: o log de sessão ganha uma linha quando o modo fica
@@ -1405,7 +1404,6 @@ impl PlayerApp {
         while let Some(msg) = pipeline.try_recv() {
             messages.push(msg);
         }
-        let mut ended = false;
         let mut failure: Option<(engine::ErrorKind, String)> = None;
         for msg in messages {
             match msg {
@@ -1414,7 +1412,7 @@ impl PlayerApp {
                         self.video_frames.push_back(frame);
                     }
                 }
-                engine::VideoMsg::End { generation: g } => ended = ended || g == generation,
+                engine::VideoMsg::End { generation: g } => pipeline.over |= g == generation,
                 engine::VideoMsg::Error { generation: g, kind, detail } => {
                     if g == generation && failure.is_none() {
                         failure = Some((kind, detail));
@@ -1423,6 +1421,7 @@ impl PlayerApp {
             }
         }
 
+        let ended = pipeline.over && !pipeline.has_audio();
         let clock = self.engine.position_now();
         // Política de skip: sempre o frame mais novo já vencido; o backlog vira
         // descarte (`dropped`), nunca reprodução acelerada para "correr atrás".
@@ -1474,7 +1473,7 @@ impl PlayerApp {
             self.on_track_over(false);
             return;
         }
-        if ended && !has_audio {
+        if ended {
             // Vídeo mudo acabou: com áudio, quem decide o fim é o ring.
             self.stop_playback();
             self.on_track_over(true);

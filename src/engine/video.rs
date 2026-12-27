@@ -36,7 +36,7 @@ use crate::video::{Frame, Planes};
 use super::Clock;
 use super::catch_up::{Ask, CatchUp};
 use super::channels::Layout;
-use super::decoder::{AudioSource, Chunk, Seeked};
+use super::decoder::{AudioSource, Chunk, NoSound, Seeked};
 use super::error::{EngineError, ErrorKind};
 use super::file::{MediaFile, Wanted};
 
@@ -142,7 +142,9 @@ impl MediaAudio {
         if rate == 0 {
             return Err(EngineError::NoDevice("device sample rate is zero".into()));
         }
-        if let Err(why @ MediaError::Unsupported(_)) = source.audio_stream(stream, 0, 1, rate) {
+        // Enough for a track that starts a little after the picture: before its first packet there is only silence. One that
+        // starts later still is found out when it gets there.
+        if let Err(why @ MediaError::Unsupported(_)) = source.audio_stream(stream, 0, rate as usize, rate) {
             return Err(EngineError::UnsupportedSound(why.to_string()));
         }
         let total = if duration.is_finite() && duration > 0.0 { (duration * f64::from(rate)) as i64 } else { i64::MAX };
@@ -151,7 +153,7 @@ impl MediaAudio {
 }
 
 impl AudioSource for MediaAudio {
-    fn next_chunk(&mut self) -> Result<Option<Chunk>, String> {
+    fn next_chunk(&mut self) -> Result<Option<Chunk>, NoSound> {
         if self.pos >= self.total {
             return Ok(None);
         }
@@ -159,7 +161,10 @@ impl AudioSource for MediaAudio {
         if frames == 0 {
             return Ok(None);
         }
-        let buf = self.source.audio_stream(self.stream, self.pos, frames, self.rate).map_err(|e| e.to_string())?;
+        let buf = self.source.audio_stream(self.stream, self.pos, frames, self.rate).map_err(|e| match e {
+            MediaError::Unsupported(_) => NoSound::Unsupported(e.to_string()),
+            _ => NoSound::Broken(e.to_string()),
+        })?;
         self.pos += frames as i64;
         let channels = buf.channel_count();
         let n = buf.frames();
@@ -229,8 +234,11 @@ pub enum VideoMsg {
 /// Handle da UI para o pipeline de uma faixa.
 pub struct VideoPipeline {
     pub info: VideoInfo,
-    /// A faixa também tem áudio: o fim quem decide é o ring de áudio.
-    pub has_audio: bool,
+    /// The sound of the file is heard, and its end is the end of the track. The engine changes it, when there is no sound
+    /// output or when it turns out half way that nothing decodes it; then the end is that of the picture.
+    pub(super) heard: Arc<AtomicBool>,
+    /// The last picture was decoded.
+    pub over: bool,
     /// Geração corrente de seek (mensagens de gerações antigas são velhas).
     pub generation: u64,
     cmd: Sender<VideoCmd>,
@@ -242,7 +250,7 @@ pub struct VideoPipeline {
 
 impl fmt::Debug for VideoPipeline {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VideoPipeline").field("info", &self.info).field("has_audio", &self.has_audio).finish_non_exhaustive()
+        f.debug_struct("VideoPipeline").field("info", &self.info).field("has_audio", &self.has_audio()).finish_non_exhaustive()
     }
 }
 
@@ -252,13 +260,19 @@ impl VideoPipeline {
     pub fn scripted(info: VideoInfo, has_audio: bool) -> (Self, SyncSender<VideoMsg>) {
         let (cmd, _) = std::sync::mpsc::channel();
         let (tx, rx) = sync_channel(RING);
-        (Self { info, has_audio, generation: 0, cmd, cancel: Arc::default(), rx }, tx)
+        (Self { info, heard: Arc::new(AtomicBool::new(has_audio)), over: false, generation: 0, cmd, cancel: Arc::default(), rx }, tx)
+    }
+
+    /// The sound of the file is heard: its end is the end of the track.
+    pub fn has_audio(&self) -> bool {
+        self.heard.load(Ordering::Acquire)
     }
 
     /// Seek: incrementa a geração, manda a thread reposicionar e descarta o que
     /// ainda estava no canal (frames velhos).
     pub fn seek(&mut self, secs: f64) {
         self.generation = self.generation.wrapping_add(1);
+        self.over = false;
         self.send(VideoCmd::Seek { secs: if secs.is_finite() { secs.max(0.0) } else { 0.0 }, generation: self.generation });
         self.drain();
     }
@@ -315,10 +329,11 @@ pub(super) fn spawn(
     let (frame_tx, frame_rx) = sync_channel(RING);
     let src = source.clone();
     let cancel = Arc::new(AtomicBool::new(false));
-    let io = Iface { rx: cmd_rx, cancel: cancel.clone(), tx: frame_tx, name: source.info().name.clone(), metrics, clock };
-    let spawned = std::thread::Builder::new().name("video-decode".into()).spawn(move || worker(src, info, has_audio, start, io));
+    let heard = Arc::new(AtomicBool::new(has_audio));
+    let io = Iface { rx: cmd_rx, cancel: cancel.clone(), heard: heard.clone(), tx: frame_tx, name: source.info().name.clone(), metrics, clock };
+    let spawned = std::thread::Builder::new().name("video-decode".into()).spawn(move || worker(src, info, start, io));
     match spawned {
-        Ok(_) => Ok(VideoPipeline { info, has_audio, generation: 0, cmd: cmd_tx, cancel, rx: frame_rx }),
+        Ok(_) => Ok(VideoPipeline { info, heard, over: false, generation: 0, cmd: cmd_tx, cancel, rx: frame_rx }),
         Err(e) => Err(EngineError::Open(format!("video thread: {e}"))),
     }
 }
@@ -432,14 +447,15 @@ fn lower_thread_priority() {}
 struct Iface {
     rx: Receiver<VideoCmd>,
     cancel: Arc<AtomicBool>,
+    heard: Arc<AtomicBool>,
     tx: SyncSender<VideoMsg>,
     name: String,
     metrics: Arc<Metrics>,
     clock: Arc<Clock>,
 }
 
-fn worker(source: SharedSource, info: VideoInfo, has_audio: bool, start: f64, io: Iface) {
-    let Iface { rx, cancel, tx, name, metrics, clock } = io;
+fn worker(source: SharedSource, info: VideoInfo, start: f64, io: Iface) {
+    let Iface { rx, cancel, heard, tx, name, metrics, clock } = io;
     lower_thread_priority();
     let step = if info.fps.is_finite() && info.fps > 0.0 { 1.0 / info.fps } else { 1.0 / 30.0 };
     let repeat_limit = (UNKNOWN_DURATION_REPEAT_SECS / step).ceil().max(1.0) as usize;
@@ -453,6 +469,7 @@ fn worker(source: SharedSource, info: VideoInfo, has_audio: bool, start: f64, io
         if drain_commands(&rx, &mut state) {
             return;
         }
+        let has_audio = heard.load(Ordering::Acquire);
         // A film with no sound and no duration only ends when the pictures do: that one goes on.
         let asleep = state.unseen && (has_audio || info.duration > 0.0);
         if state.live && asleep && !has_audio && is_over(&info, clock.position()) {

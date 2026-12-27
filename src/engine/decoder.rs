@@ -48,10 +48,32 @@ pub(super) struct Seeked {
     pub warning: Option<String>,
 }
 
+/// Why there is no more sound, when it is not that the track ended.
+#[derive(Debug)]
+pub(super) enum NoSound {
+    /// The player has no decoder for it.
+    Unsupported(String),
+    /// What is left can't be read or decoded.
+    Broken(String),
+}
+
+impl From<String> for NoSound {
+    fn from(why: String) -> Self {
+        Self::Broken(why)
+    }
+}
+
+impl std::fmt::Display for NoSound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Unsupported(why) | Self::Broken(why)) = self;
+        f.write_str(why)
+    }
+}
+
 /// Backend de decodificação de uma faixa.
 pub(super) trait AudioSource {
     /// Próximo pedaço de PCM; `None` = fim da faixa.
-    fn next_chunk(&mut self) -> Result<Option<Chunk>, String>;
+    fn next_chunk(&mut self) -> Result<Option<Chunk>, NoSound>;
     /// Reposiciona em `secs`. Se o alvo falhar, a fonte volta ao último ponto
     /// bom (ou ao começo) e o aviso vem em [`Seeked::warning`] — uma busca
     /// recusada nunca deixa o leitor no fim do arquivo.
@@ -174,7 +196,7 @@ impl SymphoniaSource {
 }
 
 impl AudioSource for SymphoniaSource {
-    fn next_chunk(&mut self) -> Result<Option<Chunk>, String> {
+    fn next_chunk(&mut self) -> Result<Option<Chunk>, NoSound> {
         let mut misses = 0u32;
         loop {
             let packet = match self.format.next_packet() {
@@ -183,12 +205,12 @@ impl AudioSource for SymphoniaSource {
                 Err(SymphoniaError::DecodeError(_)) => {
                     misses += 1;
                     if misses > 64 {
-                        return Err("danificado demais para continuar".into());
+                        return Err(NoSound::Broken("danificado demais para continuar".into()));
                     }
                     continue;
                 }
-                Err(SymphoniaError::ResetRequired) => return Err("stream pediu reset (codec mudou no meio)".into()),
-                Err(e) => return Err(e.to_string()),
+                Err(SymphoniaError::ResetRequired) => return Err(NoSound::Broken("stream pediu reset (codec mudou no meio)".into())),
+                Err(e) => return Err(NoSound::Broken(e.to_string())),
             };
             if packet.track_id() != self.track_id {
                 continue;
@@ -214,11 +236,11 @@ impl AudioSource for SymphoniaSource {
                 Err(SymphoniaError::DecodeError(_)) => {
                     misses += 1;
                     if misses > 64 {
-                        return Err("pacotes corrompidos demais".into());
+                        return Err(NoSound::Broken("pacotes corrompidos demais".into()));
                     }
                     continue;
                 }
-                Err(e) => return Err(e.to_string()),
+                Err(e) => return Err(NoSound::Broken(e.to_string())),
             }
         }
     }
@@ -292,7 +314,7 @@ impl OggOpusSource {
 }
 
 impl AudioSource for OggOpusSource {
-    fn next_chunk(&mut self) -> Result<Option<Chunk>, String> {
+    fn next_chunk(&mut self) -> Result<Option<Chunk>, NoSound> {
         if self.pos >= self.total {
             return Ok(None);
         }

@@ -54,7 +54,7 @@ pub use transport::Transport;
 pub use video::{VideoInfo, VideoMsg, VideoPipeline};
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -555,6 +555,8 @@ struct Track {
     /// The opened container (to reopen another of its audio streams); `None` for audio-only files.
     media: Option<filmcraft_media::SharedSource>,
     audio_tracks: Vec<AudioTrackInfo>,
+    /// Of a file with a picture: tells the window whether the sound is heard ([`VideoPipeline::heard`]).
+    picture: Option<Arc<AtomicBool>>,
 }
 
 impl Track {
@@ -715,6 +717,7 @@ fn run(rx: Receiver<(Asked, Cmd)>, mut events: Events, clock: Arc<Clock>, metric
         if ended && let Some(track) = st.track.as_ref() {
             fail = fail.or_else(|| cut_short(track, clock.position()));
         }
+        fail = fail.and_then(|why| go_on_silent(&mut st, &clock, &events, why));
         if fail.is_some() || ended {
             end_track(&mut st, &clock, &events, fail);
         }
@@ -755,7 +758,6 @@ fn stop_track(st: &mut EngineState, clock: &Clock) {
 fn handle_command(cmd: Cmd, st: &mut EngineState, events: &Events, clock: &Arc<Clock>, metrics: &Arc<Metrics>) {
     match cmd {
         Cmd::Play { path, start_at, audio_language } => {
-            let mut start_at = start_at;
             // Troca de faixa: descarta a anterior e o buffer velho.
             st.track = None;
             st.pending.reset();
@@ -787,62 +789,7 @@ fn handle_command(cmd: Cmd, st: &mut EngineState, events: &Events, clock: &Arc<C
                         return;
                     }
                 };
-            let OpenedTrack { audio, video, duration, media, audio_tracks, audio_active, silent } = opened;
-            if let Some(why) = silent {
-                events.send(Event::Error(why));
-            }
-            let mut audio = audio;
-            // Sem saída de áudio: vídeo continua mudo; só áudio é fatal.
-            if audio.is_some() && st.session.is_none() {
-                audio = None;
-                let e = device_error.take().unwrap_or_else(|| EngineError::NoDevice("no audio output device".into()));
-                events.send(Event::Error(e));
-            }
-            if audio.is_none() && video.is_none() {
-                let e = device_error.take().unwrap_or_else(|| EngineError::NoDevice("no audio output device".into()));
-                end_track(st, clock, events, Some(e));
-                return;
-            }
-            if let Some(p) = video {
-                events.send(Event::VideoOpened(p));
-            }
-            let mut duration = duration;
-            let mut seek_warning: Option<String> = None;
-            let audio = match audio {
-                Some(source) => {
-                    let mut part = AudioPart::new(source, rate);
-                    if start_at > 0.0 {
-                        // Retomada em ponto salvo: se o alvo não existir mais
-                        // (arquivo trocado/cortado), toca do último ponto bom
-                        // e avisa — abrir nunca pode pular a faixa.
-                        let outcome = part.seek(start_at);
-                        start_at = outcome.position;
-                        seek_warning = outcome.warning;
-                    }
-                    duration = duration.or_else(|| part.source.duration());
-                    Some(part)
-                }
-                None => None,
-            };
-            if let Some(s) = st.session.as_ref() {
-                s.ring.flush(secs_to_frames(start_at, s.rate));
-                s.ring.set_paused(false);
-                if audio.is_some() {
-                    clock.set_audio(Some(s.ring.clone()));
-                }
-            }
-            if audio.is_some() && audio_tracks.len() > 1 {
-                events.send(Event::AudioTracks { path: path.clone(), tracks: audio_tracks.clone(), active: audio_active });
-            }
-            st.track = Some(Track { path, duration, audio, media, audio_tracks });
-            st.wall = WallClock::playing(start_at);
-            st.transport = Transport::Playing;
-            events.send(Event::DurationKnown(duration.unwrap_or(0.0)));
-            events.send(Event::State(st.transport));
-            if let Some(detail) = seek_warning {
-                say!("engine: seek inicial recusado: {detail} (começando em {start_at:.3}s)");
-                events.send(Event::SeekFailed { position: start_at });
-            }
+            start_track(st, clock, events, path, start_at, opened, device_error);
         }
         Cmd::Pause => {
             if st.track.is_some() {
@@ -898,6 +845,97 @@ fn handle_command(cmd: Cmd, st: &mut EngineState, events: &Events, clock: &Arc<C
             }
         }
     }
+}
+
+/// Plays what was opened, from `start_at`. `device_error` is why there is no sound output, when there is none.
+fn start_track(
+    st: &mut EngineState,
+    clock: &Clock,
+    events: &Events,
+    path: String,
+    mut start_at: f64,
+    opened: OpenedTrack,
+    device_error: Option<EngineError>,
+) {
+    let OpenedTrack { mut audio, video, mut duration, media, audio_tracks, audio_active, silent } = opened;
+    if let Some(why) = silent {
+        events.send(Event::Error(why));
+    }
+    // Sem saída de áudio: vídeo continua mudo; só áudio é fatal.
+    if audio.is_some() && st.session.is_none() {
+        audio = None;
+        let e = device_error.unwrap_or_else(|| EngineError::NoDevice("no audio output device".into()));
+        if video.is_none() {
+            end_track(st, clock, events, Some(e));
+            return;
+        }
+        events.send(Event::Error(e));
+    }
+    let picture = video.as_ref().map(|pipeline| {
+        // The end of a film that nobody hears is that of its picture.
+        pipeline.heard.store(audio.is_some(), Ordering::Release);
+        pipeline.heard.clone()
+    });
+    if let Some(p) = video {
+        events.send(Event::VideoOpened(p));
+    }
+    let mut seek_warning: Option<String> = None;
+    let rate = st.session.as_ref().map_or(48_000, |s| s.rate);
+    let audio = audio.map(|source| {
+        let mut part = AudioPart::new(source, rate);
+        if start_at > 0.0 {
+            // Retomada em ponto salvo: se o alvo não existir mais
+            // (arquivo trocado/cortado), toca do último ponto bom
+            // e avisa — abrir nunca pode pular a faixa.
+            let outcome = part.seek(start_at);
+            start_at = outcome.position;
+            seek_warning = outcome.warning;
+        }
+        duration = duration.or_else(|| part.source.duration());
+        part
+    });
+    if let Some(s) = st.session.as_ref() {
+        s.ring.flush(secs_to_frames(start_at, s.rate));
+        s.ring.set_paused(false);
+        if audio.is_some() {
+            clock.set_audio(Some(s.ring.clone()));
+        }
+    }
+    if audio.is_some() && audio_tracks.len() > 1 {
+        events.send(Event::AudioTracks { path: path.clone(), tracks: audio_tracks.clone(), active: audio_active });
+    }
+    st.track = Some(Track { path, duration, audio, media, audio_tracks, picture });
+    st.wall = WallClock::playing(start_at);
+    st.transport = Transport::Playing;
+    events.send(Event::DurationKnown(duration.unwrap_or(0.0)));
+    events.send(Event::State(st.transport));
+    if let Some(detail) = seek_warning {
+        say!("engine: seek inicial recusado: {detail} (começando em {start_at:.3}s)");
+        events.send(Event::SeekFailed { position: start_at });
+    }
+}
+
+/// The sound of a film turned out, half way, to be in a format the player has no decoder for: the film goes on without
+/// it, from where it is, and the window says why. Any other failure, or with no picture, is given back.
+fn go_on_silent(st: &mut EngineState, clock: &Clock, events: &Events, why: EngineError) -> Option<EngineError> {
+    let at = st.position();
+    let Some((track, heard)) = st.track.as_mut().and_then(|track| track.picture.clone().map(|heard| (track, heard))) else { return Some(why) };
+    if why.kind() != ErrorKind::UnsupportedSound {
+        return Some(why);
+    }
+    say!("engine: {why}");
+    track.audio = None;
+    heard.store(false, Ordering::Release);
+    st.pending.reset();
+    if let Some(s) = &st.session {
+        s.ring.flush(0);
+        s.ring.set_paused(true);
+    }
+    st.wall = WallClock { base: at, started: st.transport.is_playing().then(Instant::now) };
+    clock.publish(at);
+    clock.set_audio(None);
+    events.send(Event::Error(why));
+    None
 }
 
 /// Reopens the current container's audio on `stream`, at the position playing now. The video pipeline
@@ -1051,7 +1089,8 @@ fn decode_step(track: &mut Track) -> Result<Option<decoder::Chunk>, EngineError>
     let Some(part) = track.audio.as_mut() else { return Ok(None) };
     match catch_unwind(AssertUnwindSafe(|| part.source.next_chunk())) {
         Ok(Ok(chunk)) => Ok(chunk),
-        Ok(Err(detail)) => Err(EngineError::Decode(format!("{}: {detail}", track.path))),
+        Ok(Err(decoder::NoSound::Unsupported(why))) => Err(EngineError::UnsupportedSound(format!("{}: {why}", track.path))),
+        Ok(Err(decoder::NoSound::Broken(why))) => Err(EngineError::Decode(format!("{}: {why}", track.path))),
         Err(_) => Err(EngineError::Decode(format!("{}: decoder panicked", track.path))),
     }
 }
@@ -1076,7 +1115,7 @@ mod tests {
     struct FakeSource;
 
     impl decoder::AudioSource for FakeSource {
-        fn next_chunk(&mut self) -> Result<Option<decoder::Chunk>, String> {
+        fn next_chunk(&mut self) -> Result<Option<decoder::Chunk>, decoder::NoSound> {
             Ok(None)
         }
 
@@ -1126,6 +1165,7 @@ mod tests {
                 audio: Some(AudioPart { source: Box::new(FakeSource), resampler: None }),
                 media: None,
                 audio_tracks: Vec::new(),
+                picture: None,
             }),
             pending: Pending::default(),
             transport: Transport::Playing,
@@ -1133,6 +1173,96 @@ mod tests {
             last_hint: Instant::now(),
             fed: false,
         }
+    }
+
+    /// The picture of a film with sound, as it opens.
+    fn picture() -> VideoPipeline {
+        let info = VideoInfo { width: 2, height: 2, fps: 25.0, duration: 10.0, par: (1, 1), hdr_peak_nits: None };
+        VideoPipeline::scripted(info, true).0
+    }
+
+    /// With no sound output the film waited for the end of a sound that nobody played: it never ended.
+    #[test]
+    fn without_a_sound_output_the_end_is_that_of_the_picture() {
+        let clock = Clock::default();
+        for with_picture in [true, false] {
+            let (events, rx) = events();
+            let mut st = EngineState { track: None, transport: Transport::Stopped, ..state_with_fake_track() };
+            let opened = OpenedTrack {
+                audio: Some(Box::new(FakeSource)),
+                video: with_picture.then(picture),
+                duration: Some(10.0),
+                media: None,
+                audio_tracks: Vec::new(),
+                audio_active: 0,
+                silent: None,
+            };
+            start_track(&mut st, &clock, &events, "a film".into(), 0.0, opened, None);
+            drop(events);
+            let said: Vec<Event> = rx.try_iter().map(|sent| sent.event).collect();
+            assert!(said.iter().any(|event| matches!(event, Event::Error(EngineError::NoDevice(_)))), "{said:?}");
+            let heard: Vec<bool> = said
+                .iter()
+                .filter_map(|event| match event {
+                    Event::VideoOpened(pipeline) => Some(pipeline.has_audio()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(heard, if with_picture { vec![false] } else { vec![] });
+            assert_eq!(st.transport.is_playing(), with_picture);
+            assert_eq!(matches!(said.last(), Some(Event::TrackFailed)), !with_picture, "{said:?}");
+        }
+    }
+
+    /// The first packet of a DTS track comes well after the picture starts: only then is it known that nothing decodes it.
+    #[test]
+    fn a_film_goes_on_when_its_sound_turns_out_to_have_no_decoder() {
+        struct Late;
+        impl decoder::AudioSource for Late {
+            fn next_chunk(&mut self) -> Result<Option<decoder::Chunk>, decoder::NoSound> {
+                Err(decoder::NoSound::Unsupported("DTS audio".into()))
+            }
+            fn seek(&mut self, secs: f64) -> decoder::Seeked {
+                decoder::Seeked { position: secs, warning: None }
+            }
+            fn duration(&self) -> Option<f64> {
+                None
+            }
+            fn sample_rate(&self) -> u32 {
+                48_000
+            }
+        }
+        let clock = Clock::default();
+        for (playing, with_picture) in [(true, true), (false, true), (true, false)] {
+            let (events, rx) = events();
+            let pipeline = picture();
+            let mut st = state_with_fake_track();
+            st.transport = if playing { Transport::Playing } else { Transport::Paused };
+            let track = st.track.as_mut().expect("a track");
+            track.audio = Some(AudioPart { source: Box::new(Late), resampler: None });
+            track.picture = with_picture.then(|| pipeline.heard.clone());
+            st.wall = WallClock { base: 7.0, started: None };
+            let why = decode_step(st.track.as_mut().expect("a track")).err().expect("no decoder");
+            assert_eq!(why.kind(), ErrorKind::UnsupportedSound);
+            let left = go_on_silent(&mut st, &clock, &events, why);
+            drop(events);
+            let said: Vec<Event> = rx.try_iter().map(|sent| sent.event).collect();
+            if !with_picture {
+                assert!(left.is_some() && said.is_empty(), "{said:?}");
+                continue;
+            }
+            assert!(left.is_none() && !pipeline.has_audio());
+            assert!(matches!(said[..], [Event::Error(EngineError::UnsupportedSound(_))]), "{said:?}");
+            assert!(st.track.as_ref().is_some_and(|track| track.audio.is_none()));
+            assert!((7.0..8.0).contains(&st.position()) && (7.0..8.0).contains(&clock.position()));
+            assert_eq!(st.wall.started.is_some(), playing);
+        }
+        // What is only damaged is not that.
+        let (events, _rx) = events();
+        let mut st = state_with_fake_track();
+        st.track.iter_mut().for_each(|track| track.picture = Some(picture().heard));
+        assert!(go_on_silent(&mut st, &clock, &events, EngineError::Decode("a test".into())).is_some());
+        assert!(st.track.is_some_and(|track| track.audio.is_some()));
     }
 
     /// Paused, with all the sound that fits already decoded, there is nothing to look at a hundred times a second.
@@ -1286,10 +1416,12 @@ mod tests {
         assert!(!engine.sought());
     }
 
-    /// A film with `sounds` tracks, of which the player has no decoder for the ones in `unknown`.
+    /// A film of which the player has no decoder for the sounds in `unknown`, whose first packet comes at sample `from`:
+    /// before it there is silence, and nothing to decode.
     struct Sounds {
         info: filmcraft_media::MediaInfo,
         unknown: Vec<usize>,
+        from: i64,
     }
 
     impl filmcraft_media::MediaSource for Sounds {
@@ -1305,8 +1437,8 @@ mod tests {
             self.audio_stream(0, start, frames, rate)
         }
 
-        fn audio_stream(&self, stream: usize, _: i64, frames: usize, rate: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
-            if self.unknown.contains(&stream) {
+        fn audio_stream(&self, stream: usize, start: i64, frames: usize, rate: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
+            if self.unknown.contains(&stream) && start + frames as i64 > self.from {
                 return Err(filmcraft_media::MediaError::Unsupported("DTS audio".into()));
             }
             Ok(filmcraft_frame::AudioBuffer::silence(rate, 2, frames))
@@ -1323,7 +1455,15 @@ mod tests {
             codec: "DTS".into(),
             bits_per_sample: None,
         };
-        for (unknown, plays, tells) in [(vec![], Some(0), false), (vec![0], Some(1), false), (vec![0, 1], None, true)] {
+        // With the picture, 80 ms after it, and long after it.
+        for (from, unknown, plays, tells) in [
+            (0, vec![], Some(0), false),
+            (0, vec![0], Some(1), false),
+            (0, vec![0, 1], None, true),
+            (3840, vec![0], Some(1), false),
+            (3840, vec![0, 1], None, true),
+            (240_000, vec![0, 1], Some(0), false),
+        ] {
             let info = filmcraft_media::MediaInfo {
                 name: "film".into(),
                 kind: filmcraft_media::MediaKind::Movie,
@@ -1335,9 +1475,19 @@ mod tests {
                 file_size: None,
             };
             let tracks = audio_tracks::from_media(&info);
-            let source: filmcraft_media::SharedSource = Arc::new(Sounds { info, unknown });
+            let source: filmcraft_media::SharedSource = Arc::new(Sounds { info, unknown, from });
             let (sound, silent) = open_sound(&source, &tracks, "", 48_000, 10.0).expect("it opens");
-            assert_eq!(sound.map(|(_, stream)| stream), plays);
+            assert_eq!(sound.as_ref().map(|(_, stream)| *stream), plays);
+            if from > 48_000 {
+                let mut sound = sound.expect("a sound").0;
+                let why = loop {
+                    match sound.next_chunk() {
+                        Ok(chunk) => assert!(chunk.is_some(), "it did not get there"),
+                        Err(why) => break why,
+                    }
+                };
+                assert!(matches!(why, decoder::NoSound::Unsupported(_)), "{why}");
+            }
             assert_eq!(silent.is_some_and(|why| why.kind() == ErrorKind::UnsupportedSound), tells);
         }
     }

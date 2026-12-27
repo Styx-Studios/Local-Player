@@ -88,7 +88,8 @@ pub fn probe(path: &str) -> Result<ProbeReport, EngineError> {
 /// A file of sound alone: what the first piece of it says, as no container says more.
 fn probe_sound(path: &str, file: &MediaFile) -> Result<ProbeReport, EngineError> {
     let mut source = decoder::open(path, file)?;
-    let first = source.next_chunk().map_err(EngineError::Open)?.ok_or_else(|| EngineError::Open(format!("{path}: no sound")))?;
+    let first =
+        source.next_chunk().map_err(|why| EngineError::Open(why.to_string()))?.ok_or_else(|| EngineError::Open(format!("{path}: no sound")))?;
     let duration = source.duration().unwrap_or(0.0);
     let channels = first.layout.count() as u32;
     let track = super::AudioTrackInfo {
@@ -273,7 +274,7 @@ fn listen(codec: String, source: &mut dyn decoder::AudioSource, limit: f64) -> B
             }
             Ok(Ok(None)) => break,
             Ok(Err(why)) => {
-                heard.error = Some(why);
+                heard.error = Some(why.to_string());
                 break;
             }
             Err(_) => {
