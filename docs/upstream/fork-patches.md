@@ -281,11 +281,10 @@ pedaços, como o `mpegts` faz, tiraria o limite. Sem PR.
 
 ## Fora do fork (nem divergência, nem patch)
 
-- **Prioridade da thread de decode.** O app baixa a prioridade da própria thread `video-decode`
-  (`SetThreadPriority(THREAD_PRIORITY_BELOW_NORMAL)`, `src/engine/video.rs`) para o decode não
-  competir com a UI pelo CPU. O fork não tem ponto de entrada para isso (o pool de decoders é
-  interno e não expõe prioridade) e mexer nisso exigiria API nova: **proposta em aberto**, sem
-  código preparado aqui — não queríamos mandar patch não exercitado pelo app.
+- **Prioridade da thread de decode.** Tudo roda na prioridade normal: a thread `video-decode` do app e os
+  pools dos decoders, que são internos ao fork e não expõem prioridade. Baixar só a do app não protegia a
+  UI, e com o processador ocupado ela não ganhava a vez (nenhuma imagem). Se um dia o decode por software
+  tiver de ceder à UI, é nos pools, com API nova no fork.
 - **Parser `tx3g`/conversão de cues (app).** `src/subtitle/tx3g.rs` lê o `u16` de tamanho + texto
   UTF-8 e `src/subtitle/embedded.rs` monta SRT/VTT/script ASS sintéticos para os parsers existentes.
   Fica no app porque é onde o render vive; o fork só entrega payload + tempo (divergência 4).
