@@ -264,6 +264,13 @@ impl Clock {
             ring.flush(secs_to_frames(secs, ring.rate()));
         }
     }
+
+    /// The engine moves the `ring` of the clock to `secs` with no [`Clock::leap`] to cover it: nobody reads the clock half
+    /// way, with the new stretch counted from the base of the one before.
+    fn turn(&self, ring: &SampleRing, secs: f64) {
+        let _nobody_reads = self.now();
+        ring.flush(secs_to_frames(secs, ring.rate()));
+    }
 }
 
 /// Handle da UI para o motor. Só fala por canais; o motor roda numa thread.
@@ -784,13 +791,15 @@ fn attend(queue: Vec<(Asked, Cmd)>, st: &mut EngineState, events: &mut Events, c
 
 /// Zera faixa/buffer/relógios e marca o transporte como parado.
 fn stop_track(st: &mut EngineState, clock: &Clock) {
+    // The clock leaves the ring where it is, before the ring goes to zero.
+    clock.publish(st.position());
+    clock.set_audio(None);
     st.track = None;
     st.pending.reset();
     if let Some(s) = &st.session {
         s.ring.flush(0);
         s.ring.set_paused(true);
     }
-    clock.set_audio(None);
     st.wall.stop();
     st.transport = Transport::Stopped;
 }
@@ -967,13 +976,14 @@ fn go_on_silent(st: &mut EngineState, clock: &Clock, events: &Events, why: Engin
     track.audio = None;
     heard.store(false, Ordering::Release);
     st.pending.reset();
+    // The clock leaves the ring before the ring goes to zero.
+    clock.publish(at);
+    clock.set_audio(None);
     if let Some(s) = &st.session {
         s.ring.flush(0);
         s.ring.set_paused(true);
     }
     st.wall = WallClock { base: at, started: st.transport.is_playing().then(Instant::now) };
-    clock.publish(at);
-    clock.set_audio(None);
     events.send(Event::Error(why));
     None
 }
@@ -1007,7 +1017,7 @@ fn switch_audio_stream(st: &mut EngineState, events: &Events, clock: &Arc<Clock>
     let outcome = part.seek(position);
     track.audio = Some(part);
     st.pending.reset();
-    session.ring.flush(secs_to_frames(outcome.position, rate));
+    clock.turn(&session.ring, outcome.position);
     say!("engine: faixa de áudio {}/{} em {:.3}s", stream + 1, track.audio_tracks.len(), outcome.position);
     events.send(Event::AudioTracks { path: track.path.clone(), tracks: track.audio_tracks.clone(), active: stream });
 }
@@ -1727,6 +1737,132 @@ mod tests {
                 assert!((clock.position() - (first + 480) as f64 / 48_000.0).abs() < 1e-9, "{}", clock.position());
             }
         }
+    }
+
+    /// Whoever reads the clock while the engine leaves the sound never gets the start of the track.
+    #[test]
+    fn the_clock_does_not_go_to_zero_when_the_sound_leaves() {
+        for ends in [false, true] {
+            let clock = Clock::default();
+            let ring = Arc::new(SampleRing::new(48_000, 64));
+            ring.flush(48_000 * 7);
+            clock.set_audio(Some(ring.clone()));
+            std::thread::scope(|threads| {
+                // Somebody is reading the clock: the engine can't take the ring from it yet.
+                let reading = clock.now();
+                threads.spawn(|| {
+                    let (events, _rx) = events();
+                    let pipeline = picture();
+                    let mut st = state_with_fake_track();
+                    st.session = Some(output::Output { ring: ring.clone(), rate: 48_000 });
+                    st.track.as_mut().expect("a track").picture = Some(pipeline.heard.clone());
+                    if ends {
+                        end_track(&mut st, &clock, &events, None);
+                    } else {
+                        assert!(go_on_silent(&mut st, &clock, &events, EngineError::UnsupportedSound("DTS".into())).is_none());
+                    }
+                });
+                // It says where it is just before it needs the clock.
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while f64::from_bits(clock.wall.load(Ordering::Acquire)) != 7.0 {
+                    assert!(Instant::now() < deadline, "it never says where it is");
+                    std::thread::yield_now();
+                }
+                assert_eq!(ring.position_secs(), 7.0, "the ring of the clock moved (the track ends: {ends})");
+                drop(reading);
+            });
+            assert_eq!(clock.position(), 7.0);
+        }
+    }
+
+    /// The three threads for real: the window seeks, the engine gets there, fills the ring and changes the track of the
+    /// sound, and the sound output takes it.
+    #[test]
+    fn the_clock_and_the_sound_hold_between_threads() {
+        const LEN: usize = 2_000;
+        const RING: usize = 256;
+        const ROUNDS: usize = 300;
+        let start_of = |round: usize| (round * 7 % 11 + 1) * 10_000;
+        let frame = |secs: f64| (secs * 48_000.0).round() as usize;
+        let shared = Arc::new(SampleRing::new(48_000, RING));
+        shared.set_paused(false);
+        let clock = Clock::default();
+        clock.set_audio(Some(shared.clone()));
+        let (ring, clock, over) = (&*shared, &clock, &AtomicBool::new(false));
+        let (tx, rx) = channel::<(u64, usize)>();
+        let (heard, wrong) = std::thread::scope(|threads| {
+            let output = threads.spawn(move || {
+                let (mut heard, mut out) = (Vec::new(), [0.0; 2 * 16]);
+                while !over.load(Ordering::Acquire) {
+                    let n = ring.fill(&mut out);
+                    heard.extend(out[..2 * n].iter().step_by(2).map(|sample| *sample as usize));
+                    std::thread::yield_now();
+                }
+                heard
+            });
+            threads.spawn(move || {
+                let mut came = rx.recv().ok();
+                while let Some((leap, round)) = came {
+                    ring.flush(start_of(round) as u64);
+                    clock.landed(leap);
+                    let (mut next, mut changed) = (0, false);
+                    came = loop {
+                        match rx.try_recv() {
+                            Ok(command) => break Some(command),
+                            Err(TryRecvError::Disconnected) => break None,
+                            Err(TryRecvError::Empty) => {}
+                        }
+                        if next >= LEN / 2 && !changed {
+                            changed = true;
+                            let at = clock.position();
+                            // Unless the window has just gone to another place.
+                            if let Some(heard) = frame(at).checked_sub(start_of(round)).filter(|heard| *heard <= LEN) {
+                                clock.turn(ring, at);
+                                next = heard;
+                            }
+                        }
+                        let piece: Vec<f32> = (next..(next + 40).min(LEN)).flat_map(|n| [(round * LEN + n) as f32; 2]).collect();
+                        next += ring.push(&piece);
+                        std::thread::yield_now();
+                    };
+                }
+            });
+            // Only so that a failure doesn't hang.
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let mut wrong = None;
+            'rounds: for round in 0..ROUNDS {
+                let start = start_of(round);
+                clock.jump(start as f64 / 48_000.0);
+                if tx.send((clock.last_leap(), round)).is_err() {
+                    break;
+                }
+                let enough = start + if round % 2 == 0 { 100 } else { LEN - 400 };
+                let mut last = start;
+                while last < enough {
+                    let at = frame(clock.position());
+                    // What was in the ring when the track of the sound changed is heard again, and no more than that.
+                    if at < start || at > start + LEN || at + RING < last || Instant::now() > deadline {
+                        wrong = Some((round, start, last, at));
+                        break 'rounds;
+                    }
+                    last = last.max(at);
+                    std::thread::yield_now();
+                }
+            }
+            drop(tx);
+            over.store(true, Ordering::Release);
+            (output.join().expect("the sound output"), wrong)
+        });
+        assert_eq!(wrong, None, "round, its start, the last place seen and this one");
+        let mut before = None;
+        for sample in heard {
+            let (round, n) = (sample / LEN, sample % LEN);
+            if before != Some(round) {
+                assert_eq!((round, n), (before.map_or(0, |before| before + 1), 0), "each place is heard from its first sample");
+                before = Some(round);
+            }
+        }
+        assert_eq!(before, Some(ROUNDS - 1));
     }
 
     /// All of it was decoded before the sound output came: it is heard whole, and ends once.
