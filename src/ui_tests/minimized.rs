@@ -39,6 +39,16 @@ fn picture(pts: f64) -> crate::video::Frame {
     }
 }
 
+/// The file was opening at a saved place, and the person asked for the start: the picture goes there with the sound.
+#[test]
+fn a_seek_while_the_file_opens_reaches_the_picture() {
+    let mut app = playing(&scratch("seek-while-opening"), FILM, 1200.0);
+    let info = VideoInfo { width: 2, height: 2, fps: 25.0, duration: 3600.0, par: (1, 1), hdr_peak_nits: None };
+    app.seek_to(0.0);
+    app.handle_engine_event(Event::VideoOpened(VideoPipeline::scripted(info, true).0));
+    assert_eq!(app.video.as_ref().map(|video| video.generation), Some(1));
+}
+
 /// The picture is asked for again, at the place of the sound, only when the window is back.
 #[test]
 fn a_minimized_window_keeps_no_pictures_and_asks_for_the_right_one_when_it_is_back() {

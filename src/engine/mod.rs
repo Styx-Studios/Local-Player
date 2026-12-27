@@ -149,7 +149,18 @@ pub enum Event {
 /// no file, and what it says has none.
 struct Sent {
     of: Option<u64>,
+    /// [`Asked::leap`] of the command the engine was at.
+    leap: u64,
     event: Event,
+}
+
+/// What the UI had asked for when it sent a command.
+#[derive(Clone, Copy, Debug, Default)]
+struct Asked {
+    /// The number of the last `play` or `stop`.
+    of: u64,
+    /// The number of the last time it moved the clock ([`Clock::leap`]).
+    leap: u64,
 }
 
 /// Where the engine sends its events.
@@ -157,6 +168,7 @@ struct Sent {
 struct Events {
     tx: Sender<Sent>,
     of: Option<u64>,
+    leap: u64,
     /// The last `play` or `stop` there was, which may be later than the one the engine is at.
     last: Arc<AtomicU64>,
 }
@@ -164,7 +176,7 @@ struct Events {
 impl Events {
     fn send(&self, event: Event) {
         // The app may be closing: nobody is left to tell.
-        let _ = self.tx.send(Sent { of: self.of, event });
+        let _ = self.tx.send(Sent { of: self.of, leap: self.leap, event });
     }
 
     fn of_no_file(&self) -> Self {
@@ -181,20 +193,59 @@ impl Events {
 /// senão o relógio de parede publicado pela thread do motor (vídeo mudo).
 #[derive(Default)]
 struct Clock {
-    audio: Mutex<Option<Arc<SampleRing>>>,
+    now: Mutex<Now>,
     wall: AtomicU64,
 }
 
+#[derive(Default)]
+struct Now {
+    audio: Option<Arc<SampleRing>>,
+    /// How many times the UI moved the clock.
+    leap: u64,
+    /// Where it moved it last, until the engine gets there. Meanwhile the engine still plays, and publishes, the place
+    /// of before: a decoder that read it would run after a place nobody is at, and wait there for the clock.
+    to: Option<f64>,
+}
+
 impl Clock {
+    fn now(&self) -> std::sync::MutexGuard<'_, Now> {
+        self.now.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn set_audio(&self, ring: Option<Arc<SampleRing>>) {
-        *self.audio.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ring;
+        self.now().audio = ring;
     }
 
     fn position(&self) -> f64 {
-        let ring = self.audio.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match ring.as_ref() {
-            Some(r) => r.position_secs(),
-            None => f64::from_bits(self.wall.load(Ordering::Acquire)),
+        let now = self.now();
+        match (now.to, now.audio.as_ref()) {
+            (Some(to), _) => to,
+            (None, Some(ring)) => ring.position_secs(),
+            (None, None) => f64::from_bits(self.wall.load(Ordering::Acquire)),
+        }
+    }
+
+    /// The clock is at `secs`, whatever the engine says, until the engine has done what goes with this.
+    fn leap(&self, secs: f64) {
+        let mut now = self.now();
+        now.leap += 1;
+        now.to = Some(if secs.is_finite() { secs.max(0.0) } else { 0.0 });
+    }
+
+    fn last_leap(&self) -> u64 {
+        self.now().leap
+    }
+
+    /// The engine has not got to where the clock was moved.
+    fn leaping(&self) -> bool {
+        self.now().to.is_some()
+    }
+
+    /// The engine did what was asked up to `leap`: if the clock was not moved since, it is the engine's again.
+    fn landed(&self, leap: u64) {
+        let mut now = self.now();
+        if now.leap == leap {
+            now.to = None;
         }
     }
 
@@ -206,23 +257,25 @@ impl Clock {
 
     /// Seek imediato: a UI e o pipeline de vídeo não esperam o comando chegar.
     fn jump(&self, secs: f64) {
-        let secs = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
-        if let Some(ring) = self.audio.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+        self.leap(secs);
+        let secs = self.position();
+        if let Some(ring) = self.now().audio.as_ref() {
             ring.flush(secs_to_frames(secs, ring.rate()));
         }
-        self.publish(secs);
     }
 }
 
 /// Handle da UI para o motor. Só fala por canais; o motor roda numa thread.
 pub struct PlayerEngine {
-    cmd: Option<Sender<(u64, Cmd)>>,
+    cmd: Option<Sender<(Asked, Cmd)>>,
     ev: Receiver<Sent>,
     /// The number of the last `play` or `stop`. What the engine says of the file before it doesn't count any more:
     /// its duration, its position or its end would be taken as this one's. The engine sees it at once, and leaves what it
     /// was opening.
     asked: Arc<AtomicU64>,
     clock: Arc<Clock>,
+    /// There was a seek since the last `play`.
+    sought: bool,
     transport: Transport,
     position: f64,
     duration: f64,
@@ -239,7 +292,7 @@ impl PlayerEngine {
         let (cmd_tx, cmd_rx) = channel();
         let (ev_tx, ev_rx) = channel();
         let asked = Arc::new(AtomicU64::new(0));
-        let events = Events { tx: ev_tx, of: None, last: asked.clone() };
+        let events = Events { tx: ev_tx, of: None, leap: 0, last: asked.clone() };
         let engine = events.clone();
         let clock = Arc::new(Clock::default());
         let shared = clock.clone();
@@ -252,7 +305,7 @@ impl PlayerEngine {
                 None
             }
         };
-        Self { cmd, ev: ev_rx, asked, clock, transport: Transport::Stopped, position: 0.0, duration: 0.0 }
+        Self { cmd, ev: ev_rx, asked, clock, sought: false, transport: Transport::Stopped, position: 0.0, duration: 0.0 }
     }
 
     /// Sem a thread do motor (nem saída de áudio): os comandos caem no vazio. Para os testes de UI, que montam o
@@ -266,23 +319,31 @@ impl PlayerEngine {
     /// 1).
     #[cfg(test)]
     pub fn scripted() -> (Self, impl Fn(u64, Event)) {
+        let (engine, says) = Self::wired();
+        let clock = engine.clock.clone();
+        (engine, move |of, event| Events { of: Some(of), leap: clock.last_leap(), ..says.clone() }.send(event))
+    }
+
+    #[cfg(test)]
+    fn wired() -> (Self, Events) {
         let (tx, ev) = channel();
         let engine = Self {
             cmd: None,
             ev,
             asked: Arc::default(),
             clock: Arc::new(Clock::default()),
+            sought: false,
             transport: Transport::Stopped,
             position: 0.0,
             duration: 0.0,
         };
-        let says = Events { tx, of: None, last: engine.asked.clone() };
-        (engine, move |of, event| Events { of: Some(of), ..says.clone() }.send(event))
+        let says = Events { tx, of: None, leap: 0, last: engine.asked.clone() };
+        (engine, says)
     }
 
     fn send(&self, cmd: Cmd) {
         if let Some(tx) = &self.cmd {
-            let _ = tx.send((self.asked.load(Ordering::Acquire), cmd));
+            let _ = tx.send((Asked { of: self.asked.load(Ordering::Acquire), leap: self.clock.last_leap() }, cmd));
         }
     }
 
@@ -297,8 +358,9 @@ impl PlayerEngine {
         self.position = start_at.max(0.0);
         self.duration = 0.0;
         self.asked.fetch_add(1, Ordering::AcqRel);
+        self.sought = false;
         self.clock.set_audio(None);
-        self.clock.publish(self.position);
+        self.clock.leap(self.position);
         self.send(Cmd::Play { path: path.to_string(), start_at, audio_language: audio_language.to_owned() });
     }
 
@@ -317,8 +379,9 @@ impl PlayerEngine {
 
     pub fn stop(&mut self) {
         self.asked.fetch_add(1, Ordering::AcqRel);
+        self.sought = false;
         self.clock.set_audio(None);
-        self.clock.publish(0.0);
+        self.clock.leap(0.0);
         self.send(Cmd::Stop);
     }
 
@@ -326,8 +389,14 @@ impl PlayerEngine {
     pub fn seek(&mut self, secs: f64) {
         let secs = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
         self.position = secs;
+        self.sought = true;
         self.clock.jump(secs);
         self.send(Cmd::Seek(secs));
+    }
+
+    /// The file may not be where `play` started it: it was moved since, maybe while it still opened.
+    pub fn sought(&self) -> bool {
+        self.sought
     }
 
     /// Ganho linear 0..=1 (a UI converte do slider 0..100).
@@ -352,6 +421,8 @@ impl PlayerEngine {
         loop {
             match self.ev.try_recv() {
                 Ok(Sent { of, .. }) if of.is_some_and(|of| of != asked) => {}
+                // Of the place before the last seek.
+                Ok(Sent { leap, event: Event::PositionHint { .. } | Event::SeekFailed { .. }, .. }) if leap != self.clock.last_leap() => {}
                 Ok(Sent { event: ev, .. }) => {
                     match &ev {
                         Event::DurationKnown(d) => self.duration = *d,
@@ -394,7 +465,7 @@ impl PlayerEngine {
 /// What is left to do of the commands that came while the engine was busy (opening a file, or getting to a point of it):
 /// nothing before the last file asked for, and of each kind only the last. A key held down asks for thirty seeks a
 /// second, and each may take longer than that.
-fn gather(queue: Vec<(u64, Cmd)>) -> Vec<(u64, Cmd)> {
+fn gather<A>(queue: Vec<(A, Cmd)>) -> Vec<(A, Cmd)> {
     let file = queue.iter().rposition(|(_, cmd)| matches!(cmd, Cmd::Play { .. } | Cmd::Stop)).unwrap_or(0);
     let mut later = [false; 6];
     let mut left: Vec<_> = queue
@@ -560,6 +631,14 @@ struct EngineState {
 }
 
 impl EngineState {
+    /// Where the track is, for the engine.
+    fn position(&self) -> f64 {
+        match (self.track.as_ref(), self.session.as_ref()) {
+            (Some(t), Some(s)) if t.audio.is_some() => s.ring.position_secs(),
+            _ => self.wall.position(),
+        }
+    }
+
     /// How long to wait for a command before looking at the track again (a command is attended to at once).
     fn rest(&self) -> Duration {
         let nothing_to_do = match self.transport {
@@ -571,7 +650,7 @@ impl EngineState {
     }
 }
 
-fn run(rx: Receiver<(u64, Cmd)>, mut events: Events, clock: Arc<Clock>, metrics: Arc<Metrics>) {
+fn run(rx: Receiver<(Asked, Cmd)>, mut events: Events, clock: Arc<Clock>, metrics: Arc<Metrics>) {
     let session = match output::start(events.of_no_file()) {
         Ok(o) => Some(o),
         Err(e) => {
@@ -591,20 +670,13 @@ fn run(rx: Receiver<(u64, Cmd)>, mut events: Events, clock: Arc<Clock>, metrics:
 
     loop {
         // Relógio publicado para a UI quando não há áudio (vídeo mudo).
-        let pos = match (st.track.as_ref(), st.session.as_ref()) {
-            (Some(t), Some(s)) if t.audio.is_some() => s.ring.position_secs(),
-            _ => st.wall.position(),
-        };
-        clock.publish(pos);
+        clock.publish(st.position());
 
         // Enquanto há faixa aberta, acorda a cada 10 ms para abastecer o ring;
         // parado, ou pausado com o ring cheio, dorme mais (comandos acordam na hora).
         match rx.recv_timeout(st.rest()) {
             Ok(first) => {
-                for (asked, cmd) in gather(std::iter::once(first).chain(rx.try_iter()).collect()) {
-                    events.of = Some(asked);
-                    handle_command(cmd, &mut st, &events, &clock, &metrics);
-                }
+                attend(std::iter::once(first).chain(rx.try_iter()).collect(), &mut st, &mut events, &clock, &metrics);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -631,8 +703,9 @@ fn run(rx: Receiver<(u64, Cmd)>, mut events: Events, clock: Arc<Clock>, metrics:
                 st.pending.pos += s.ring.push(st.pending.rest());
                 st.fed = !st.pending.done();
             }
+            // The end of the place a seek is about to leave is not the end of the track.
             if s.ring.take_ended() {
-                ended = true;
+                ended = !clock.leaping();
             }
         }
 
@@ -650,6 +723,16 @@ fn run(rx: Receiver<(u64, Cmd)>, mut events: Events, clock: Arc<Clock>, metrics:
                 events.send(Event::PositionHint { position: clock.position(), duration });
             }
         }
+    }
+}
+
+/// Does what is left to do of `queue`, and gives the clock back to the engine when nothing else moved it.
+fn attend(queue: Vec<(Asked, Cmd)>, st: &mut EngineState, events: &mut Events, clock: &Arc<Clock>, metrics: &Arc<Metrics>) {
+    for (asked, cmd) in gather(queue) {
+        (events.of, events.leap) = (Some(asked.of), asked.leap);
+        handle_command(cmd, st, events, clock, metrics);
+        clock.publish(st.position());
+        clock.landed(asked.leap);
     }
 }
 
@@ -999,7 +1082,7 @@ mod tests {
 
     fn events() -> (Events, Receiver<Sent>) {
         let (tx, rx) = channel();
-        (Events { tx, of: None, last: Arc::default() }, rx)
+        (Events { tx, of: None, leap: 0, last: Arc::default() }, rx)
     }
 
     fn state_with_fake_track() -> EngineState {
@@ -1105,8 +1188,70 @@ mod tests {
         says(2, Event::State(Transport::Playing));
         says(3, Event::State(Transport::Stopped));
         assert!(matches!(engine.poll()[..], [Event::State(Transport::Stopped)]));
-        let output = Events { tx: channel().0, of: Some(1), last: Arc::default() }.of_no_file();
+        let output = Events { tx: channel().0, of: Some(1), leap: 0, last: Arc::default() }.of_no_file();
         assert!(output.of.is_none());
+    }
+
+    /// Between a seek and the engine's turn to do it, what the engine publishes is the place of before. The video read it:
+    /// after a jump back it ran ahead to that place, and stood there until the sound came.
+    #[test]
+    fn the_clock_is_where_it_was_moved_until_the_engine_gets_there() {
+        let (mut events, _rx) = events();
+        let (clock, metrics) = (Arc::new(Clock::default()), Arc::new(Metrics::new()));
+        let mut st = state_with_fake_track();
+        clock.publish(95.0);
+        clock.jump(9.0);
+        clock.publish(95.1);
+        assert_eq!(clock.position(), 9.0);
+        clock.jump(4.0);
+        // Of the first jump, and a command that came before the second.
+        attend(
+            vec![(Asked { of: 1, leap: 1 }, Cmd::Seek(9.0)), (Asked { of: 1, leap: 1 }, Cmd::Volume(0.5))],
+            &mut st,
+            &mut events,
+            &clock,
+            &metrics,
+        );
+        assert_eq!(clock.position(), 4.0);
+        assert!(clock.leaping());
+        attend(vec![(Asked { of: 1, leap: 2 }, Cmd::Seek(4.0))], &mut st, &mut events, &clock, &metrics);
+        assert!(!clock.leaping());
+        assert!((clock.position() - 4.0).abs() < 0.5, "{}", clock.position());
+        clock.publish(6.0);
+        assert_eq!(clock.position(), 6.0, "it is the engine's again");
+    }
+
+    /// The same when another file is chosen: its picture opened with the clock still at the end of the one before.
+    #[test]
+    fn a_file_starts_with_its_own_clock() {
+        let (mut engine, _) = PlayerEngine::wired();
+        engine.clock.publish(3000.0);
+        engine.play("b.mkv", 40.0, "");
+        engine.clock.publish(3000.1);
+        assert_eq!(engine.position_now(), 40.0);
+        engine.stop();
+        engine.clock.publish(40.1);
+        assert_eq!(engine.position_now(), 0.0);
+    }
+
+    /// The engine refuses a seek, or says where it is, after the person asked for another place.
+    #[test]
+    fn what_is_said_of_the_place_before_is_left_out() {
+        let (mut engine, says) = PlayerEngine::wired();
+        engine.play("a.mkv", 0.0, "");
+        assert!(!engine.sought());
+        engine.seek(500.0);
+        let of_the_first = Events { of: Some(1), leap: engine.clock.last_leap(), ..says };
+        engine.seek(60.0);
+        assert!(engine.sought());
+        of_the_first.send(Event::SeekFailed { position: 3.0 });
+        of_the_first.send(Event::PositionHint { position: 3.0, duration: 100.0 });
+        assert!(engine.poll().is_empty());
+        assert_eq!(engine.position, 60.0);
+        Events { leap: engine.clock.last_leap(), ..of_the_first }.send(Event::SeekFailed { position: 3.0 });
+        assert!(matches!(engine.poll()[..], [Event::SeekFailed { .. }]));
+        engine.play("b.mkv", 0.0, "");
+        assert!(!engine.sought());
     }
 
     /// What piled up while the engine was busy, by kind and number.
@@ -1154,7 +1299,7 @@ mod tests {
         let path = path.display().to_string();
         let open = |last: u64| {
             let (tx, _rx) = channel();
-            let events = Events { tx, of: Some(1), last: Arc::new(AtomicU64::new(last)) };
+            let events = Events { tx, of: Some(1), leap: 0, last: Arc::new(AtomicU64::new(last)) };
             open_track_media(&path, events.wanted(), 0.0, 48_000, "", &Arc::new(Metrics::new()), &Arc::new(Clock::default())).map(|_| ())
         };
         assert!(open(1).is_ok());

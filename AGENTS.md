@@ -99,7 +99,9 @@ changing anything:** the rules below are the summary, not the whole.
 - A burst (the arrow held, N pressed ten times): the engine's thread takes every command that is waiting and keeps the
   last of each kind, nothing before the last file (`gather`). What is being done for the file before is given up: each
   read of a file goes through `MediaFile` (`engine/file.rs`), which fails once another `play` or `stop` came, and a
-  seek or the end of the pipeline cancels the picture being decoded (`VideoPipeline::cancel`). Whatever reads the file
+  seek or the end of the pipeline cancels the picture being decoded (`VideoPipeline::cancel`). From the moment the UI
+  moves the clock (`Clock::leap`: a play, a stop, a seek) until the engine has done it (`Clock::landed`), the clock stands
+  at the new place: what the engine plays and publishes meanwhile is of the old one, and the video would run after it. Whatever reads the file
   being played, for whatever reason, reads it through `MediaFile` with `PlayerEngine::wanted`
 - A position is remembered only while the engine has the file open (`PlayerApp::opened`): a file that does not open, and
   a window closed after a stop, leave the saved one alone. Only `Event::TrackEnded` (and the `End` of a film with no

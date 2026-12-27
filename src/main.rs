@@ -923,6 +923,9 @@ impl PlayerApp {
             engine::Event::VideoOpened(mut pipeline) => {
                 if self.hidden {
                     pipeline.watch(false, 0.0);
+                } else if self.engine.sought() {
+                    // It starts where `play` said, and the sound was sent elsewhere while the file opened.
+                    pipeline.seek(self.engine.position_now());
                 }
                 self.video = Some(pipeline);
                 self.video_frames.clear();
