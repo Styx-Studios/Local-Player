@@ -112,6 +112,8 @@ deny = [
     { crate = "aws-lc-sys" },
     { crate = "aws-lc-rs" },
     { crate = "ring" },
+    # The ":" form is the one that takes a range ("@" is accepted and matches nothing).
+    { crate = "zbus:>=6.0.0, <6.9.0", reason = "RUSTSEC-2026-0724 is fixed in 6.9.0; the ignore in [advisories] is for the 5 line only" },
 # <<< common
 ]
 
@@ -136,6 +138,15 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant unmaintained; Linux D-Bus stack (portal/accessibility)" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names unmaintained; Linux D-Bus stack (portal/accessibility)" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive unmaintained; Linux D-Bus stack (portal/accessibility)" },
+    # zbus 5 (Linux only): one message with an unknown header field or flag makes the app stop reading that D-Bus
+    # connection. Fixed in 6.9 alone, with no 5.x release, and accesskit_unix (the screen reader side of egui) still
+    # asks for 5. On the session and accessibility buses the sender already runs as the same user. On the system
+    # bus, where another local user can send it, Raster and Photo only make short reads of the monitor's colour
+    # profile, and a failed read shows sRGB. It exposes and loses no data: calls fail at once; the tray icon and the
+    # screen reader stop until the app restarts; dialogs open a new connection each time. Goes away when
+    # accesskit_unix, atspi, ksni, secret-service and our own uses are on zbus >= 6.9 (AccessKit/accesskit#881).
+    # zbus 6 below 6.9 has the fix one update away, so [bans] refuses it.
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5 denial of service by a local peer on Linux; no fixed 5.x, accesskit_unix needs 5" },
 # <<< common
     # chrono unmaintained (sem vulnerabilidade): chega pelo código do app, não pelo craft-update (que usa jiff).
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; sem vulnerabilidade, vem do código do app, não do craft-update (jiff)" },

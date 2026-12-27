@@ -25,6 +25,22 @@ subst Local App => Local Player
 +              mesa-vulkan-drivers libasound2-dev && ok=1 && break
              echo "apt: attempt $try failed - the next one skips the regional mirror of the runner"
 
+@@ ci.yml | tests of the FilmCraft fork: libs/filmcraft is a workspace of its own, outside the app's tests, and this app changes two of its crates
+         run: cargo test --locked
++      # libs/filmcraft is a workspace of its own, so the tests above don't include it. These are the crates of it that we
++      # changed (docs/upstream/fork-patches.md); add the next one here. filmcraft-hwdec stays out: what it decodes with
++      # (Media Foundation, VA-API, NVDEC) is not on a runner. The tests that compare with ffmpeg skip themselves without it.
++      # That workspace has no Cargo.lock in the repository, so `--locked` cannot be used: it starts from the app's, to test
++      # with the versions that ship, and `--offline` holds it to what the steps before have already downloaded. proptest is
++      # not in the app's lock; only tests of other crates of the fork use it, but cargo would want it all the same.
++      - name: Tests of the FilmCraft fork (Linux)
++        if: runner.os == 'Linux'
++        run: |
++          cp Cargo.lock libs/filmcraft/Cargo.lock
++          sed -i '/^proptest = /d' libs/filmcraft/crates/*/Cargo.toml
++          cargo test --offline --manifest-path libs/filmcraft/Cargo.toml -p filmcraft-codecs -p filmcraft-media
+       # The UI tests drive egui through kittest, with no window and no GPU, so they run on the Windows
+
 @@ ci.yml | build.rs reads no REQUIRE_WINRES variable, so the Windows test step sets none
          if: runner.os == 'Windows'
 -        env:
