@@ -19,6 +19,7 @@ use filmcraft_codecs::subtitles::{SubtitleCodec, SubtitleSample, SubtitleTrack};
 
 use super::srt;
 use super::{Subtitles, tx3g};
+use crate::engine::{MediaFile, Wanted};
 
 /// Uma faixa embutida já interpretada, pronta para a UI.
 pub struct Embedded {
@@ -33,8 +34,11 @@ pub struct Embedded {
 /// Lê todas as faixas de legenda embutidas do arquivo. Faixas com codec que o
 /// player não interpreta (bitmap etc.) são registradas no stderr e puladas;
 /// falha de container é erro (o chamador decide se vira status/aviso).
-pub fn load(path: &Path) -> Result<Vec<Embedded>, String> {
-    let tracks = filmcraft_codecs::subtitles::extract_path(path).map_err(|e| e.to_string())?;
+///
+/// Extracting reads the whole container: it stops as soon as the file is no longer `wanted`.
+pub(super) fn load(path: &Path, wanted: Wanted) -> Result<Vec<Embedded>, String> {
+    let file = MediaFile::open(path, wanted).map_err(|e| format!("{}: {e}", path.display()))?;
+    let tracks = filmcraft_codecs::subtitles::extract(&file.reader()).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for embedded in tracks {
         let track = &embedded.track;

@@ -297,7 +297,7 @@ fn load_icon() -> Option<egui::IconData> {
 
 /// De onde veio a legenda ativa: o tooltip do botão CC e o log de sessão
 /// registram a fonte (externa ao lado do vídeo ou faixa do container).
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 enum SubtitleSource {
     #[default]
     None,
@@ -392,10 +392,11 @@ struct PlayerApp {
     embedded: Vec<subtitle::Embedded>,
     /// Índice da faixa embutida ativa em `embedded`.
     embedded_idx: usize,
-    /// Extração das faixas embutidas rodando fora da UI thread: abrir/indexar o
-    /// container de novo (MKV lê os cabeçalhos dos clusters) travaria a janela
-    /// em arquivo grande.
-    embedded_rx: Option<Receiver<Result<Vec<subtitle::Embedded>, String>>>,
+    /// The search for the subtitles of this video, in a thread: the folder or the file may be slow, and an MKV is read to
+    /// its end.
+    subtitles_rx: Option<Receiver<subtitle::Found>>,
+    /// The subtitle file the person chose, being read: its name, and what came of it.
+    chosen_rx: Option<Receiver<(String, Result<subtitle::Subtitles, String>)>>,
     /// Audio tracks of the current container (empty or one = nothing to choose) and the one playing.
     audio_tracks: Vec<engine::AudioTrackInfo>,
     audio_idx: usize,
@@ -523,7 +524,8 @@ impl PlayerApp {
             subtitle_source: SubtitleSource::None,
             embedded: Vec::new(),
             embedded_idx: 0,
-            embedded_rx: None,
+            subtitles_rx: None,
+            chosen_rx: None,
             metrics,
             show_stats: false,
             session: session_log::SessionLog::new(system::log_folder()),
@@ -956,7 +958,8 @@ impl PlayerApp {
         // tardio não contamina a próxima faixa.
         self.embedded.clear();
         self.embedded_idx = 0;
-        self.embedded_rx = None;
+        self.subtitles_rx = None;
+        self.chosen_rx = None;
         // The audio tracks belong to the container that just closed.
         self.audio_tracks.clear();
         self.audio_idx = 0;
@@ -1219,7 +1222,7 @@ impl PlayerApp {
 
     /// Carrega a legenda da faixa atual: arquivo externo ao lado do vídeo
     /// primeiro (é mais explícito) e, se não houver, as faixas embutidas do
-    /// container — extraídas em thread própria. Sem nada legível, o player segue
+    /// container, tudo em thread própria (`poll_subtitles` recebe). Sem nada legível, o player segue
     /// sem legenda.
     fn load_subtitles(&mut self) {
         self.subtitles = None;
@@ -1227,30 +1230,16 @@ impl PlayerApp {
         self.subtitle_source = SubtitleSource::None;
         self.embedded.clear();
         self.embedded_idx = 0;
-        self.embedded_rx = None;
+        self.chosen_rx = None;
+        self.subtitles_rx = None;
         let Some(path) = self.idx.and_then(|i| self.playlist.files.get(i)).cloned() else {
             return;
         };
         let preferred = subtitle::preferred_language(i18n::active_code());
-        if let Some(file) = subtitle::find_for(std::path::Path::new(&path), preferred) {
-            match subtitle::Subtitles::load(&file) {
-                Ok(subs) => {
-                    say!("engine: legenda: externa {}", file.display());
-                    self.subtitles = Some(Arc::new(subs));
-                    self.subtitle_source = SubtitleSource::External;
-                    return;
-                }
-                Err(e) => say!("engine: legenda: {e}"),
-            }
-        }
-        // Externa não existe/quebrou: tenta a faixa do container fora da UI
-        // thread (o resultado é drenado em `poll_embedded`).
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let result = subtitle::load_embedded(std::path::Path::new(&path));
-            let _ = tx.send(result);
-        });
-        self.embedded_rx = Some(rx);
+        let wanted = self.engine.wanted();
+        let (tell, found) = std::sync::mpsc::channel();
+        std::thread::spawn(move || subtitle::look_for(std::path::Path::new(&path), preferred, wanted, &tell));
+        self.subtitles_rx = Some(found);
     }
 
     /// A subtitle file the user chose (dropped on the window or picked): it replaces the one showing,
@@ -1259,23 +1248,37 @@ impl PlayerApp {
         if self.video.is_none() {
             return;
         }
-        match subtitle::Subtitles::load(file) {
+        let file = file.to_path_buf();
+        let (tell, read) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            // The video may have closed since.
+            let _ = tell.send((name, subtitle::Subtitles::load(&file)));
+        });
+        self.chosen_rx = Some(read);
+    }
+
+    fn on_chosen_subtitles(&mut self, name: &str, read: Result<subtitle::Subtitles, String>) {
+        match read {
             Ok(subs) => {
-                say!("engine: legenda: externa escolhida {}", file.display());
+                say!("engine: legenda: externa escolhida {}", subs.path);
                 self.subtitles = Some(Arc::new(subs));
                 self.subtitles_on = true;
                 self.subtitle_delay = 0.0;
                 self.subtitle_source = SubtitleSource::External;
-                let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.status = format!("{}: {name}", tr("Subtitles (S)"));
                 self.status_warn = false;
             }
             Err(e) => {
                 say!("engine: legenda: {e}");
-                self.status = tr("Could not read the subtitle file").to_owned();
-                self.status_warn = true;
+                self.subtitle_refused(name);
             }
         }
+    }
+
+    fn subtitle_refused(&mut self, name: &str) {
+        self.status = format!("{}: {name}", tr("Could not read the subtitle file"));
+        self.status_warn = true;
     }
 
     /// "Load subtitle file…": the native picker, in the video's folder (answer in a later frame).
@@ -1285,20 +1288,34 @@ impl PlayerApp {
         self.pickers.ask_subtitle(ctx, tr("Subtitles"), subtitle::EXTENSIONS, folder);
     }
 
-    /// Drena a extração de legenda embutida (thread própria) sem travar a UI.
-    fn poll_embedded(&mut self, ctx: &egui::Context) {
-        let Some(rx) = &self.embedded_rx else { return };
-        match rx.try_recv() {
-            Ok(Ok(tracks)) => {
-                self.embedded_rx = None;
-                self.on_embedded_ready(tracks);
+    /// What the threads that read subtitles have found.
+    fn poll_subtitles(&mut self, ctx: &egui::Context) {
+        while let Some(rx) = &self.subtitles_rx {
+            match rx.try_recv() {
+                // One the person chose meanwhile stays.
+                Ok(subtitle::Found::External(subs)) if self.subtitle_source != SubtitleSource::External => {
+                    self.subtitles = Some(Arc::new(subs));
+                    self.subtitle_source = SubtitleSource::External;
+                }
+                Ok(subtitle::Found::External(_)) => {}
+                Ok(subtitle::Found::Refused(name)) => self.subtitle_refused(&name),
+                Ok(subtitle::Found::Embedded(tracks)) => self.on_embedded_ready(tracks),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => self.subtitles_rx = None,
             }
-            Ok(Err(e)) => {
-                self.embedded_rx = None;
-                say!("engine: legenda embutida: {e}");
+        }
+        if let Some(rx) = &self.chosen_rx {
+            match rx.try_recv() {
+                Ok((name, read)) => {
+                    self.chosen_rx = None;
+                    self.on_chosen_subtitles(&name, read);
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.chosen_rx = None,
             }
-            Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(120)),
-            Err(TryRecvError::Disconnected) => self.embedded_rx = None,
+        }
+        if self.subtitles_rx.is_some() || self.chosen_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(120));
         }
     }
 
@@ -1312,7 +1329,11 @@ impl PlayerApp {
         // Externa carregada vence a faixa do container (regra única testada em
         // `subtitle::choose_source`; aqui normalmente a extração nem foi iniciada).
         let has_external = matches!(self.subtitle_source, SubtitleSource::External);
-        let Some(subtitle::Source::Embedded(ix)) = subtitle::choose_source(has_external, &tracks, preferred) else { return };
+        let Some(subtitle::Source::Embedded(ix)) = subtitle::choose_source(has_external, &tracks, preferred) else {
+            // Still there for the C key.
+            self.embedded = tracks;
+            return;
+        };
         let (language, codec, count) = (tracks[ix].language.clone(), tracks[ix].codec.clone(), tracks.len());
         say!("engine: legenda: embutida {language} ({codec}), {count} faixa(s) — exibindo a {}/{}", ix + 1, count);
         self.subtitles = Some(tracks[ix].subs.clone());
@@ -1793,9 +1814,8 @@ impl PlayerApp {
             self.handle_engine_event(ev);
         }
         self.pump_video(ctx);
-        // Legenda embutida extraída em thread própria (chega alguns frames
-        // depois do VideoOpened).
-        self.poll_embedded(ctx);
+        // A legenda, lida em thread própria (chega alguns frames depois do VideoOpened).
+        self.poll_subtitles(ctx);
 
         // Resume: a cada 5 s de playback, numa thread (o flush de um disco lento seria um quadro atrasado aqui).
         if self.transport.is_playing() && self.last_resume_save.elapsed() >= Duration::from_secs(5) {

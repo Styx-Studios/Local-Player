@@ -28,9 +28,13 @@ mod layout;
 mod srt;
 mod tx3g;
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
 
-pub use embedded::{Embedded, Source, choose_source, language_matches, load as load_embedded, preferred_language};
+use crate::engine::Wanted;
+
+pub use embedded::{Embedded, Source, choose_source, language_matches, preferred_language};
 pub use filmcraft_codecs::subtitles::SubtitleSample as EmbeddedSample;
 pub use layout::{Margins, place};
 
@@ -154,7 +158,7 @@ impl Subtitles {
     /// puladas; erro só quando o arquivo não lê ou não sobra nenhuma entrada
     /// válida.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = read(path, LARGEST).map_err(|e| format!("{}: {e}", path.display()))?;
         let text = decode(&bytes);
         let parsed = match format_of(path, &text) {
             Format::Ass => ass::parse(&text),
@@ -186,6 +190,54 @@ impl Subtitles {
             }
         }
         active
+    }
+}
+
+/// A subtitle file larger than this is not one: the longest ASS, with its effects, has a few megabytes.
+const LARGEST: u64 = 32 * 1024 * 1024;
+
+/// The file at `path`, unless it is larger than `largest`.
+fn read(path: &Path, largest: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(largest + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > largest { Err(std::io::Error::other("too large to be a subtitle file")) } else { Ok(bytes) }
+}
+
+/// What [`look_for`] found.
+pub enum Found {
+    /// The file next to the video. Nothing comes after it.
+    External(Subtitles),
+    /// The file next to the video can't be read (its name): the tracks of the container come next.
+    Refused(String),
+    /// The container's tracks, which may be none.
+    Embedded(Vec<Embedded>),
+}
+
+/// Looks for the subtitles of `media`: the file next to it and, without one that can be read, the tracks of the container.
+/// It reads a folder and files that may be slow, so it goes in a thread of its own, and tells as it finds.
+pub fn look_for(media: &Path, preferred: &str, wanted: Wanted, tell: &Sender<Found>) {
+    // The video may have closed since: then nobody is there to be told.
+    if let Some(file) = find_for(media, preferred) {
+        match Subtitles::load(&file) {
+            Ok(subs) => {
+                say!("engine: legenda: externa {}", file.display());
+                let _ = tell.send(Found::External(subs));
+                return;
+            }
+            Err(e) => {
+                say!("engine: legenda: {e}");
+                let _ = tell.send(Found::Refused(file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+            }
+        }
+    }
+    if !wanted.still() {
+        return;
+    }
+    match embedded::load(media, wanted) {
+        Ok(tracks) => {
+            let _ = tell.send(Found::Embedded(tracks));
+        }
+        Err(e) => say!("engine: legenda embutida: {e}"),
     }
 }
 
@@ -404,6 +456,41 @@ mod tests {
         assert_eq!(format_of(Path::new("a.txt"), "WEBVTT\n\n00:00.000 --> 00:01.000\nx\n"), Format::Vtt);
         assert_eq!(format_of(Path::new("a.txt"), "[Script Info]\n[Events]\n"), Format::Ass);
         assert_eq!(format_of(Path::new("a.txt"), "1\n00:00:01,000 --> 00:00:02,000\nx\n"), Format::Srt);
+    }
+
+    /// A film renamed `.srt` is not read into the memory.
+    #[test]
+    fn a_file_too_large_to_be_a_subtitle_is_refused() {
+        let path = crate::scratch::folder("subs-size").join("film.srt");
+        std::fs::write(&path, [b'x'; 100]).unwrap();
+        assert_eq!(read(&path, 100).unwrap().len(), 100);
+        assert!(read(&path, 99).is_err());
+    }
+
+    /// The file next to the video wins; one that can't be read is told, and the search goes on in the container.
+    #[test]
+    fn what_is_looked_for_and_in_which_order() {
+        let folder = crate::scratch::folder("subs-order");
+        let film = folder.join("film.mkv");
+        std::fs::write(&film, "not a container").unwrap();
+        let found = || {
+            let (tell, told) = std::sync::mpsc::channel();
+            look_for(&film, "eng", Wanted::default(), &tell);
+            drop(tell);
+            told.iter()
+                .map(|found| match found {
+                    Found::External(subs) => subs.path,
+                    Found::Refused(name) => format!("refused {name}"),
+                    Found::Embedded(tracks) => format!("{} tracks", tracks.len()),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(found().is_empty(), "no file, and a container that can't be read");
+        let file = folder.join("film.srt");
+        std::fs::write(&file, "nothing").unwrap();
+        assert_eq!(found(), ["refused film.srt"]);
+        std::fs::write(&file, "1\n00:00:01,000 --> 00:00:02,000\nhello\n").unwrap();
+        assert_eq!(found(), [file.display().to_string()]);
     }
 
     /// `Subtitles::load` de ponta a ponta: escolhe o parser pela extensão, avisa
